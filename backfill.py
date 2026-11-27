@@ -91,12 +91,86 @@ def _members(members_db: str) -> tuple[dict[str, str], dict[str, str], dict[str,
     return uid2qq, uid2nick, nick2qq
 
 
+def _pick_gid(scope: str, cfg, override: str = "") -> str:
+    """决定这条 scope 的数据该记到哪个 gid 上。
+
+    这里曾经写的是 scope.split(":")[-1]，也就是「把 scope 名当群号用」。
+    默认 scope 是 group:bt（qq_chat.py 的 --scope 默认值），于是四十万条历史
+    全被记到 gid='bt' 名下；而运行时用的是 QQ 事件里的真实 group_id，
+    #状态 去查 966348161 当然一个人都查不到。回填白跑，还白花一个多小时。
+
+    优先用配置里唯一的应答群：那是运行时真正会来查的号，唯一能对上的答案。
+    多个应答群时记忆库只有一个 scope，分不出哪条属于哪个群，只能都归第一个，
+    并在日志里说清楚——总比默默写一个查不到的 gid 好。
+    """
+    if override:
+        return str(override).strip()
+    try:
+        gs = [str(g).strip() for g in (cfg.groups() or []) if str(g).strip()]
+    except Exception:
+        gs = []
+    if len(gs) == 1:
+        return gs[0]
+    if len(gs) > 1:
+        print(f"警告：配置里有 {len(gs)} 个应答群（{'、'.join(gs)}），而记忆库只有一个"
+              f" scope，分不出每条消息属于哪个群；全部按第一个群 {gs[0]} 记。"
+              f"\n      要给每个群独立画像，得让它们各自一个 scope，或分别 --gid 回填。")
+        return gs[0]
+    return scope.split(":", 1)[-1] if ":" in scope else scope
+
+
+def _regid(pf, old: str, new: str) -> int:
+    """把画像库里 old 这个 gid 的全部数据改成 new。
+
+    为什么需要它：1.2.1 及更早的回填把 scope 名（默认 bt）当 gid 写进库，
+    而运行时查的是真实群号，两边对不上。数据本身是对的（482 人四十万句都在），
+    只是挂错了门牌——改个名就能用，没必要重跑一个多小时。
+
+    new 上如果已经有实时数据，先删掉：回填覆盖的是同一批人，留着会和
+    UPDATE 撞主键。实时数据最多几条消息，回填的四十万条显然更值。
+    """
+    tables = ("members_profile", "member_terms", "relations", "group_terms",
+              "self_notes", "expressions", "backfill_state")
+    if not pf.conn:
+        print("画像库没打开，没法改名")
+        return 1
+    old, new = str(old).strip(), str(new).strip()
+    if not old or not new or old == new:
+        print("--regid 要写成 旧:新，例如 bt:966348161")
+        return 1
+    try:
+        pf.conn.execute("BEGIN")
+        for t in tables:
+            had = pf.conn.execute(f"SELECT COUNT(*) FROM {t} WHERE gid=?", (new,)).fetchone()[0]
+            if had:
+                print(f"  {t:16s} {new} 上原有 {had} 行实时数据，先清掉")
+                pf.conn.execute(f"DELETE FROM {t} WHERE gid=?", (new,))
+            n = pf.conn.execute(f"UPDATE {t} SET gid=? WHERE gid=?", (new, old)).rowcount
+            print(f"  {t:16s} {old} → {new}：{n} 行")
+        pf.conn.commit()
+    except Exception as e:
+        pf.conn.rollback()
+        print(f"改名失败，已回滚（数据没动）: {type(e).__name__}: {e}")
+        return 1
+    print(f"\n{new}: {pf.stats(new)}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="把历史消息灌进画像")
     ap.add_argument("--config", default="/data/bot_config.json")
     ap.add_argument("--db", default="", help="记忆库，默认 /data/qq_memory.db")
     ap.add_argument("--members", default="", help="成员库，默认 <db>.members.db")
     ap.add_argument("--scope", default="", help="只处理某个群，如 group:123456")
+    # scope 是记忆库里的命名空间（默认 group:bt），画像是按「哪个群」存的。
+    # 两者一旦不等（自定义 scope、从别处导入的库），回填的数据就全落到一个
+    # 运行时永远查不到的 gid 上，表现为「回填说 482 人，#状态 说 0 人」。
+    # 所以这里给一个直说「写到哪个群」的开关，默认还会自动认配置里的应答群。
+    ap.add_argument("--gid", default="",
+                    help="画像写到哪个群号（默认取配置里唯一的应答群）")
+    # 已经按错的 gid 回填过（1.2.1 及更早），用这个改名，不重跑。
+    ap.add_argument("--regid", default="",
+                    help="把画像库里某个 gid 的数据改名，格式 旧:新，例如 bt:966348161")
     ap.add_argument("--since", default="", help="只处理这个时间之后的，如 2025-01-01")
     ap.add_argument("--limit", type=int, default=0, help="最多处理多少条（0=全部）")
     ap.add_argument("--self-id", default="", help="机器人自己的 QQ，给了就跳过它的发言")
@@ -177,10 +251,20 @@ def main(argv=None):
         print("画像库打不开，退出")
         return 2
 
+    # 改名只需要画像库：把挂错门牌的数据挪到运行时真正会查的 gid 上。
+    # 放在 reset 之前——改了名但水位留着，下次回填才不会从头重算。
+    if a.regid:
+        old, _, new = a.regid.partition(":")
+        rc = _regid(pf, old, new)
+        pf.close()
+        src.close()
+        return rc
+
     # 清水位只需要画像库，所以放在「记忆库有没有数据」之前：库格式错乱时
     # 恰恰最需要这个出口。
     if a.reset:
-        print(pf.backfill_reset(a.scope.split(":", 1)[-1] if a.scope else ""))
+        # 水位现在按真实群号存，清的时候也得用同一个 gid，否则清了等于没清
+        print(pf.backfill_reset(_pick_gid(a.scope or "", cfg, a.gid)))
         pf.close()
         src.close()
         return 0
@@ -202,7 +286,7 @@ def main(argv=None):
 
     t_all = time.time()
     for scope in scopes:
-        gid = scope.split(":", 1)[-1] if ":" in scope else scope
+        gid = _pick_gid(scope, cfg, a.gid)
         # 水位：上次处理到哪条就接着往下走。这是防重复计数的唯一手段——
         # 没有它，换个参数再跑一次（比如补 --embed）就把 msg_n 全加一遍。
         water = 0 if a.replay else pf.backfill_mark(gid)
@@ -263,12 +347,15 @@ def main(argv=None):
                     pf.backfill_advance(gid, last_id, commit=False)
                     pf.flush()
                 rate = n / max(0.001, time.time() - t0)
-                print(f"  {gid}: {n} 条已读（{rate:.0f}/s，词表 {terms_n} 条）")
+                # terms_n 数的是「有多少条消息参与了学词」，不是学到了多少个词。
+                # 原来写成「词表 399500 条」，看着像学会了四十万个词，实际是
+                # 四十万条消息各学了一批——数字对但意思完全是另一回事。
+                print(f"  {gid}: {n} 条已读（{rate:.0f}/s，学词 {terms_n} 条消息）")
         pf.flush()
         if not a.dry_run and last_id > water:
             pf.backfill_advance(gid, last_id)
         print(f"── {gid}：读 {n} 条，有效 {kept}，跳过 {skipped}，"
-              f"其中 {terms_n} 条进了词表，{time.time() - t0:.1f}s"
+              f"其中 {terms_n} 条消息学了词表，{time.time() - t0:.1f}s"
               + (f"，水位 {water}→{last_id}" if not a.dry_run else ""))
 
     src.close()
@@ -279,11 +366,11 @@ def main(argv=None):
         if a.prune:
             print("\n清理长尾词：")
             for scope in scopes:
-                gid = scope.split(":", 1)[-1] if ":" in scope else scope
+                gid = _pick_gid(scope, cfg, a.gid)
                 print(f"  {gid}: {pf.prune(gid)}")
         print("\n画像规模：")
         for scope in scopes:
-            gid = scope.split(":", 1)[-1] if ":" in scope else scope
+            gid = _pick_gid(scope, cfg, a.gid)
             print(f"  {gid}: {pf.stats(gid)}")
 
     # ── 向量回填 ──────────────────────────────────────
