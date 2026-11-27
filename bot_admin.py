@@ -233,7 +233,7 @@ class Admin:
         if verb == "style":
             return self._style(gid)
         if verb == "portrait":
-            return self._portrait(gid)
+            return self._portrait(args, gid)
         return None
 
     def _pf(self):
@@ -283,13 +283,18 @@ class Admin:
                 + "、".join(terms)
                 + "\n\n这些词会拼进提示词，让她说话像这个群里的人")
 
-    def _portrait(self, gid: str) -> str:
+    def _portrait(self, args: list[str], gid: str) -> str:
         p = self._pf()
         if not p:
             return ("画像：关\n"
                     "开：配置文件 portrait.enabled=true，或 #设置 画像 开")
         if not gid:
             return "画像要在群里看（数据是按群存的）"
+        # 群说法表会随消息量一直长：长尾词（只出现一两次的）留着既没用又占注入预算，
+        # 所以给一个手动清理入口，顺手把「表有多大」报出来让人知道该不该清
+        if args and args[0].lower() in ("清理", "clean", "prune"):
+            msg = p.prune(gid)
+            return f"{msg}\n{p.stats(gid)}"
         on = self.cfg.get("portrait.inject", True)
         return "\n".join([
             p.stats(gid),
@@ -299,6 +304,7 @@ class Admin:
             f"自我认知：{'开' if self.cfg.get('portrait.self_enabled') else '关'}"
             f"（开了才会花 token，默认关）",
             "看人：#人物 / #人物 昵称；看说法：#说法",
+            "长尾词太多时发 #画像 清理（删掉只出现一次的）",
         ])
 
     # ── 状态 ─────────────────────────────────────────────
