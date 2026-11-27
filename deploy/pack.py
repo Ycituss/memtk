@@ -34,7 +34,10 @@ DIST = ROOT / "dist"
 
 # 进包的扩展名（deploy/ 下按同样规则筛）
 CODE_EXT = {".py"}
-TEXT_EXT = {".sh", ".md", ".json", ".yml", ".yaml", ".txt", ".example"}
+# .py 也算文本：Windows 上的编辑器（和某些 AI 编辑工具）默认会写成 CRLF，
+# 而 .gitattributes 已经把仓库锁成 LF。不在这里转一次，包里的 .py 就会带着
+# CRLF 上服务器——Python 能跑，但和仓库内容不一致，以后 diff 全是假改动。
+TEXT_EXT = {".sh", ".md", ".json", ".yml", ".yaml", ".txt", ".example", ".py"}
 
 SKIP_DIRS = {"__pycache__", ".git", ".workbuddy", "dist", "venv", ".venv", "__MACOSX"}
 SKIP_SUFFIX = {".db", ".db-wal", ".db-shm", ".pyc", ".log", ".bak"}
