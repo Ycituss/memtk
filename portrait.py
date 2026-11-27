@@ -265,8 +265,16 @@ def _span_text(first: float, last: float, now: float) -> str:
     # 把「最近一次说话在 31 天前」写进提示词只会让模型说话变得小心翼翼。
     if last and (now - last) / 86400 >= 40:
         gone = int((now - last) / 86400)
+        # 两年以上按年说：「最近 48 个月没露面」是人话里不会出现的说法
+        if gone >= 720:
+            return f"{span}，但最近 {gone // 365} 年没露面"
         return f"{span}，但最近 {gone // 30} 个月没露面"
     return span
+
+
+def _ym(ts: float) -> str:
+    """时间戳 → 2022-02。固定按北京时间算，不依赖容器 TZ。"""
+    return time.strftime("%Y-%m", time.gmtime(float(ts) + 8 * 3600))
 
 
 def _active_hours(mask: int) -> str:
@@ -750,6 +758,27 @@ class Portrait:
         except Exception:
             return ""
 
+    def term_diag(self, gid: str) -> dict:
+        """#说法 为空时，回答「为什么空」。
+
+        这个命令原来只会说「还没攒出这个群的说法（一个词至少出现 5 次才算）」，
+        可原因有三种完全不同的情况，处理方式也不一样：门牌挂错（一个词都没有）、
+        消息太少（没一个够门槛）、被当通用词全过滤了。三种都打同一句话，
+        等于把人往错的方向赶。
+        """
+        g = str(gid)
+        try:
+            need = int(self.cfg.get("portrait.term_min", 5))
+            all_n = int(self.conn.execute(
+                "SELECT COUNT(*) c FROM group_terms WHERE gid=?", (g,)).fetchone()["c"])
+            ge_n = int(self.conn.execute(
+                "SELECT COUNT(*) c FROM group_terms WHERE gid=? AND n>=? AND length(term)<=8",
+                (g, need)).fetchone()["c"])
+            passed = len(self.group_style(g, limit=999))
+            return {"all": all_n, "ge": ge_n, "passed": passed, "need": need}
+        except Exception:
+            return {"all": 0, "ge": 0, "passed": 0, "need": 5}
+
     def group_style(self, gid: str, limit: int = 4) -> list[str]:
         """这个群反复出现的说法。数量够了才算「这个群的调调」。
 
@@ -936,13 +965,22 @@ class Portrait:
                 "SELECT COUNT(*) c, SUM(msg_n) m FROM members_profile WHERE gid=?", (str(gid),)).fetchone()
             t = self.conn.execute("SELECT COUNT(*) c FROM group_terms WHERE gid=?", (str(gid),)).fetchone()
             rel = self.conn.execute("SELECT COUNT(*) c FROM relations WHERE gid=?", (str(gid),)).fetchone()
+            # 时间跨度放在这里是有用的：1.2.4 及更早导入的库把四十万条历史
+            # 全部记成了「导入那一刻」，画像只会说「认识 3 天」。一眼看到
+            # 2026-11 ~ 2026-11 就知道该跑 --fix-time 了。
+            sp = self.conn.execute(
+                "SELECT MIN(first_at) a, MAX(last_at) b FROM members_profile"
+                " WHERE gid=? AND first_at>0", (str(gid),)).fetchone()
             people = int(r["c"] or 0)
             msgs = int(r["m"] or 0)
+            span = ""
+            if sp and sp["a"]:
+                span = f" / {_ym(sp['a'])}~{_ym(sp['b'] or sp['a'])}"
             # 水位放在这里是有用的：用户看到「回填至 id 4000」就知道跑过、
             # 跑到哪，而不是每次都得翻日志猜「到底补没补上历史」。
             mark = self.backfill_mark(gid)
             tail = f" / 回填至 id {mark}" if mark else " / 未回填历史"
-            return (f"画像：{people} 人 / {msgs} 句 / 群说法 {t['c']} 个 / 关系 {rel['c']} 对"
+            return (f"画像：{people} 人 / {msgs} 句{span} / 群说法 {t['c']} 个 / 关系 {rel['c']} 对"
                     f" / 自我认知{'开' if self.cfg.get('portrait.self_enabled') else '关'}"
                     + tail)
         except Exception as e:
@@ -980,6 +1018,30 @@ class Portrait:
             return dict(r) if r else None
         except Exception:
             return None
+
+    def wipe(self, gid: str) -> str:
+        """把这个群的画像删干净，从零重算（回填的 --rebuild 用）。
+
+        为什么必须删而不能靠重跑覆盖：members_profile 的 first_at 用的是
+        「只有为 0 时才写入」，一旦写错就永远是错的——1.2.4 及更早的库里
+        四十万人全是「认识 3 天」，重跑一遍还是 3 天。
+
+        表达（expressions）不动：那是模型学出来的口吻，跟消息时间无关，
+        删掉就得再花 token 学一遍。自我认知也不动，它有自己的清理节奏。
+        """
+        if not self.enabled or not self.conn:
+            return "画像未启用"
+        try:
+            cut = {}
+            for t in ("members_profile", "member_terms", "relations", "group_terms"):
+                cut[t] = self.conn.execute(
+                    f"DELETE FROM {t} WHERE gid=?", (str(gid),)).rowcount
+            self.conn.execute("DELETE FROM backfill_state WHERE gid=?", (str(gid),))
+            self.conn.commit()
+            return ("清空：成员 -{members_profile}，个人词 -{member_terms}，"
+                    "关系 -{relations}，群说法 -{group_terms}".format(**cut))
+        except Exception as e:
+            return f"清空失败：{e}"
 
     def prune(self, gid: str, keep_terms: int = 400, min_n: int = 2) -> str:
         """清理只出现过一次的长尾短语。群说法会无限增长，得定期收。"""

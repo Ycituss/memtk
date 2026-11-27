@@ -182,6 +182,25 @@ def chunk_session(sess, max_tok: int = 400):
     return out
 
 
+TZ_CN = 8 * 3600     # 群里说的时间都是北京时间，落库统一成 UTC 时间戳
+
+
+def msg_ts(msg) -> float:
+    """把一条消息的 date/time 换成时间戳，失败返回 0。
+
+    导入历史时必须带上它。原来 memory.add() 只会写 time.time()，于是 2022~2024
+    的四十万条聊天记录 created_at 全等于「导入那一刻」：画像说「认识 3 天」，
+    半衰期衰减也算不出谁早谁晚。
+    """
+    import datetime as dt
+    try:
+        t = dt.datetime.strptime(f'{msg["date"]} {msg["time"][:8]}',
+                                 "%Y-%m-%d %H:%M:%S")
+        return t.replace(tzinfo=dt.timezone(dt.timedelta(seconds=TZ_CN))).timestamp()
+    except Exception:
+        return 0.0
+
+
 def sessionize(msgs, gap_sec=300, max_tok=1200):
     """按时间间隔切会话段；超长段按 token 上限二次切。"""
     import datetime as dt
@@ -352,7 +371,8 @@ def main():
                     continue
                 # 短 chunk 重要度略低，但区间收窄，让词法分主导排序
                 imp = min(0.65, 0.45 + 0.03 * len(cmsgs))
-                mid, new = store.add(text, "note", a.scope, imp, meta=meta, dedup=False)
+                mid, new = store.add(text, "note", a.scope, imp, meta=meta, dedup=False,
+                                     created_at=msg_ts(cmsgs[0]))
                 if new:
                     written += 1
                 else:

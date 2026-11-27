@@ -398,8 +398,18 @@ class Admin:
             return "现在没配置任何群"
         terms = p.group_style(gid, limit=12)
         if not terms:
-            need = self.cfg.get("portrait.term_min", 5)
-            return f"还没攒出这个群的说法（一个词至少出现 {need} 次才算）"
+            d = p.term_diag(gid) if hasattr(p, "term_diag") else {}
+            if not d.get("all"):
+                return (f"这个群（{gid}）的词表是空的。\n"
+                        "多半是回填时门牌挂错了：数据挂在别的群号上，这里一个词都没有。\n"
+                        "查：私聊发 #状态，看哪一行有「群说法」；或用 #设置 归属群 指对群号")
+            if not d.get("ge"):
+                return (f"学到 {d['all']} 个词，但没有一个出现到 {d['need']} 次。\n"
+                        "消息量还不够，或者这些消息的时间跨度太短——再多聊几天就有了")
+            return (f"学到 {d['all']} 个词，其中 {d['ge']} 个够 {d['need']} 次，"
+                    f"但都被当成了通用词或成员昵称。\n"
+                    "想让它们留下，把 #设置 通用词 调高（比如 0.8），"
+                    "或在 #设置 说法门槛 里降低门槛")
         return (f"这个群常这么说（出现 ≥{self.cfg.get('portrait.term_min', 5)} 次）：\n"
                 + "、".join(terms)
                 + "\n\n这些词会拼进提示词，让她说话像这个群里的人")

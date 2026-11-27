@@ -452,6 +452,31 @@ docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_
 docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --reset'
 ```
 
+**「认识 3 天」是时间戳被写错了，不是画像算错。** 1.2.4 及更早导入的库，
+`memories.created_at` 全部等于「导入那一刻」（`memory.add()` 只会写
+`time.time()`），四十万条 2022~2024 的聊天记录因此挤在同一天：画像对每个
+老成员都说「认识 3 天」，半衰期衰减也算不出谁早谁晚。真实时间其实一直存在
+`meta{"ts": "2022-02-16 21:33:45"}` 里，只是没人读。
+
+1.2.5 起回填优先读 `meta.ts`，并给了两条补救命令：
+
+```bash
+# ① 按 meta 里的原始时间重写 created_at（八秒，只动这一列）
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --fix-time'
+
+# ② 重算画像（first_at 只在为 0 时写入，不删就永远是「认识 3 天」）
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --rebuild'
+```
+
+`--fix-time` 不动 `last_used_at`，这是刻意的：每日整理靠它判断「久未使用」，
+四十万条老消息一旦被标成「2022 年就没再用过」，下一次整理会按衰减阈值把
+短碎话成批删掉。`--rebuild` 会先清这个群的成员/词表/关系再重算，表达和
+自我认知不动。
+
+`--rebuild` 默认只对最近 60 天学词，而修好时间后「最近 60 天」才真是最近
+60 天，所以群说法会从三十多万个降到几千个——这才是「这个群现在的调调」。
+想要全历史的说法就加 `--terms-all`（85 分钟）。
+
 **画像记在哪个群号上，必须和运行时一致。** 记忆库是单 scope 的，而 scope 是
 人起的名字（默认 `group:bt`，见 `qq_chat.py` 的 `--scope`），里面没有「这是
 哪个群」的信息。回填只能靠下面四步决定 gid，从可信到不可信：
@@ -672,6 +697,8 @@ compose 里已经限制成 `10m × 3` 个文件，不会撑爆磁盘。
 | `update.sh` 报 sha256 对不上 | 传输中断 | 重传，两个文件一起传 |
 | 记忆库起不来，日志提 FTS5 | 用了 alpine 镜像 | 镜像必须是 `python:3.11-slim-bookworm` |
 | `#状态` 里画像一直是 0 人 | ① 没跑过回填，或画像被 `#设置 画像 关` 关了 ② **回填跑过、日志说几百人，状态仍是 0**：数据挂在了 scope 名（如 `bt`）上，和运行时的真实群号对不上 | ① 先 `backfill.py`，再确认 `#画像` 显示「开」 ② 先 `#设置 归属群 <主群号>`，再 `backfill.py --regid bt:<主群号>` 改名，不用重跑 |
+| `#人物` 里每个人都「认识 3 天」 | `created_at` 被写成了导入时刻（1.2.4 及更早的 `memory.add()` 只写 `time.time()`），四十万条历史挤在同一天 | `backfill.py --fix-time` 再 `--rebuild`；`#状态` 那行的「2026-11~2026-11」就是症状 |
+| `#说法` 说一个词都没有 | 三种原因，命令会自己说是哪种：① 这个词表挂在别的群号上（门牌错）② 没有词够门槛 ③ 够门槛的全被当通用词/昵称过滤 | ① `#设置 归属群` + `--regid` ② 多聊几天 ③ `#设置 通用词 0.8` 放宽 |
 | 配了 `#设置 向量` 但检索没变好 | 库里没有向量（新配的模型不会自动补历史） | 跑 `backfill.py --embed-only --embed-limit 2000`（不要用 `--embed`，那会顺带重算画像） |
 | 回填后 `#人物` 说「数据太少」 | 只回填了很少的 `--limit`，或者成员库对不上（日志里会警告「成员库是空的」） | 去掉 `--limit` 全量跑一次 |
 | `#人物` 里「说过 N 次话」明显超过记忆库条数 | 1.2.0 及更早的回填没有水位，同一批消息被算了两遍 | 1.2.1 起有水位不会再翻倍；历史脏数据只能清掉 `profiles.db` 重跑，或接受偏差（画像只是语气参考） |
@@ -695,6 +722,8 @@ du -sh /opt/qqbot/data /opt/qqbot/backups           # 看占用
 docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --dry-run'
 docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json'
 docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --reset'        # 清水位（下次回填从头）
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --fix-time'     # 按 meta.ts 修 created_at（「认识 3 天」）
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --rebuild'      # 删掉画像重算（配合上一条）
 docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --embed-only --embed-limit 2000'  # 只补向量
 docker exec -it qq-chat sh -c 'cd /app && python expression.py learn --config /data/bot_config.json --samples 200 --dry-run'
 docker exec -it qq-chat sh -c 'cd /app && python expression.py list --config /data/bot_config.json'

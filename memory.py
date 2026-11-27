@@ -241,12 +241,18 @@ class Store:
     # —— 写 ——
     def add(self, text: str, kind: str = "fact", scope: str = "global",
             importance: float = 0.5, embed: bytes | None = None,
-            alias: str = "", meta: str = "", dedup: bool = True) -> tuple[int, bool]:
+            alias: str = "", meta: str = "", dedup: bool = True,
+            created_at: float | None = None) -> tuple[int, bool]:
         """写入一条；同 scope 下归一化键相同则合并（取更高重要度、更新文本）。
         alias 是可选的检索别名（通常是英文/术语同义词），只进索引不进正文。
         meta  是定位信息（JSON 字符串，如 {"sid":3,"seq":7}），原样存、检索时带回。
         dedup=False 时不做合并——用于日志/群聊这类「同一句话在不同时间出现要各算一条」
         的场景，此时用 meta 派生唯一键，重复导入同一批数据仍是幂等的。
+        created_at 是这条内容真正发生的时间（秒）。导入历史时必传——原来一律用
+        time.time()，四十万条 2022~2024 的聊天记录全变成「导入那一刻」，画像只会
+        说「认识 3 天」，半衰期衰减也全部失效（三年前的口癖和昨天的等价）。
+        只影响 created_at：updated_at / last_used_at 保留写入时刻，否则老消息
+        会在下一次 consolidate 里被当成「久未使用」直接清掉。
         返回 (id, 是否新建)。"""
         text = " ".join(text.split())
         if not text:
@@ -285,7 +291,8 @@ class Store:
         mid = self.conn.execute(
             "INSERT INTO memories(kind,text,norm,scope,importance,created_at,updated_at,"
             "last_used_at,embed,alias,meta) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (kind, text, key, scope, importance, now, now, now, embed, alias, meta),
+            (kind, text, key, scope, importance,
+             float(created_at) if created_at else now, now, now, embed, alias, meta),
         ).lastrowid
         self._reindex(mid)
         self._commit_maybe()

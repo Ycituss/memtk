@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import memory as M                                              # noqa: E402
 from qq_analyze import est_tokens, is_noise                      # noqa: E402
 from qq_import import (QQIndex, sessionize, attach_uid,          # noqa: E402
-                       chunk_session, build_chunk_text, chunk_label)
+                       chunk_session, build_chunk_text, chunk_label, msg_ts)
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -262,7 +262,8 @@ def main():
                         samples.append(chunk_label(cmsgs) + text)
                     continue
                 imp = min(0.65, 0.45 + 0.03 * len(cmsgs))
-                mid, new = store.add(text, "note", scope, imp, meta=meta, dedup=False)
+                mid, new = store.add(text, "note", scope, imp, meta=meta, dedup=False,
+                                     created_at=msg_ts(cmsgs[0]))
                 written += 1 if new else 0
                 merged += 0 if new else 1
                 idx.link_chunk(mid, sid, seq, uid,

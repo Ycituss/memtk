@@ -24,11 +24,15 @@
 """
 
 import argparse
+import json
 import os
 import re
 import sqlite3
 import sys
 import time
+from datetime import datetime, timedelta, timezone
+
+TZ_CN = timezone(timedelta(hours=8))
 
 # 记忆库里的原始格式是 "A: 内容"。开头那个不是 QQ 号，是 qq_import.make_uid()
 # 生成的极短代号（A、B、…、AA）——真正的 QQ 号在 members 表里，必须反查。
@@ -39,6 +43,59 @@ UID_RE = re.compile(r"^\s*([A-Z]{1,3})\s*[:：]\s*(.*)$", re.S)
 CQ_AT_RE = re.compile(r"\[CQ:at,qq=(\d{5,12})[^\]]*\]")
 AT_NICK_RE = re.compile(r"@([^\s@，,。！？!?]{1,16})")
 # 机器人自己的回复在库里用同一个 uid 体系，只能靠 --self-id 显式排掉
+
+
+def _row_ts(row) -> float:
+    """这条记忆真正发生的时间。
+
+    1.2.5 之前 memory.add() 只会写 time.time()，于是 2022~2024 的四十万条
+    聊天记录 created_at 全等于「导入那一刻」：画像对每个老成员都说「认识
+    3 天」，半衰期衰减也算不出谁早谁晚（三年前的口癖和昨天的等价）。
+    真实时间一直躺在 meta{"ts": "2022-02-16 21:33:45"} 里，导入时写进去的，
+    只是从来没被读过。
+    """
+    try:
+        d = json.loads(row["meta"] or "{}")
+        s = str(d.get("ts") or "").strip()
+        if s:
+            return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=TZ_CN).timestamp()
+    except Exception:
+        pass
+    return float(row["created_at"] or 0)
+
+
+def _fix_time(db: str, dry_run: bool = False) -> tuple[int, int]:
+    """把 memories.created_at 按 meta.ts 重写成「这条消息真正发生的时间」。
+
+    只改 created_at，last_used_at / updated_at 一律不动。这不是保守，是必须：
+    consolidate 删「短碎话」的唯一依据是 last_used_at，四十万条老消息如果被
+    标成「2022 年就没再用过」，下一次每日整理会按衰减阈值把它们成批删掉——
+    那是原始语料，删了就永远找不回来。
+
+    返回值 (扫了多少条 note, 改了多少条)。
+    """
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    n = fixed = 0
+    try:
+        rows = conn.execute("SELECT id, created_at, meta FROM memories WHERE kind='note'")
+        for r in rows:
+            n += 1
+            ts = _row_ts(r)
+            if not ts or abs(ts - float(r["created_at"] or 0)) < 1:
+                continue
+            fixed += 1
+            if not dry_run:
+                conn.execute("UPDATE memories SET created_at=? WHERE id=?", (ts, r["id"]))
+                if fixed % 5000 == 0:
+                    conn.commit()
+                    print(f"  已修 {fixed} 条…", flush=True)
+        if not dry_run:
+            conn.commit()
+    finally:
+        conn.close()
+    return n, fixed
 
 
 def _data_dir(cfg_path: str) -> str:
@@ -219,6 +276,10 @@ def main(argv=None):
     ap.add_argument("--replay", action="store_true",
                     help="忽略水位，从头上重算（会把计数再加一遍，只在库被清空后该用）")
     ap.add_argument("--reset", action="store_true", help="清掉回填水位后退出")
+    ap.add_argument("--fix-time", action="store_true",
+                    help="按 meta 里的原始时间重写 created_at（老库导入时全写成了导入时刻）")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="先删掉这个群的画像再重算（配合 --fix-time，让「认识多久」变对）")
     ap.add_argument("--embed", action="store_true", help="顺带给记忆生成向量")
     ap.add_argument("--embed-only", action="store_true",
                     help="只补向量，不碰画像（补向量时用这个，别用 --embed）")
@@ -238,6 +299,18 @@ def main(argv=None):
     if not os.path.exists(db):
         print(f"找不到记忆库 {db}（用 --db 指定）")
         return 2
+    # ── 修时间：只动 created_at，不碰正文 ─────────────────
+    # 必须用可写连接，所以放在只读的 src 之前；也不该先加载成员库——
+    # 这一步跟谁说过话无关，多打一行「成员库是空的」只会让人以为出错了。
+    if a.fix_time:
+        n, fixed = _fix_time(db, a.dry_run)
+        if a.dry_run:
+            print(f"--dry-run：{n} 条 note 里 {fixed} 条的 created_at 和真实时间不符")
+        else:
+            print(f"修完：{n} 条 note，改了 {fixed} 条的 created_at")
+            print("接着跑 --rebuild 重算画像，「认识 N 天」才会变成真实跨度")
+        return 0
+
     members = a.members or (db + ".members.db")
     uid2qq, uid2nick, nick2qq = _members(members)
     print(f"记忆库 {db}")
@@ -321,10 +394,16 @@ def main(argv=None):
     t_all = time.time()
     for scope in scopes:
         gid = _pick_gid(scope, cfg, a.gid)
+        # 重算：先把这人的历史画像删干净。first_at 只会「为 0 时写入」，
+        # 不删的话时间戳修好了、画像里还是「认识 3 天」。
+        if a.rebuild and not a.dry_run:
+            print(pf.wipe(gid))
+            if a.limit:
+                print(f"  注意：带 --limit {a.limit} 只重算这么多条，画像会只剩这部分的统计")
         # 水位：上次处理到哪条就接着往下走。这是防重复计数的唯一手段——
         # 没有它，换个参数再跑一次（比如补 --embed）就把 msg_n 全加一遍。
-        water = 0 if a.replay else pf.backfill_mark(gid)
-        sql = ("SELECT id, text, created_at FROM memories WHERE scope=?"
+        water = 0 if (a.replay or a.rebuild) else pf.backfill_mark(gid)
+        sql = ("SELECT id, text, created_at, meta FROM memories WHERE scope=?"
                " AND kind='note' AND created_at>=? AND id>?")
         args = [scope, since, water]
         # 按 id 排序而不是 created_at：水位存的是 id，两者实测同序（前 5 万条
@@ -358,7 +437,7 @@ def main(argv=None):
             if a.self_id and qq == a.self_id:
                 skipped += 1
                 continue
-            ts = float(r["created_at"] or 0)
+            ts = _row_ts(r)
             ats = CQ_AT_RE.findall(body)
             for nm in AT_NICK_RE.findall(body):
                 t = nick2qq.get(nm)
