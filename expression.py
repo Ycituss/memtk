@@ -255,7 +255,12 @@ class Expression:
                 "INSERT INTO expressions(gid,scene,text,score,n_used,made_at)"
                 " VALUES(?,?,?,?,0,?)"
                 " ON CONFLICT(gid,text) DO UPDATE SET"
-                "  scene=excluded.scene, score=MAX(score, excluded.score), made_at=excluded.made_at",
+                # 这里必须是「加」不是 MAX：MAX 只会留下第一次的值，注释里说的
+                # 「两批都提到它说明它典型」就永远不成立——重复学同一句话分数不动，
+                # 挑表达时它和只出现过一次的句子同分。上限 1.0 防止刷满。
+                "  scene=excluded.scene,"
+                "  score=MIN(1.0, score+0.15),"
+                "  made_at=excluded.made_at",
                 (str(gid), scene, text, float(score), now))
             added += 1
         self.conn.commit()

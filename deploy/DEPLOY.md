@@ -432,6 +432,20 @@ docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_c
 四十万条大约 3~5 分钟（实测 2000 条/秒）。跑完最后会打「清理长尾词」和
 「画像规模」两段，看一眼人数对不对。
 
+**回填有水位，可以反复跑。** 每处理 500 条就把「读到第几条」记进画像库
+（`backfill_state` 表），下次从那里接着走，不会把「说过 2000 句」加成 4000。
+所以：
+
+- 先 `--limit 2000` 试水，满意了去掉 `--limit` 继续——它只会处理剩下的。
+- 中途断了（Ctrl-C / 掉线）直接重跑，从断点开始。
+- 确实要从头重算（画像库被清空过、或导入顺序乱了）：先 `--reset` 清水位，
+  或者单次加 `--replay`。**这两个都会把计数再加一遍**，只在明确知道后果时才用。
+
+```bash
+# 清水位（不清数据），之后下一次回填从头开始
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --reset'
+```
+
 **② 学表达**（可选，会花 token）—— 让模型读一批群聊，提炼这个群的说话方式。
 一次 200 条样本、分 4 批调用，几毛钱。
 
@@ -460,11 +474,11 @@ DeepSeek 只有 chat 接口，没有 `/embeddings`，填 deepseek 的模型名�
 
 ```bash
 docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json \
-  --embed --embed-limit 2000'
+  --embed-only --embed-limit 2000'
 ```
 
 `#状态` 里会显示「向量：xxx」；如果配了但库里没向量，启动日志会直说
-「先跑 backfill.py --embed」。
+「先跑 backfill.py --embed-only」。
 
 ---
 
@@ -616,8 +630,9 @@ compose 里已经限制成 `10m × 3` 个文件，不会撑爆磁盘。
 | `update.sh` 报 sha256 对不上 | 传输中断 | 重传，两个文件一起传 |
 | 记忆库起不来，日志提 FTS5 | 用了 alpine 镜像 | 镜像必须是 `python:3.11-slim-bookworm` |
 | `#状态` 里画像一直是 0 人 | 没跑过回填，或者画像被计划任务/`#设置 画像 关` 关掉了 | 先 `backfill.py`，再确认 `#画像` 显示「开」 |
-| 配了 `#设置 向量` 但检索没变好 | 库里没有向量（新配的模型不会自动补历史） | 跑 `backfill.py --embed --embed-limit 2000`，看启动日志有没有「先跑 backfill.py --embed」 |
+| 配了 `#设置 向量` 但检索没变好 | 库里没有向量（新配的模型不会自动补历史） | 跑 `backfill.py --embed-only --embed-limit 2000`（不要用 `--embed`，那会顺带重算画像） |
 | 回填后 `#人物` 说「数据太少」 | 只回填了很少的 `--limit`，或者成员库对不上（日志里会警告「成员库是空的」） | 去掉 `--limit` 全量跑一次 |
+| `#人物` 里「说过 N 次话」明显超过记忆库条数 | 1.2.0 及更早的回填没有水位，同一批消息被算了两遍 | 1.2.1 起有水位不会再翻倍；历史脏数据只能清掉 `profiles.db` 重跑，或接受偏差（画像只是语气参考） |
 | 表达一直是「还没学过」 | 没跑过 `expression.py learn`（这是刻意的，学要花 token，绝不在聊天里自动跑） | 见 5.6 第 ② 步 |
 
 ---
@@ -637,6 +652,8 @@ du -sh /opt/qqbot/data /opt/qqbot/backups           # 看占用
 # ── 画像 / 表达（在容器里跑，不在宿主机）────────────
 docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --dry-run'
 docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json'
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --reset'        # 清水位（下次回填从头）
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --embed-only --embed-limit 2000'  # 只补向量
 docker exec -it qqchat sh -c 'cd /app && python expression.py learn --config /data/bot_config.json --samples 200 --dry-run'
 docker exec -it qqchat sh -c 'cd /app && python expression.py list --config /data/bot_config.json'
 

@@ -103,6 +103,17 @@ CREATE TABLE IF NOT EXISTS expressions(
     UNIQUE(gid, text)
 );
 CREATE INDEX IF NOT EXISTS ix_exp_gid ON expressions(gid, score DESC);
+
+-- 回填水位：记「这个群的历史已经处理到 memories 的哪一条」。
+-- 没有这张表，backfill.py 每跑一次就把 msg_n / 词频 / 关系全量再加一遍——
+-- 跑两遍「说过 2000 句」变 4000 句，而用户完全看不出是重复计数。
+-- last_id 用的是 memories.id（自增，实测与 created_at 同序），
+-- 所以只存一个整数就够，不用存已处理 id 集合。
+CREATE TABLE IF NOT EXISTS backfill_state(
+    gid     TEXT PRIMARY KEY,
+    last_id INTEGER NOT NULL DEFAULT 0,
+    done_at REAL NOT NULL DEFAULT 0
+);
 """
 
 # 老库升级：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，必须单独 ALTER。
@@ -232,19 +243,30 @@ def _val(row, key, default=None):
 
 
 def _span_text(first: float, last: float, now: float) -> str:
-    """把「认识多久、还在不在」说成一句人话。"""
+    """把「认识多久、还在不在」说成一句人话。
+
+    「还在不在」这半句不能省：一个人半年前很活跃、之后再没露过面，如果只说
+    「认识 1 年」，模型会把他当常客，回复时按熟人语气说话，落差很明显。
+    """
     if not first:
         return ""
     days = (now - first) / 86400
     if days < 1:
         return "今天刚冒头"
     if days < 7:
-        return f"认识 {int(days)} 天"
-    if days < 60:
-        return f"认识 {int(days // 7)} 周"
-    if days < 730:
-        return f"认识 {int(days // 30)} 个月"
-    return f"认识 {int(days // 365)} 年"
+        span = f"认识 {int(days)} 天"
+    elif days < 60:
+        span = f"认识 {int(days // 7)} 周"
+    elif days < 730:
+        span = f"认识 {int(days // 30)} 个月"
+    else:
+        span = f"认识 {int(days // 365)} 年"
+    # 一个月没露面就点一句。40 天而不是 30 天：偶尔出个差、放个假很正常，
+    # 把「最近一次说话在 31 天前」写进提示词只会让模型说话变得小心翼翼。
+    if last and (now - last) / 86400 >= 40:
+        gone = int((now - last) / 86400)
+        return f"{span}，但最近 {gone // 30} 个月没露面"
+    return span
 
 
 def _active_hours(mask: int) -> str:
@@ -287,7 +309,7 @@ def _dedupe_terms(rows, limit: int) -> list[str]:
 class Portrait:
     """一个群一份画像。所有方法都在 worker 线程里调用，单线程访问 SQLite。"""
 
-    def __init__(self, path: str, cfg, now: float | None = None, self_qq: str = ""):
+    def __init__(self, path: str, cfg, self_qq: str = ""):
         self.path = path
         self.cfg = cfg
         # 机器人自己的 QQ。必须显式传进来：cfg 是配置对象，里面没有这个字段，
@@ -441,7 +463,7 @@ class Portrait:
             (gid, a, b, 1 if out else 0, 0 if out else 1, ts,
              1 if out else 0, 0 if out else 1))
 
-    def note_feed(self, gid: str, qq: str, ts: float) -> None:
+    def note_feed(self, gid: str, qq: str) -> None:
         if not self.enabled or not self.conn or not qq:
             return
         try:
@@ -457,6 +479,10 @@ class Portrait:
         try:
             self.conn.execute(
                 "UPDATE members_profile SET at_bot_n=at_bot_n+1 WHERE gid=? AND qq=?", (str(gid), str(qq)))
+            # 这三个 note_* 都是低频事件（投喂/被喊/被回），而且它们是判断
+            # 「这人跟机器人什么关系」的唯一证据。原来只有 note_feed 提交，
+            # 另两个挂在 observe 的批量提交上——进程被杀就白记了。
+            self.conn.commit()
         except Exception as e:
             print(f"  [portrait] 记喊人失败: {e}")
 
@@ -467,6 +493,7 @@ class Portrait:
         try:
             self.conn.execute(
                 "UPDATE members_profile SET got_n=got_n+1 WHERE gid=? AND qq=?", (str(gid), str(qq)))
+            self.conn.commit()
         except Exception as e:
             print(f"  [portrait] 记回复失败: {e}")
 
@@ -476,6 +503,51 @@ class Portrait:
                 self.conn.commit()
             except Exception:
                 pass
+
+    # ── 回填水位 ─────────────────────────────────────────
+    def backfill_mark(self, gid: str) -> int:
+        """这个群的历史已经处理到哪条 memories.id。没跑过回填返回 0。"""
+        if not self.conn:
+            return 0
+        try:
+            r = self.conn.execute(
+                "SELECT last_id FROM backfill_state WHERE gid=?", (str(gid),)).fetchone()
+            return int(r["last_id"] or 0) if r else 0
+        except Exception:
+            return 0
+
+    def backfill_advance(self, gid: str, last_id: int, commit: bool = True) -> None:
+        """把水位推到 last_id。只增不减——回填是顺序处理的，倒退会让旧消息重算。"""
+        if not self.conn:
+            return
+        try:
+            self.conn.execute(
+                "INSERT INTO backfill_state(gid,last_id,done_at) VALUES(?,?,?)"
+                " ON CONFLICT(gid) DO UPDATE SET"
+                "  last_id=MAX(last_id, excluded.last_id), done_at=excluded.done_at",
+                (str(gid), int(last_id), time.time()))
+            if commit:
+                self.conn.commit()
+        except Exception as e:
+            print(f"  [portrait] 记回填水位失败: {type(e).__name__}: {e}")
+
+    def backfill_reset(self, gid: str = "") -> str:
+        """清水位，让下一次回填从头上重算。
+
+        重算等于把计数再加一遍，所以只在画像库被清空过、或者历史导入顺序乱了
+        的时候才该用。调用方必须明确知道这一点。
+        """
+        if not self.conn:
+            return "库打不开"
+        try:
+            if gid:
+                cur = self.conn.execute("DELETE FROM backfill_state WHERE gid=?", (str(gid),))
+            else:
+                cur = self.conn.execute("DELETE FROM backfill_state")
+            self.conn.commit()
+            return f"水位已清（{max(0, cur.rowcount)} 个群）"
+        except Exception as e:
+            return f"清水位失败：{type(e).__name__}: {e}"
 
     # ── 取用（拼注入块）───────────────────────────────────
     def member_card(self, gid: str, qq: str, now: float | None = None) -> str:
@@ -720,7 +792,7 @@ class Portrait:
         except Exception:
             return set()
 
-    def inject(self, gid: str, qq: str, nick: str = "",
+    def inject(self, gid: str, qq: str,
                now: float | None = None, budget: int | None = None) -> str:
         """拼成提示词里的一段。没有内容就返回空串，让调用方保持原样。
 
@@ -849,8 +921,13 @@ class Portrait:
             rel = self.conn.execute("SELECT COUNT(*) c FROM relations WHERE gid=?", (str(gid),)).fetchone()
             people = int(r["c"] or 0)
             msgs = int(r["m"] or 0)
+            # 水位放在这里是有用的：用户看到「回填至 id 4000」就知道跑过、
+            # 跑到哪，而不是每次都得翻日志猜「到底补没补上历史」。
+            mark = self.backfill_mark(gid)
+            tail = f" / 回填至 id {mark}" if mark else " / 未回填历史"
             return (f"画像：{people} 人 / {msgs} 句 / 群说法 {t['c']} 个 / 关系 {rel['c']} 对"
-                    f" / 自我认知{'开' if self.cfg.get('portrait.self_enabled') else '关'}")
+                    f" / 自我认知{'开' if self.cfg.get('portrait.self_enabled') else '关'}"
+                    + tail)
         except Exception as e:
             return f"画像：读取失败（{type(e).__name__}）"
 

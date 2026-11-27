@@ -67,6 +67,8 @@ SET_KEYS = {
     # 角色相关
     "白饭": "persona.bowl_max", "饭量": "persona.bowl_max",
     "掉饭": "persona.decay_hours", "饿": "persona.weak_below",
+    # 「半衰期」已经被词表占用了，情绪的单独给一个名字，避免歧义
+    "情绪半衰期": "persona.va_half_life_min", "心情半衰期": "persona.va_half_life_min",
     "投喂量": "persona.feed_command",
     "概率": "chatter.chance", "接话": "chatter.chance",
     "上下文": "chatter.context_n", "冒泡": "chatter.idle_minutes",
@@ -86,6 +88,7 @@ SET_KEYS = {
     "自我": "portrait.self_enabled", "自我认知": "portrait.self_enabled",
     "画像预算": "portrait.budget", "说法门槛": "portrait.term_min",
     "半衰期": "portrait.half_life_days", "衰减": "portrait.half_life_days",
+    "通用词": "portrait.common_ratio", "通用词比例": "portrait.common_ratio",
     # 表达两项：总开关和每次挑几条
     "表达": "expression.enabled", "语气": "expression.enabled",
     "表达条数": "expression.pick", "表达预算": "expression.budget",
@@ -137,6 +140,7 @@ HELP = """设置命令（只有管理号能用，其他人发这些不会有任�
 以上三项发「#设置 key 清空」可恢复成跟随环境变量
 #人物         看这个群说话最多的人（画像，纯本地统计不花钱）
 #人物 123456   看某个人的画像，也可以 #人物 昵称
+#人物 张三 李四  看两个人熟不熟（谁主动找谁、来往对不对等）
 #说法         看这个群反复出现的说法，这些词会拼进提示词
 #画像         画像采集规模、注入预算、自我认知开关
 #表达         看这个群学到了哪些说话的样子（离线学，聊天时零调用）
@@ -144,7 +148,7 @@ HELP = """设置命令（只有管理号能用，其他人发这些不会有任�
 #设置 自我 开   开启「自我认知」：让模型定期总结自己在群里的处境（会花 token）
 #设置 半衰期 45  口头禅和关系的衰减半衰期（天）。0 = 不衰减
 #设置 表达 关   关掉表达注入（学到的还留着，只是不用）
-#设置 向量 bge-m3   启用向量检索（要先跑 backfill.py --embed 回填向量）
+#设置 向量 bge-m3   启用向量检索（要先跑 backfill.py --embed-only 回填向量）
 #设置 整理 24   每几小时整理一次记忆（0 = 关，只清从没被检索过的旧碎片）
 #重载         立刻重读配置文件（改文件本来就会自动生效，这个用于马上看结果）
 #帮助         这张表"""
@@ -283,11 +287,42 @@ class Admin:
             return "\n".join(lines)
 
         kw = " ".join(args).strip()
+
+        # 两个人名当参数时，查的是「这俩人熟不熟」。昵称里可能有空格，
+        # 所以先试着在第一个空格处切开——两边都能找到人才按两人处理。
+        if len(args) >= 2:
+            a_hit = p.find_member(gid, args[0])
+            b_hit = p.find_member(gid, " ".join(args[1:])) if a_hit else None
+            if a_hit and b_hit and a_hit["qq"] != b_hit["qq"]:
+                return self._two(p, gid, a_hit, b_hit)
+
         hit = p.find_member(gid, kw)
         if not hit:
             return f"没找到「{kw}」的记录。可能他没说过话，或者昵称不一样"
+        # 关系不用另外拼：member_card 里已经带「常主动找谁」了，再加一遍会重复
         card = p.member_card(gid, hit["qq"]) or "（数据太少，说不上什么）"
         return f"{hit['nick'] or hit['qq']}（{hit['qq']}）\n{card}"
+
+    def _two(self, p, gid: str, a: dict, b: dict) -> str:
+        """两个人的关系。原先 relationship() 写好了却没接进来，
+        于是「谁跟谁熟」只有提示词里看得到，人发命令看不到。"""
+        na = a["nick"] or a["qq"]
+        nb = b["nick"] or b["qq"]
+        txt, n = p.relationship(gid, a["qq"], b["qq"])
+        back, n2 = p.relationship(gid, b["qq"], a["qq"])
+        if not txt and not back:
+            return f"{na} 和 {nb} 还没有过互动（@ 或引用回复都算）"
+        lines = [f"{na} ↔ {nb}"]
+        lines.append(f"· {na} 主动找 {nb}：{txt or '没主动过'}（折算 {n} 次）")
+        lines.append(f"· {nb} 主动找 {na}：{back or '没主动过'}（折算 {n2} 次）")
+        # 单向才说明问题：一头热和互相搭话，在群里是完全不同的两种人
+        if n and not n2:
+            lines.append(f"基本上只有 {na} 在找 {nb}")
+        elif n2 and not n:
+            lines.append(f"基本上只有 {nb} 在找 {na}")
+        elif max(n, n2) >= 1 and min(n, n2) / max(n, n2) >= 0.5:
+            lines.append("两个人来往得挺对等")
+        return "\n".join(lines)
 
     def _style(self, gid: str) -> str:
         p = self._pf()

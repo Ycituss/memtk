@@ -61,7 +61,7 @@ CTX_MAX = 40          # 内存里最多留 40 条，注入时再按配置截取
 class Persona:
     """每个群一份状态。所有方法都在 worker 那个线程里调用，不用加锁。"""
 
-    def __init__(self, path: str, cfg, now: float | None = None):
+    def __init__(self, path: str, cfg):
         self.path = path
         self.cfg = cfg
         self.last_save = 0.0
@@ -440,9 +440,6 @@ class Persona:
             who = "我" if src == "bot" else nick
             out.append(f"[{hhmm}] {who}: {text}")
         return "\n".join(out)
-
-    def clear_ctx(self, gid: str) -> None:
-        self.ctx.pop(str(gid), None)
 
     # ── 状态小结（给 #状态 用）────────────────────────────
     def status_line(self, gid: str, now: float | None = None) -> str:

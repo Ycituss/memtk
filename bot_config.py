@@ -87,6 +87,9 @@ DEFAULTS = {
         "feed_command": 5,   # #投喂 加几碗
         "feed_text": 1,      # 聊天里顺口提到投喂，加几碗
         "feed_gap_s": 60,    # 同一人投喂的最小间隔秒，防连点刷饭
+        # 情绪坐标（valence/arousal）回归静息点的半衰期。45 分钟意味着
+        # 「被夸一下」大概一节课就淡掉，不会一整天都雀跃。0 = 不回归。
+        "va_half_life_min": 45,
     },
     "chatter": {
         "enabled": True,     # 要不要主动接话
@@ -117,6 +120,9 @@ DEFAULTS = {
         # 「近期作息」的窗口（天）。超过这个窗口没说话，近期时段清零重算，
         # 免得换了班的人永远挂着两年前的作息。
         "recent_window_days": 30,
+        # 一个词「多少人说过」占比超过这个值就当通用词丢掉。40% 是实测的界：
+        # 「真的/好看/一个」这类过半成员都用，群梗只有一小撮人反复说。
+        "common_ratio": 0.45,
         # 自我认知：让模型定期总结「我在这个群是什么处境」。这是本模块唯一
         # 花 token 的地方，默认关——画像的价值在省心，不该偷偷加账单。
         "self_enabled": False,
@@ -132,7 +138,7 @@ DEFAULTS = {
         "max_tokens": 800,   # 模型生成上限。角色话短，留足余量不会被截
         "temperature": 0.7,  # 角色要有点随机性，0.3 会说话太板正
         # 检索时要不要带查询向量。只有 llm.embed_model 填了才真正生效，
-        # 且库里得先有向量（跑 backfill.py --embed）。每次回复多一次
+        # 且库里得先有向量（跑 backfill.py --embed-only）。每次回复多一次
         # embeddings 调用，约 100ms；嫌慢就把这项关掉。
         "embed": True,
     },
@@ -160,6 +166,7 @@ NUM_RULES = {
     "persona.bowl_max": (int, 1, 999, "白饭上限"),
     "persona.weak_below": (float, 0.0, 99.0, "虚弱阈值"),
     "persona.decay_hours": (float, 0.0, 720.0, "自然掉饭间隔小时"),
+    "persona.va_half_life_min": (float, 0.0, 10080.0, "情绪回归静息点的半衰期（分钟）"),
     "persona.per_reply": (int, 0, 20, "每句话扣饭"),
     "persona.feed_command": (int, 0, 99, "命令投喂加饭"),
     "persona.feed_text": (int, 0, 99, "随口投喂加饭"),
@@ -179,6 +186,7 @@ NUM_RULES = {
     "portrait.self_keep": (int, 1, 10, "自我认知留几条"),
     "portrait.half_life_days": (int, 0, 3650, "词表与关系的半衰期天数"),
     "portrait.recent_window_days": (int, 1, 3650, "近期作息的统计窗口天数"),
+    "portrait.common_ratio": (float, 0.0, 1.0, "通用词的人数占比上限"),
     "record.consolidate_hours": (int, 0, 720, "多少小时整理一次记忆（0=关）"),
     "record.consolidate_half_life": (int, 1, 3650, "记忆衰减半衰期天数"),
     "record.consolidate_floor": (float, 0.0, 1.0, "记忆清理阈值"),
@@ -622,6 +630,3 @@ class Config:
         if em:
             s += f"｜向量 {em}"
         return s
-
-    def snapshot(self) -> str:
-        return json.dumps(self.data, ensure_ascii=False, indent=2)

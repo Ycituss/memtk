@@ -399,7 +399,7 @@ class Bot:
             self._vec_ready = False
         if em and not self._vec_ready:
             print(f"[search] 已配向量模型 {em}，但库里还没有向量——先跑 "
-                  f"backfill.py --embed，在此之前走纯词法")
+                  f"backfill.py --embed-only，在此之前走纯词法")
         elif em:
             print(f"[search] 向量检索开｜模型 {em}")
         else:
@@ -796,7 +796,7 @@ class Bot:
         # 投喂先认。这是玩法的一部分，任何群成员都能喂，不走管理权限。
         fed = self.detect_feed(gid, qq, nick_now, text, ts)
         if fed and self.profile:
-            self.profile.note_feed(gid, qq, ts)
+            self.profile.note_feed(gid, qq)
 
         # 回写要放在「是否 @ 我」之前：群里没 @ 机器人说的话同样是记忆。
         wrote_mid = None
@@ -1021,7 +1021,9 @@ class Bot:
         about = ""
         if self.profile and self.profile.enabled:
             try:
-                about = self.profile.inject(gid, qq, nick)
+                # 不再传 nick：提示词里已经有「昵称(QQ)：内容」，注入层重复给名字
+                # 只是浪费预算；旧签名收了却不用，容易让人以为它能影响输出
+                about = self.profile.inject(gid, qq)
             except Exception as e:
                 print(f"  [portrait] 注入失败（忽略）: {type(e).__name__}: {e}")
 

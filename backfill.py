@@ -20,7 +20,7 @@
   python backfill.py --config /data/bot_config.json
   python backfill.py --config /data/bot_config.json --scope group:123456 --limit 50000
   python backfill.py --config /data/bot_config.json --dry-run
-  python backfill.py --config /data/bot_config.json --embed --embed-limit 2000
+  python backfill.py --config /data/bot_config.json --embed-only --embed-limit 2000
 """
 
 import argparse
@@ -108,7 +108,12 @@ def main(argv=None):
                     help="回填后不清理只出现过一次的短语（不建议）")
     ap.set_defaults(prune=True)
     ap.add_argument("--dry-run", action="store_true", help="只统计，不写库")
+    ap.add_argument("--replay", action="store_true",
+                    help="忽略水位，从头上重算（会把计数再加一遍，只在库被清空后该用）")
+    ap.add_argument("--reset", action="store_true", help="清掉回填水位后退出")
     ap.add_argument("--embed", action="store_true", help="顺带给记忆生成向量")
+    ap.add_argument("--embed-only", action="store_true",
+                    help="只补向量，不碰画像（补向量时用这个，别用 --embed）")
     ap.add_argument("--embed-limit", type=int, default=2000,
                     help="最多给多少条生成向量（每条一次 API，按需调）")
     ap.add_argument("--embed-batch", type=int, default=32)
@@ -144,10 +149,47 @@ def main(argv=None):
     src = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     src.row_factory = sqlite3.Row
 
+    # ── 纯补向量：不碰画像，也就不需要 scopes ──────────────
+    # 这条分支是为「已经回填过、只想补向量」准备的。原来的写法只给 --embed，
+    # 会把画像全量重算一遍，用户的「说过 N 句」当场翻倍（实测 2000→4000）。
+    if a.embed_only:
+        need = max(1, int(a.embed_limit))
+        em = (cfg.llm().get("embed_model") or "").strip()
+        if not em:
+            print("没有配 llm.embed_model，跳过向量回填")
+            src.close()
+            return 1
+        if a.dry_run:
+            left = src.execute(
+                "SELECT COUNT(*) c FROM memories WHERE embed IS NULL AND kind='note'"
+            ).fetchone()["c"]
+            print(f"--dry-run：库里还有 {left} 条没有向量，"
+                  f"本次最多处理 {need} 条")
+            src.close()
+            return 0
+        _embed(a, cfg, db, need, M)
+        src.close()
+        return 0
+
+    pf = Portrait(os.path.join(cdir, "profiles.db"), _ForcePortraitCfg(cfg),
+                  self_qq=getattr(cfg, "self_qq", "") or "")
+    if not pf.enabled:
+        print("画像库打不开，退出")
+        return 2
+
+    # 清水位只需要画像库，所以放在「记忆库有没有数据」之前：库格式错乱时
+    # 恰恰最需要这个出口。
+    if a.reset:
+        print(pf.backfill_reset(a.scope.split(":", 1)[-1] if a.scope else ""))
+        pf.close()
+        src.close()
+        return 0
+
     scopes = [a.scope] if a.scope else [r[0] for r in src.execute(
         "SELECT DISTINCT scope FROM memories WHERE scope LIKE 'group:%' ORDER BY scope")]
     if not scopes:
         print("记忆库里没有 group:* 的数据")
+        src.close()
         return 1
 
     terms_cut = 0.0
@@ -158,29 +200,32 @@ def main(argv=None):
     if a.dry_run:
         terms_cut = 0.0        # dry-run 只数数，不学词
 
-    pf = Portrait(os.path.join(cdir, "profiles.db"), _ForcePortraitCfg(cfg),
-                  self_qq=getattr(cfg, "self_qq", "") or "")
-    if not pf.enabled:
-        print("画像库打不开，退出")
-        return 2
-
     t_all = time.time()
     for scope in scopes:
         gid = scope.split(":", 1)[-1] if ":" in scope else scope
+        # 水位：上次处理到哪条就接着往下走。这是防重复计数的唯一手段——
+        # 没有它，换个参数再跑一次（比如补 --embed）就把 msg_n 全加一遍。
+        water = 0 if a.replay else pf.backfill_mark(gid)
         sql = ("SELECT id, text, created_at FROM memories WHERE scope=?"
-               " AND kind='note' AND created_at>=?")
-        args = [scope, since]
+               " AND kind='note' AND created_at>=? AND id>?")
+        args = [scope, since, water]
+        # 按 id 排序而不是 created_at：水位存的是 id，两者实测同序（前 5 万条
+        # 零倒退），按 id 走才能保证「水位之后的都还没处理」。
         if a.limit:
-            sql += " ORDER BY created_at ASC LIMIT ?"
+            sql += " ORDER BY id ASC LIMIT ?"
             args.append(int(a.limit))
         else:
-            sql += " ORDER BY created_at ASC"
+            sql += " ORDER BY id ASC"
+        if water:
+            print(f"── {gid}：从 id>{water} 接着跑（水位来自上次回填）")
 
         rows = src.execute(sql, args)
         n = kept = skipped = terms_n = 0
+        last_id = water
         t0 = time.time()
         for r in rows:
             n += 1
+            last_id = max(last_id, int(r["id"] or 0))
             m = UID_RE.match(r["text"] or "")
             if not m:
                 skipped += 1
@@ -210,11 +255,21 @@ def main(argv=None):
                            at_list=ats, to_qq="", terms=use_terms)
             kept += 1
             if a.batch and n % a.batch == 0:
+                # 水位跟着进度走：中途 Ctrl-C 或者断网，下次不用从头上重来。
+                # 断在一条没跳过的消息上最稳——跳过的消息不写库，但水位推过去
+                # 也没损失（它们本来就该忽略）。
+                if not a.dry_run:
+                    pf.flush()
+                    pf.backfill_advance(gid, last_id, commit=False)
+                    pf.flush()
                 rate = n / max(0.001, time.time() - t0)
                 print(f"  {gid}: {n} 条已读（{rate:.0f}/s，词表 {terms_n} 条）")
         pf.flush()
+        if not a.dry_run and last_id > water:
+            pf.backfill_advance(gid, last_id)
         print(f"── {gid}：读 {n} 条，有效 {kept}，跳过 {skipped}，"
-              f"其中 {terms_n} 条进了词表，{time.time() - t0:.1f}s")
+              f"其中 {terms_n} 条进了词表，{time.time() - t0:.1f}s"
+              + (f"，水位 {water}→{last_id}" if not a.dry_run else ""))
 
     src.close()
 
