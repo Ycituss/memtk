@@ -792,6 +792,18 @@ class Bot:
         if not self.cfg.watches(gid):
             return
 
+        # 管理命令只认私聊：群里发命令一律不回应，连 @ 了也不回应。
+        # 原来这里是「@ 了就执行并回复」，于是 #表达 学 在群里回了一句
+        # 「只能在私聊触发」——那句提示看着像友好，实际三头不占好：
+        # 在「除投喂不主动说话」的群里又发了一次言、把管理入口的存在
+        # 告诉所有人（等于教人试探）、还让人以为这条命令本来就该在群里用。
+        # 静默才是对的；真要发命令，私聊。
+        #
+        # 命令也不进画像：它不是聊天内容。#状态/#设置 这些词一旦进了词表，
+        # 「这个群常这么说」就会冒出一堆配置命令。
+        if line is not None:
+            return
+
         # 画像采集放在「群已经在看」之后、按不说话分流之前：
         # 只听群的消息同样是这个群的社会关系，漏掉它会让画像缺一大块。
         ts_pf = ev_ts(ev)
@@ -802,22 +814,14 @@ class Bot:
 
         # 只听群：把聊天攒进记忆，然后到此为止。
         # 不结算白饭、不认投喂、不认命令、不接话、不主动冒泡——「不发言」必须
-        # 是零输出，命令的回复也算发言。命令本身也不入库，跟应答群的规矩一致
-        # （否则以后搜「群」会命中一堆配置命令）。
+        # 是零输出，命令的回复也算发言。
         if not self.cfg.in_group(gid):
-            if line is None and (self.cfg.get("record.all") or at_me):
+            if self.cfg.get("record.all") or at_me:
                 sil_ts = ev_ts(ev)
                 s_sender = ev.get("sender") or {}
                 sil_nick = s_sender.get("card") or s_sender.get("nickname") or ""
                 if self.safe_record(qq, sil_nick, text, sil_ts, mid, "human"):
                     print(f"  [live] 记下 {qq} 的 {len(text)} 字（只听群，不回应）")
-            return
-
-        if line is not None:
-            if at_me:                     # 没 @ 的命令消息静默吞掉，不解包也不入库
-                out = self.admin.run(qq, line, gid=gid)
-                if out:
-                    self.reply(gid, out, mid or None)
             return
 
         ts = ev_ts(ev)

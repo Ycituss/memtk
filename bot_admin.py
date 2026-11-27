@@ -118,9 +118,9 @@ STR_KEYS = {
 # 「清空」的几种说法：清掉后回落到环境变量 / 内置默认
 CLEAR_WORDS = {"空", "清空", "默认", "-", "none", "null", '""', "''"}
 
-HELP = """设置命令（只有管理号能用，其他人发这些不会有任何回应）
+HELP = """设置命令（只有管理号能用，且只在私聊生效；群里发这些完全不会有回应）
 
-例外：#投喂 谁都能发，那是玩法，不算设置
+例外：#投喂 谁都能发，那是玩法，不算设置，也只有它在群里会回应
 
 #状态        看当前设置、库规模、肥鱼的白饭和心情（私聊发会列出每个群）
 #群          列出两类群
@@ -447,7 +447,8 @@ class Admin:
         ])
 
     # ── 表达 ─────────────────────────────────────────────
-    def _expression(self, args: list[str], gid: str, private: bool = False) -> str:
+    def _expression(self, args: list[str], gid: str,
+                    private: bool = False) -> str | None:
         """#表达：看 / 学 / 清。
 
         原来这里只「看」，学全靠上服务器敲命令。但管理号的活动场景就是私聊，
@@ -510,16 +511,16 @@ class Admin:
                              "python expression.py learn）")
         return "\n".join(lines)
 
-    def _expr_learn(self, args: list[str], gid: str, private: bool) -> str:
+    def _expr_learn(self, args: list[str], gid: str, private: bool) -> str | None:
         """学：唯一会花 token 的命令，两道锁——管理号（run 已拦）+ 私聊。
 
-        为什么还要拦群聊：群里发一条命令，成本、耗时、结果全落在所有人眼皮
-        底下，而真正付钱的人看不到；有人起哄就会连着发。私聊是一对一，
-        谁花的钱谁自己点，这是唯一合理的授权点。
+        第一道锁在 handle()：群里出现的命令消息一律静默吞掉，连 run() 都不进。
+        这里是第二道：万一哪天有人为了「方便」把命令接回群里，花钱的操作不该
+        跟着放行。两道锁都只做「不响应」，不做「拒绝并说明」——群里任何一句
+        回话都是一次发言，而群规是除投喂不主动说话。
         """
         if not private:
-            return ("学表达会调模型（要花钱），只能在私聊触发。\n"
-                    "私聊我发「#表达 学 120」就行，学完我把结果发你。")
+            return None
         if not self.on_learn:
             return ("这个进程没接上学接口，只能用命令行：\n"
                     "docker exec -it qq-chat sh -c 'cd /app && python expression.py "
