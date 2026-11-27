@@ -419,13 +419,13 @@ docker compose -f /opt/qqbot/docker-compose.yml up -d --force-recreate qqchat
 
 ```bash
 # 先进容器，脚本都在 app 目录
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json'
 
 # 先看看会处理多少、不写库
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --dry-run'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --dry-run'
 
 # 只想补某个群、或者只补最近一年
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json \
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json \
   --scope group:123456789 --since 2025-01-01'
 ```
 
@@ -449,19 +449,27 @@ docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_c
 
 ```bash
 # 清水位（不清数据），之后下一次回填从头开始
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --reset'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --reset'
 ```
 
-**画像记在哪个群号上，必须和运行时一致。** 回填从记忆库的 scope 拿不到真实
-群号（scope 默认是 `group:bt`，见 `qq_chat.py` 的 `--scope`），所以 1.2.2 起
-改成「取配置里唯一的应答群」当 gid，并给了 `--gid` 显式指定。
+**画像记在哪个群号上，必须和运行时一致。** 记忆库是单 scope 的，而 scope 是
+人起的名字（默认 `group:bt`，见 `qq_chat.py` 的 `--scope`），里面没有「这是
+哪个群」的信息。回填只能靠下面四步决定 gid，从可信到不可信：
 
-1.2.1 及更早回填过的库，数据可能全挂在 `bt` 这个 gid 下，表现为
+1. `--gid 751244359` 显式指定
+2. 配置 `record.group`（群里发 `#设置 归属群 751244359`）——**推荐，填一次以后都对**
+3. `groups` + `listen_only` 合起来只有一个群时，用它
+4. 都不成立 → 用 scope 末段，并打印警告
+
+第 4 步**不再替你挑群**。主群往往是只听不说的那个，按顺序取「第一个」正好
+会取到测试群，那比不猜更糟。
+
+1.2.2 及更早回填过的库，数据可能全挂在 `bt` 这个 gid 下，表现为
 `#状态` 显示「画像：0 人」而回填日志说「482 人」。**不用重跑**，改个名就行：
 
 ```bash
 # 先看一眼错挂在哪
-docker exec -i qqchat python - <<'PY'
+docker exec -i qq-chat python - <<'PY'
 import sqlite3
 c = sqlite3.connect("/data/profiles.db")
 for r in c.execute("SELECT gid,COUNT(*),SUM(msg_n) FROM members_profile GROUP BY gid"):
@@ -469,20 +477,20 @@ for r in c.execute("SELECT gid,COUNT(*),SUM(msg_n) FROM members_profile GROUP BY
 PY
 
 # 改名（自动处理目标 gid 已有的实时数据）
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --regid bt:966348161'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --regid bt:751244359'
 ```
 
-多个应答群共用一个 scope 时，回填分不出哪条消息属于哪个群，会全部记到第一个
-群并打印警告；要给每个群独立画像，得让它们各自一个 scope，或分别 `--gid` 回填。
+多个群共用一个 scope 时，回填分不出哪条消息属于哪个群，只能记到
+`record.group` 指定的那个；要给每个群独立画像，得让它们各自一个 scope。
 
 **② 学表达**（可选，会花 token）—— 让模型读一批群聊，提炼这个群的说话方式。
 一次 200 条样本、分 4 批调用，几毛钱。
 
 ```bash
-docker exec -it qqchat sh -c 'cd /app && python expression.py learn \
+docker exec -it qq-chat sh -c 'cd /app && python expression.py learn \
   --config /data/bot_config.json --samples 200 --dry-run'   # 先看学到什么
 
-docker exec -it qqchat sh -c 'cd /app && python expression.py learn \
+docker exec -it qq-chat sh -c 'cd /app && python expression.py learn \
   --config /data/bot_config.json --samples 300'              # 满意了再写库
 ```
 
@@ -502,7 +510,7 @@ DeepSeek 只有 chat 接口，没有 `/embeddings`，填 deepseek 的模型名�
 然后回填向量（只处理还没有向量的，可以反复跑）：
 
 ```bash
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json \
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json \
   --embed-only --embed-limit 2000'
 ```
 
@@ -658,7 +666,7 @@ compose 里已经限制成 `10m × 3` 个文件，不会撑爆磁盘。
 | 日志 `[ver]` 和包里的版本一致，但新功能没生效 | 改了 `.py` 但没 `--force-recreate`（`restart` 不重解析 bind mount） | `update.sh` 会强制重建；手动的要 `docker compose up -d --no-deps --force-recreate qqchat` |
 | `update.sh` 报 sha256 对不上 | 传输中断 | 重传，两个文件一起传 |
 | 记忆库起不来，日志提 FTS5 | 用了 alpine 镜像 | 镜像必须是 `python:3.11-slim-bookworm` |
-| `#状态` 里画像一直是 0 人 | ① 没跑过回填，或画像被 `#设置 画像 关` 关了 ② **回填跑过、日志说几百人，状态仍是 0**：数据挂在了 scope 名（如 `bt`）上，和运行时的真实群号对不上 | ① 先 `backfill.py`，再确认 `#画像` 显示「开」 ② 1.2.2 起回填自动用应答群号；旧库跑 `backfill.py --regid bt:<真实群号>` 改名，不用重跑 |
+| `#状态` 里画像一直是 0 人 | ① 没跑过回填，或画像被 `#设置 画像 关` 关了 ② **回填跑过、日志说几百人，状态仍是 0**：数据挂在了 scope 名（如 `bt`）上，和运行时的真实群号对不上 | ① 先 `backfill.py`，再确认 `#画像` 显示「开」 ② 先 `#设置 归属群 <主群号>`，再 `backfill.py --regid bt:<主群号>` 改名，不用重跑 |
 | 配了 `#设置 向量` 但检索没变好 | 库里没有向量（新配的模型不会自动补历史） | 跑 `backfill.py --embed-only --embed-limit 2000`（不要用 `--embed`，那会顺带重算画像） |
 | 回填后 `#人物` 说「数据太少」 | 只回填了很少的 `--limit`，或者成员库对不上（日志里会警告「成员库是空的」） | 去掉 `--limit` 全量跑一次 |
 | `#人物` 里「说过 N 次话」明显超过记忆库条数 | 1.2.0 及更早的回填没有水位，同一批消息被算了两遍 | 1.2.1 起有水位不会再翻倍；历史脏数据只能清掉 `profiles.db` 重跑，或接受偏差（画像只是语气参考） |
@@ -679,12 +687,12 @@ bash /opt/qqbot/backup.sh                           # 备份一次
 du -sh /opt/qqbot/data /opt/qqbot/backups           # 看占用
 
 # ── 画像 / 表达（在容器里跑，不在宿主机）────────────
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --dry-run'
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json'
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --reset'        # 清水位（下次回填从头）
-docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --embed-only --embed-limit 2000'  # 只补向量
-docker exec -it qqchat sh -c 'cd /app && python expression.py learn --config /data/bot_config.json --samples 200 --dry-run'
-docker exec -it qqchat sh -c 'cd /app && python expression.py list --config /data/bot_config.json'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --dry-run'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --reset'        # 清水位（下次回填从头）
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --embed-only --embed-limit 2000'  # 只补向量
+docker exec -it qq-chat sh -c 'cd /app && python expression.py learn --config /data/bot_config.json --samples 200 --dry-run'
+docker exec -it qq-chat sh -c 'cd /app && python expression.py list --config /data/bot_config.json'
 
 # ── 日常 ──────────────────────────────────────────
 docker logs -f --tail 50 qq-chat                    # 跟日志

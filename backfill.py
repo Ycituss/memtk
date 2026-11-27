@@ -91,32 +91,66 @@ def _members(members_db: str) -> tuple[dict[str, str], dict[str, str], dict[str,
     return uid2qq, uid2nick, nick2qq
 
 
+_WARNED: set[str] = set()
+
+
 def _pick_gid(scope: str, cfg, override: str = "") -> str:
     """决定这条 scope 的数据该记到哪个 gid 上。
 
-    这里曾经写的是 scope.split(":")[-1]，也就是「把 scope 名当群号用」。
+    这里原来写的是 scope.split(":")[-1]，也就是「把 scope 名当群号用」。
     默认 scope 是 group:bt（qq_chat.py 的 --scope 默认值），于是四十万条历史
-    全被记到 gid='bt' 名下；而运行时用的是 QQ 事件里的真实 group_id，
-    #状态 去查 966348161 当然一个人都查不到。回填白跑，还白花一个多小时。
+    全记在 gid='bt' 名下；运行时用的却是 QQ 事件里的真实 group_id。两边永远
+    对不上，表现是回填日志说「482 人」、#状态 说「画像：0 人」。
 
-    优先用配置里唯一的应答群：那是运行时真正会来查的号，唯一能对上的答案。
-    多个应答群时记忆库只有一个 scope，分不出哪条属于哪个群，只能都归第一个，
-    并在日志里说清楚——总比默默写一个查不到的 gid 好。
+    现在的顺序，从最可信到最不可信：
+      1. --gid 显式指定
+      2. 配置 record.group（#设置 归属群，一次填好，以后都对）
+      3. groups + listen_only 合起来只有一个群 —— 唯一没有歧义的情况
+      4. 以上都没有，退回 scope 末段；它若不是群号，明确警告
+
+    第 4 步不再「猜第一个群」：主群常常是只听不说的那个，按顺序取第一个
+    恰好会取到测试群，比不猜更糟。
     """
     if override:
         return str(override).strip()
+
+    declared = ""
     try:
-        gs = [str(g).strip() for g in (cfg.groups() or []) if str(g).strip()]
+        declared = str(cfg.get("record.group", "") or "").strip()
+    except Exception:
+        declared = ""
+    if declared:
+        return declared
+
+    gs: list[str] = []
+    try:
+        gs = [str(x).strip() for x in (cfg.groups() or [])]
+        gs += [str(x).strip() for x in (cfg.listen_only() or [])]
     except Exception:
         gs = []
+    # 去重但不打乱顺序；groups 和 listen_only 可能都写着同一个号
+    gs = [x for x in dict.fromkeys(gs) if x]
     if len(gs) == 1:
         return gs[0]
-    if len(gs) > 1:
-        print(f"警告：配置里有 {len(gs)} 个应答群（{'、'.join(gs)}），而记忆库只有一个"
-              f" scope，分不出每条消息属于哪个群；全部按第一个群 {gs[0]} 记。"
-              f"\n      要给每个群独立画像，得让它们各自一个 scope，或分别 --gid 回填。")
-        return gs[0]
-    return scope.split(":", 1)[-1] if ":" in scope else scope
+
+    tail = scope.split(":", 1)[-1] if ":" in scope else scope
+    if not tail.isdigit() and scope not in _WARNED:
+        _WARNED.add(scope)
+        print(f"警告：scope「{scope}」的 {tail!r} 不是群号，这些数据会记到 gid={tail!r} 上，"
+              f"而运行时查的是真实群号——#状态 会显示「画像：0 人」，看起来像回填没跑。")
+        if len(gs) > 1:
+            # 两个群都在看时绝不替用户挑：主群往往是只听不说的那个，
+            # 按顺序取「第一个」多半取到的是测试群，比不猜更糟。
+            print(f"      你现在看着 {len(gs)} 个群（{'、'.join(gs)}），回填分不出这批历史"
+                  f"属于哪个，得你指定：")
+            print(f"        · 群里发「#设置 归属群 <主群号>」，以后回填自动认")
+            print(f"        · 这次加 --gid <主群号>")
+        else:
+            print(f"      修法（二选一）：")
+            print(f"        · 群里发「#设置 归属群 {gs[0] if gs else '<主群号>'}」，以后回填自动认")
+            print(f"        · 这次直接加 --gid {gs[0] if gs else '<主群号>'}")
+    return tail
+
 
 
 def _regid(pf, old: str, new: str) -> int:

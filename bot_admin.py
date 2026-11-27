@@ -94,6 +94,9 @@ SET_KEYS = {
     "表达条数": "expression.pick", "表达预算": "expression.budget",
     # 记忆整理：0 = 不整理
     "整理": "record.consolidate_hours", "记忆整理": "record.consolidate_hours",
+    # 记忆库/画像归属哪个群。记忆库是单 scope 的，scope 名不是群号，
+    # 回填画像只能靠这一项知道历史属于谁——不填就可能记到没人查的 gid 上。
+    "归属群": "record.group", "主群": "record.group", "记忆群": "record.group",
     # 向量模型是字符串项，走 STR_KEYS
     "向量": "llm.embed_model", "embed": "llm.embed_model",
     # 接口三项是字符串，走单独的 STR_KEYS 分支（数字规则管不到）
@@ -108,6 +111,7 @@ STR_KEYS = {
     "llm.base_url": ("接口地址", False),
     "llm.model": ("模型名", False),
     "llm.embed_model": ("向量模型", False),
+    "record.group": ("记忆库归属群", False),
 }
 
 # 「清空」的几种说法：清掉后回落到环境变量 / 内置默认

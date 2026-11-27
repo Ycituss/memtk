@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 7
+CONFIG_VERSION = 8
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -70,6 +70,12 @@ DEFAULTS = {
     "record": {
         "enabled": True,     # 是否把群聊写进记忆库
         "all": True,         # True=记全部群聊，False=只记 @ 机器人的
+        # 记忆库归属的群号。记忆库是单 scope 的，而 scope 是人为起的名字
+        # （默认 group:bt），里面没有「这是哪个群」的信息——回填画像时只能
+        # 靠这一项知道历史属于谁。不写，回填会把四十万条记到一个运行时永远
+        # 查不到的 gid 上，#状态 显示「画像：0 人」，而日志说「482 人」。
+        # 有多个群时必填：它同时决定「分不出的那些消息算谁的」。
+        "group": "",
         # 每天整理一次记忆：按半衰期衰减，清掉「短碎话 + 从没被检索到」的。
         # 0 = 关。只做衰减清理，不做相似合并——合并是 O(n²)，四十万条要跑几小时。
         # 长内容一律不动：原始消息删了找不回来，那是语料不是垃圾。
@@ -442,6 +448,21 @@ class Config:
                 seen_l.add(s)
                 out_l.append(s)
             d["listen_only"] = out_l
+
+        # 记忆库归属群：空 = 不声明（单群时回填自己猜，多群时必须写）。
+        # 写了就必须是个像群号的号，而且要真在看这个群——写一个不在
+        # groups/listen_only 里的号，画像会记到没人查的地方，等于白填。
+        rg = d.get("record")
+        if isinstance(rg, dict):
+            gv = str(rg.get("group") or "").strip()
+            if gv and not QQ_RE.match(gv):
+                errs.append(f"record.group={gv!r} 不是合法群号（5-12 位数字）")
+            elif gv and gv not in (set(d.get("groups") or []) |
+                                   set(d.get("listen_only") or [])):
+                errs.append(f"record.group={gv!r} 不在 groups / listen_only 里，"
+                            f"这个群根本不会被记录，画像会记到没人看的地方")
+            else:
+                rg["group"] = gv
 
         p = d.get("prefix")
         if not isinstance(p, str) or len(p) != 1:
