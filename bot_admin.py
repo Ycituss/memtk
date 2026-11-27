@@ -37,6 +37,10 @@ VERBS = {
     "设置": "set", "set": "set",
     "管理": "admin", "admin": "admin",
     "重载": "reload", "reload": "reload", "重读": "reload",
+    # 画像三件：谁是谁（人物）、群里怎么说（说法）、整体统计（画像）
+    "人物": "who", "who": "who", "成员": "who",
+    "说法": "style", "style": "style", "口头禅": "style", "黑话": "style",
+    "画像": "portrait", "portrait": "portrait",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -74,6 +78,11 @@ SET_KEYS = {
     "静音起": "chatter.idle_quiet_from", "免打扰起": "chatter.idle_quiet_from",
     "静音止": "chatter.idle_quiet_to", "免打扰止": "chatter.idle_quiet_to",
     "最短": "chatter.min_len", "长度门槛": "chatter.min_len",
+    # 画像三项。注意「画像」在这里是配置键（#设置 画像 关），
+    # 单独发 #画像 走的是查看统计的动词分支，两者不冲突。
+    "画像": "portrait.enabled", "注入": "portrait.inject",
+    "自我": "portrait.self_enabled", "自我认知": "portrait.self_enabled",
+    "画像预算": "portrait.budget", "说法门槛": "portrait.term_min",
     # 接口三项是字符串，走单独的 STR_KEYS 分支（数字规则管不到）
     "key": "llm.api_key", "密钥": "llm.api_key", "apikey": "llm.api_key",
     "url": "llm.base_url", "接口": "llm.base_url", "地址": "llm.base_url",
@@ -115,6 +124,12 @@ HELP = """设置命令（只有管理号能用，其他人发这些不会有任�
 #设置 url https://...  换接口地址
 #设置 模型 deepseek-flash
 以上三项发「#设置 key 清空」可恢复成跟随环境变量
+#人物         看这个群说话最多的人（画像，纯本地统计不花钱）
+#人物 123456   看某个人的画像，也可以 #人物 昵称
+#说法         看这个群反复出现的说法，这些词会拼进提示词
+#画像         画像采集规模、注入预算、自我认知开关
+#设置 画像 关   关掉画像采集（#设置 注入 关 只关注入、继续记）
+#设置 自我 开   开启「自我认知」：让模型定期总结自己在群里的处境（会花 token）
 #重载         立刻重读配置文件（改文件本来就会自动生效，这个用于马上看结果）
 #帮助         这张表"""
 
@@ -124,7 +139,7 @@ class Admin:
 
     def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
                  dry_run: bool = False, self_id: str = "", on_llm=None,
-                 persona=None):
+                 persona=None, profiles=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -134,6 +149,9 @@ class Admin:
         self.on_llm = on_llm
         # (gid) -> str：取某个群的白饭/情绪状态，给 #状态 用
         self.persona = persona
+        # () -> Portrait|None：画像实例是 boot() 之后才有的，所以用取值函数
+        # 而不是直接传对象，否则 Admin 在 __init__ 里只能拿到 None
+        self._profiles = profiles
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -210,7 +228,78 @@ class Admin:
             return self._admin(qq, args)
         if verb == "reload":
             return self._reload()
+        if verb == "who":
+            return self._who(args, gid)
+        if verb == "style":
+            return self._style(gid)
+        if verb == "portrait":
+            return self._portrait(gid)
         return None
+
+    def _pf(self):
+        """取画像实例。boot() 之前、或画像关了，都返回 None。"""
+        try:
+            p = self._profiles() if self._profiles else None
+        except Exception:
+            return None
+        return p if p and getattr(p, "enabled", False) else None
+
+    # ── 画像三件 ─────────────────────────────────────────
+    def _who(self, args: list[str], gid: str) -> str:
+        p = self._pf()
+        if not p:
+            return "画像没开（配置文件里 portrait.enabled=true 才采）"
+        if not gid:
+            return "这个命令要在群里发；私聊的话得带上群号，现在没实现跨群查人"
+        if not args:
+            rows = p.top_members(gid, 8)
+            if not rows:
+                return "这个群还没攒到画像：说几句话以后再看"
+            lines = [f"说话最多的人（{gid}）"]
+            for r in rows:
+                card = p.member_card(gid, r["qq"]) or "（还没什么可说的）"
+                lines.append(f"· {r['nick'] or r['qq']}：{card}")
+            lines.append("要看某个人发 #人物 QQ号 或 #人物 昵称")
+            return "\n".join(lines)
+
+        kw = " ".join(args).strip()
+        hit = p.find_member(gid, kw)
+        if not hit:
+            return f"没找到「{kw}」的记录。可能他没说过话，或者昵称不一样"
+        card = p.member_card(gid, hit["qq"]) or "（数据太少，说不上什么）"
+        return f"{hit['nick'] or hit['qq']}（{hit['qq']}）\n{card}"
+
+    def _style(self, gid: str) -> str:
+        p = self._pf()
+        if not p:
+            return "画像没开"
+        if not gid:
+            return "这个命令要在群里发"
+        terms = p.group_style(gid, limit=12)
+        if not terms:
+            need = self.cfg.get("portrait.term_min", 5)
+            return f"还没攒出这个群的说法（一个词至少出现 {need} 次才算）"
+        return (f"这个群常这么说（出现 ≥{self.cfg.get('portrait.term_min', 5)} 次）：\n"
+                + "、".join(terms)
+                + "\n\n这些词会拼进提示词，让她说话像这个群里的人")
+
+    def _portrait(self, gid: str) -> str:
+        p = self._pf()
+        if not p:
+            return ("画像：关\n"
+                    "开：配置文件 portrait.enabled=true，或 #设置 画像 开")
+        if not gid:
+            return "画像要在群里看（数据是按群存的）"
+        on = self.cfg.get("portrait.inject", True)
+        return "\n".join([
+            p.stats(gid),
+            f"注入：{'开' if on else '关（只记不注）'}"
+            f"｜预算 {self.cfg.get('portrait.budget', 120)} 字",
+            f"口头禅门槛：一个人出现 {self.cfg.get('portrait.member_term_min', 3)} 次",
+            f"自我认知：{'开' if self.cfg.get('portrait.self_enabled') else '关'}"
+            f"（开了才会花 token，默认关）",
+            "看人：#人物 / #人物 昵称；看说法：#说法",
+        ])
 
     # ── 状态 ─────────────────────────────────────────────
     def _status(self, gid: str = "") -> str:
@@ -279,10 +368,17 @@ class Admin:
                     # 只有一个群时不带群号，省得看着像需要额外理解的东西
                     lines.append(f"肥鱼：{txt}" if len(gs) == 1
                                  else f"肥鱼（{g}）：{txt}")
+        # 画像统计按群存，私聊没有「哪个群」，所以只在这里加一行数量概览；
+        # 明细用 #画像 / #人物 / #说法 看
+        p = self._pf()
+        if p:
+            if gid:
+                lines.append(p.stats(gid))
+            elif gs:
+                lines.append("画像：" + "；".join(p.stats(g).replace("画像：", "") for g in gs))
         lm = self.cfg.llm()
         src = lm.get("source") or {}
-        lines.append(f"模型：{lm['model']}（{src.get('model', '?')}）")
-        # key 只显示前后几位。#状态 常在群里发，整条打出来等于自己泄密。
+        lines.append(f"模型：{lm['model']}（{src.get('model', '?')}）")        # key 只显示前后几位。#状态 常在群里发，整条打出来等于自己泄密。
         key_src = src.get("api_key", "?")
         lines.append(f"Key：{mask_key(lm['api_key'])}（{key_src}）"
                      f"｜接口 {lm['base_url']}（{src.get('base_url', '?')}）")

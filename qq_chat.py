@@ -59,6 +59,7 @@ import threading
 import time
 import types
 import urllib.request
+from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -67,6 +68,7 @@ from bot_admin import Admin
 from bot_config import Config, ConfigError, mask_key
 from qq_import import QQIndex
 from persona import Persona
+from portrait import Portrait
 from qq_live import LiveWriter, ScopeError, guard_db, guard_scope
 
 try:
@@ -84,7 +86,7 @@ SYSTEM_TMPL = """你是大肥鱼，一只软乎乎的蓝色鲸鱼娘。身体圆
 {memory}
 这些是你脑子里的旧事，不是资料。想得起来就自然说，想不起来就说忘了，别硬编。
 
-【刚才群里在聊】
+{about_block}【刚才群里在聊】
 {context}
 
 【此刻的状态】
@@ -113,20 +115,26 @@ CHATTER_JUDGE = """群里刚才在聊：
 
 
 def system_prompt(max_chars: int, memory: str = "", context: str = "",
-                  status: str = "", group: str = "") -> str:
+                  status: str = "", group: str = "", about: str = "") -> str:
     """拼 system prompt。
 
-    三段注入都可空：没翻到旧话、群里刚安静、状态读不出来，都不该让这次调用
-    失败。缺什么就写一句「没什么特别的」——留一片空白时模型最容易自己编一段
+    各段注入都可空：没翻到旧话、群里刚安静、状态读不出来、对这人没印象，都不该让
+    这次调用失败。缺什么就写一句「没什么特别的」——留一片空白时模型最容易自己编一段
     来填，那正是角色化之后最怕的。
+
+    唯一的例外是「对眼前这些人的印象」：画像没内容时整段连标题一起去掉，而不是写
+    「新面孔」。关掉画像的人不该为这段付 token，而且「（新面孔）」写在提示词里
+    等于暗示模型「这人你不认识」，反而容易引出「你是新来的吧」这种话。
     """
     limit = max(30, int(max_chars * 0.8))
+    about_block = (f"【你对眼前这些人的印象】\n{about}\n\n" if about else "")
     return SYSTEM_TMPL.format(
         limit=limit,
         memory=(memory or "（这次没翻到旧话）"),
         context=(context or "（群里刚安静下来）"),
         status=(status or "白饭还够，心情平常"),
         group=(f"「{group}」" if group else "群里"),
+        about_block=about_block,
     )
 
 
@@ -143,6 +151,7 @@ PRAISE_RE = re.compile(r"可爱|好乖|乖|喜欢你|爱你|厉害|真好|棒|�
 TEASE_RE = re.compile(r"笨|丑|讨厌|傻|蠢|烦人|别烦|没用的鱼")
 
 AT_CQ = re.compile(r"\[CQ:at,qq=([^,\]]+)")
+REPLY_CQ = re.compile(r"\[CQ:reply,id=([^,\]]+)")
 CQ_ANY = re.compile(r"\[CQ:[^\]]*\]")
 LAB_UID = re.compile(r"^([A-Z]{1,3}):\s*")
 
@@ -167,11 +176,29 @@ def ev_ts(ev: dict) -> float:
 
 def parse_message(message, self_id: str) -> tuple[bool, str]:
     """兼容 Array 与 CQ 码两种上报格式，返回 (是否@了我, 纯文本)"""
-    if isinstance(message, str):
-        at_me = any(q == self_id for q in AT_CQ.findall(message))
-        return at_me, CQ_ANY.sub("", message).strip()
+    at_me, text, _, _ = parse_rich(message, self_id)
+    return at_me, text
 
+
+def parse_rich(message, self_id: str) -> tuple[bool, str, list[str], str]:
+    """在 parse_message 之上多给两样东西：@ 了谁、在回复哪条消息。
+
+    关系模块靠这两个信号判断「谁跟谁熟」——@ 是显式的，引用回复是次强的。
+    单独开一个函数而不是改 parse_message 的签名，是为了不让老调用点跟着动。
+    """
+    at_list: list[str] = []
+    reply_id = ""
     at_me = False
+
+    if isinstance(message, str):
+        qs = AT_CQ.findall(message)
+        at_me = any(q == self_id for q in qs)
+        at_list = [q for q in qs if q != self_id]
+        m = REPLY_CQ.search(message)
+        if m:
+            reply_id = m.group(1)
+        return at_me, CQ_ANY.sub("", message).strip(), at_list, reply_id
+
     parts = []
     for seg in message or []:
         if not isinstance(seg, dict):
@@ -179,11 +206,16 @@ def parse_message(message, self_id: str) -> tuple[bool, str]:
         t = seg.get("type")
         d = seg.get("data") or {}
         if t == "at":
-            if str(d.get("qq")) == self_id:
+            q = str(d.get("qq") or "")
+            if q == self_id:
                 at_me = True
+            elif q:
+                at_list.append(q)
+        elif t == "reply":
+            reply_id = str(d.get("id") or "")
         elif t == "text":
             parts.append(str(d.get("text") or ""))
-    return at_me, "".join(parts).strip()
+    return at_me, "".join(parts).strip(), at_list, reply_id
 
 
 def clean_reply(text: str, limit: int) -> str:
@@ -211,13 +243,20 @@ class Bot:
         self.last_reply: dict[tuple[str, str], float] = {}
         self.dropped = 0
         self.persona: Persona | None = None
+        self.profile: Portrait | None = None
+        # message_id → 发信人 QQ。关系模块要靠它把「引用回复」还原成「回了谁」。
+        # 只留最近 400 条，够覆盖群里的正常引用范围，又不至于常驻几万条。
+        self.mid_owner: dict[str, str] = {}
+        self._mid_order: deque = deque()
+        self._reflect_count: dict[str, int] = {}   # 群号 → 距上次自我总结过了几条消息
         self.group_names: dict[str, str] = {}   # 群号 → 群名，懒加载
         self._last_idle_check = 0.0
         # 管理命令：所有 DB 访问都在 worker 线程，所以 stats 用回调而不是提前查
         self.admin = Admin(cfg, cfg.path, stats=self.stats,
                            on_record=self.set_record_enabled, dry_run=a.dry_run,
                            self_id=a.self_id, on_llm=self.refresh_llm,
-                           persona=self.persona_summary)
+                           persona=self.persona_summary,
+                           profiles=lambda: self.profile)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -311,6 +350,16 @@ class Bot:
         # 角色状态跟配置文件放一起：备份、迁移都只有一个目录
         cdir = os.path.dirname(os.path.abspath(self.cfg.path)) or "."
         self.persona = Persona(os.path.join(cdir, "persona_state.json"), self.cfg)
+        # 画像库跟状态文件放同一个目录：备份和迁移都只需要搬一个 /data
+        self.profile = Portrait(os.path.join(cdir, "profiles.db"), self.cfg)
+        # 启动时还不知道有哪些群，这里只报开关和路径；按群的统计在 #状态 里看
+        if self.profile.enabled:
+            self_feat = "关" if not self.cfg.get("portrait.self_enabled") else "开"
+            print(f"[portrait] 开｜自我认知 {self_feat}｜库 {os.path.join(cdir, 'profiles.db')}"
+                  if self.cfg.get("portrait.inject", True)
+                  else f"[portrait] 只记录不注入｜库 {os.path.join(cdir, 'profiles.db')}")
+        else:
+            print("[portrait] 关（portrait.enabled=false 或库打不开）")
         print(f"[ready] 记忆库 {self.a.db}｜成员 {len(self.nick)} 个｜scope={self.a.scope}")
         print(f"[persona] 状态文件 {self.persona.path}")
         print(f"[config] {self.cfg.summary()}")
@@ -557,6 +606,45 @@ class Bot:
         row["text"] = f"{nick}({uid}): {text[m.end():]}"
 
     # ── 主流程 ──
+    def observe_profile(self, gid: str, qq: str, nick: str, text: str, ts: float,
+                        at_list: list[str], reply_id: str, mid: str) -> None:
+        """把这条消息喂给画像。纯本地统计，不调模型，失败也不影响回复。
+
+        「在回复谁」需要先有一张 message_id → 发信人 的表：OneBot 的 reply 段
+        只给被引用消息的 id，不给发信人。只留最近 400 条，够覆盖群里正常的引用
+        范围；机器人自己的回复不进这张表（它在 reply() 里回写），所以「回复机器人」
+        这个关系还原不到——那正好由 at_me 覆盖，不必重复记。
+        """
+        if not self.profile or not self.profile.enabled or not text:
+            return
+        if mid:
+            self.mid_owner[mid] = qq
+            self._mid_order.append(mid)
+            while len(self._mid_order) > 400:
+                self.mid_owner.pop(self._mid_order.popleft(), None)
+        to_qq = self.mid_owner.get(reply_id, "") if reply_id else ""
+        self.profile.observe(gid, qq, nick, text, ts, at_list=at_list, to_qq=to_qq)
+        self._tick_reflect(gid)
+
+    def _tick_reflect(self, gid: str) -> None:
+        """按消息条数触发「自我认知」总结。
+
+        默认关（portrait.self_enabled=false）时第一行就返回，零开销。开了也是
+        每 portrait.self_every 条最多一次，portrait 内部还有 6 小时硬冷却——
+        两道闸防的都是同一件事：把低频任务写成高频账单。
+        """
+        if not self.profile or not self.cfg.get("portrait.self_enabled", False):
+            return
+        if getattr(self.a, "dry_run", False):
+            return                      # 本地打桩时不花真钱
+        every = int(self.cfg.get("portrait.self_every", 200) or 200)
+        n = int(self._reflect_count.get(gid, 0)) + 1
+        if n < every:
+            self._reflect_count[gid] = n
+            return
+        self._reflect_count[gid] = 0
+        self.profile.maybe_reflect(gid, M.chat, self.llm_args)
+
     def handle(self, ev: dict):
         if ev.get("post_type") != "message":
             return
@@ -575,7 +663,7 @@ class Bot:
         if self.is_dup(mid):
             return
 
-        at_me, text = parse_message(ev.get("message"), self_id)
+        at_me, text, at_list, reply_id = parse_rich(ev.get("message"), self_id)
         # 命令先认出来，不管有没有 @：
         #   · 只在动词白名单里才算命令，所以「#今天的天气」照常走检索，不会被吞
         #   · 命令一律不进记忆库，否则以后搜「群」会命中一堆配置命令
@@ -591,6 +679,14 @@ class Bot:
         # 这也意味着管理命令只在生效群里有效——要管别的群请走私聊。
         if not self.cfg.watches(gid):
             return
+
+        # 画像采集放在「群已经在看」之后、按不说话分流之前：
+        # 只听群的消息同样是这个群的社会关系，漏掉它会让画像缺一大块。
+        ts_pf = ev_ts(ev)
+        sender_pf = ev.get("sender") or {}
+        self.observe_profile(gid, qq,
+                             sender_pf.get("card") or sender_pf.get("nickname") or "",
+                             text, ts_pf, at_list, reply_id, mid)
 
         # 只听群：把聊天攒进记忆，然后到此为止。
         # 不结算白饭、不认投喂、不认命令、不接话、不主动冒泡——「不发言」必须
@@ -621,6 +717,8 @@ class Bot:
 
         # 投喂先认。这是玩法的一部分，任何群成员都能喂，不走管理权限。
         fed = self.detect_feed(gid, qq, nick_now, text, ts)
+        if fed and self.profile:
+            self.profile.note_feed(gid, qq, ts)
 
         # 回写要放在「是否 @ 我」之前：群里没 @ 机器人说的话同样是记忆。
         wrote_mid = None
@@ -637,6 +735,8 @@ class Bot:
         if at_me:
             mode = "reply"
             self.detect_mood(gid, text, ts)
+            if self.profile:
+                self.profile.note_at_bot(gid, qq)
             n_at = self.persona.note_at(gid, ts)
             if n_at >= 3:
                 # 规则里「讨厌被使唤、被一直催」要在状态上真体现，否则只是句空话
@@ -817,7 +917,15 @@ class Bot:
             user = f"{tag} 问你：{text}"
 
         max_chars = int(self.cfg.get("reply.max_chars", 150))
-        sys_p = system_prompt(max_chars, memory, context, status, group)
+        # 画像注入：谁在跟我说话、这个群怎么讲话。全是本地统计出来的，不额外花钱。
+        # 插话和冒泡时 qq 是触发者，同样有意义——「是谁的话把我引出来的」。
+        about = ""
+        if self.profile and self.profile.enabled:
+            try:
+                about = self.profile.inject(gid, qq, nick)
+            except Exception as e:
+                print(f"  [portrait] 注入失败（忽略）: {type(e).__name__}: {e}")
+        sys_p = system_prompt(max_chars, memory, context, status, group, about)
 
         if self.a.dry_run:
             print("  [dry-run] system ↓\n" + sys_p
@@ -843,6 +951,10 @@ class Bot:
             print("  [llm] 返回空文本，这次不发")
             return
         rid = self.reply(gid, ans_text, mid or None)
+        # 「我回过他几次」是判断亲近度的另一半：只说「喊过我几次」会把单方面
+        # 叨叨的人算成熟人，加上往返次数才准。
+        if self.profile:
+            self.profile.note_got(gid, qq)
 
         # 吃白饭：说一句扣一碗。扣到 0 也不会拦回复（见 persona.py 顶部说明）
         self.charge_bowl(gid, fed)
@@ -1170,6 +1282,9 @@ def main():
         # 等 worker 把排队中的消息写完、把开放段落定。
         # docker stop 默认 10 秒后 SIGKILL，这里留 8 秒给它。
         worker.join(timeout=8)
+        # 画像攒了最多 20 条没提交，退出前补一次，否则最后几句话白记
+        if bot.profile:
+            bot.profile.flush()
         if bot.live:
             print(f"[stat] 本次运行 {bot.live.stats()}｜新增 {bot.live.written} 条"
                   f"｜幂等 {bot.live.dups} 条")

@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 5
+CONFIG_VERSION = 6
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -93,6 +93,20 @@ DEFAULTS = {
         "idle_quiet_from": 0,   # 免打扰起始小时（含）
         "idle_quiet_to": 9,     # 免打扰结束小时（不含）
     },
+    # 画像：谁是谁、谁跟谁熟、这个群怎么说话。
+    # 全部本地统计，不开模型调用，所以默认打开也不会有额外账单。
+    "portrait": {
+        "enabled": True,        # 总开关（关掉就不采集也不注入）
+        "inject": True,         # 采集了要不要拼进提示词
+        "budget": 120,          # 注入块的字数预算（中文 1 字≈1 token）
+        "term_min": 5,          # 一个说法在全群出现几次才算「这个群的调调」
+        "member_term_min": 3,   # 一个人的某个词出现几次才算口头禅
+        # 自我认知：让模型定期总结「我在这个群是什么处境」。这是本模块唯一
+        # 花 token 的地方，默认关——画像的价值在省心，不该偷偷加账单。
+        "self_enabled": False,
+        "self_every": 200,      # 攒够多少条消息才考虑总结一次
+        "self_keep": 3,         # 注入时带几条
+    },
     "reply": {
         "k": 8,              # 检索条数
         "budget": 300,       # 注入块的 token 预算（角色说话短，不需要塞太多）
@@ -130,9 +144,15 @@ NUM_RULES = {
     "chatter.idle_minutes": (int, 0, 1440, "静默多少分钟后冒一句"),
     "chatter.idle_quiet_from": (int, 0, 23, "冒泡免打扰起始小时"),
     "chatter.idle_quiet_to": (int, 0, 23, "冒泡免打扰结束小时"),
+    "portrait.budget": (int, 0, 600, "画像注入字数预算"),
+    "portrait.term_min": (int, 1, 99, "群说法出现次数门槛"),
+    "portrait.member_term_min": (int, 1, 99, "口头禅出现次数门槛"),
+    "portrait.self_every": (int, 20, 10000, "多少条消息总结一次自我认知"),
+    "portrait.self_keep": (int, 1, 10, "自我认知留几条"),
 }
 
-BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge")
+BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
+              "portrait.enabled", "portrait.inject", "portrait.self_enabled")
 
 READ_ME = (
     "qq_chat 的运行时设置。改完在 QQ 里发 #重载 就生效，"
@@ -548,6 +568,13 @@ class Config:
             s += f"｜接话 {self.get('chatter.max_per_hour')}/时"
         else:
             s += "｜接话关"
+        # 画像只报「开/只记录/关」三态：注入才是真正影响 token 的那一档
+        if not self.get("portrait.enabled"):
+            s += "｜画像关"
+        elif not self.get("portrait.inject"):
+            s += "｜画像只记不注"
+        else:
+            s += f"｜画像 {self.get('portrait.budget')}字"
         return s
 
     def snapshot(self) -> str:

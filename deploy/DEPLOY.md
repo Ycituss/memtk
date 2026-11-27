@@ -15,13 +15,14 @@
 ```
 /opt/qqbot/
 ├── app/                        ← 代码（bind mount 到容器的 /app）
-│   ├── qq_chat.py  memory.py  persona.py  bot_config.py  bot_admin.py
+│   ├── qq_chat.py  memory.py  persona.py  portrait.py  bot_config.py  bot_admin.py
 │   ├── qq_live.py  qq_import.py  qq_analyze.py  qce_import.py
 │   ├── VERSION                 ← 版本号，更新后靠它确认真的换上了
 │   └── .updated                ← update.sh 留下的时间戳，不参与运行
 ├── data/                       ← 数据（bind mount 到容器的 /data）★备份这个
 │   ├── qq_memory.db            记忆库，400 万条，200MB+
 │   ├── qq_memory.db.members.db 成员索引
+│   ├── profiles.db             画像库：谁是谁、谁跟谁熟、群里怎么说话（几 MB）
 │   ├── bot_config.json         群、管理号、接口、角色参数（权限 600）
 │   └── persona_state.json      白饭余额、情绪、最近上下文
 ├── napcat/
@@ -272,7 +273,7 @@ docker logs --tail 20 qq-chat
 >
 > ```bash
 > ls -l /opt/qqbot/update.sh          # 没有就往下走
-> mkdir -p /tmp/u && tar xzf /tmp/memtk-1.0.10.tar.gz -C /tmp/u deploy/update.sh deploy/backup.sh
+> mkdir -p /tmp/u && tar xzf /tmp/memtk-1.1.0.tar.gz -C /tmp/u deploy/update.sh deploy/backup.sh
 > install -m 755 /tmp/u/deploy/update.sh /opt/qqbot/update.sh
 > install -m 755 /tmp/u/deploy/backup.sh /opt/qqbot/backup.sh
 > ```
@@ -450,6 +451,7 @@ bash /opt/qqbot/backup.sh
 ```
 .bk-20261125-0300/qq_memory.db          在线一致性备份
 .bk-20261125-0300/qq_memory.db.members.db
+.bk-20261125-0300/profiles.db           画像库（删了不致命，但要重新攒）
 bot_config.json                         含 key，注意别乱传
 persona_state.json
 _meta/VERSION  _meta/README.txt

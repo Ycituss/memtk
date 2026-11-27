@@ -38,7 +38,7 @@ import os, sqlite3, sys
 ts = sys.argv[1]
 out = f"/data/.bk-{ts}"
 os.makedirs(out, exist_ok=True)
-for name in ("qq_memory.db", "qq_memory.db.members.db"):
+for name in ("qq_memory.db", "qq_memory.db.members.db", "profiles.db"):
     src = os.path.join("/data", name)
     if not os.path.exists(src):
         print(f"  -  {name} 不存在，跳过"); continue
@@ -53,7 +53,7 @@ PY
 else
     # 容器没跑也能备份，只是这时 cp 拿到的可能是「上次正常关闭时」的状态
     say "容器未运行，直接从磁盘复制（注意：可能不是最新的事务状态）"
-    for f in qq_memory.db qq_memory.db.members.db; do
+    for f in qq_memory.db qq_memory.db.members.db profiles.db; do
         [ -f "$DATA/$f" ] && cp -a "$DATA/$f" "$TMP/$f" && say "  ok $f"
     done
 fi
