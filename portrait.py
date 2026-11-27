@@ -320,12 +320,23 @@ class Portrait:
         self._pending = 0
         self._batch = 20          # 攒 20 次改动提交一次，别每条消息都 fsync
         self.conn = None
-        # 构造时就明确关掉的话，连库都不建——不落一个空文件让人以为它在工作
+        self._open_failed = False  # 开库失败过就别反复重试，每次报同样的错很吵
+        # 构造时就明确关掉的话，连库都不建——不落一个空文件让人以为它在工作。
+        # 但「关着启动、之后 #设置 画像 开」必须能生效，所以真正建库的逻辑
+        # 放在 _open() 里，由 enabled 懒加载触发（见下面的 property）。
         if cfg is not None and not cfg.get("portrait.enabled", True):
             return
+        self._open()
+
+    def _open(self) -> None:
+        """建库 + 建表 + 补列。重复调用安全（已经打开就直接返回）。"""
+        if self._ready and self.conn is not None:
+            return
+        if self._open_failed:
+            return
         try:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            self.conn = sqlite3.connect(path, timeout=15)
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            self.conn = sqlite3.connect(self.path, timeout=15)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.executescript(SCHEMA)
@@ -334,8 +345,9 @@ class Portrait:
             self._ready = True
         except Exception as e:
             # 画像挂了不能让机器人起不来：它只是让回复更像人，不是主流程
-            print(f"[portrait] 打不开 {path}（{e}），本次运行不记画像")
+            print(f"[portrait] 打不开 {self.path}（{e}），本次运行不记画像")
             self.conn = None
+            self._open_failed = True
 
     def _migrate(self) -> None:
         """把老库补到当前表结构。重复执行安全，加过的列会被跳过。"""
@@ -354,16 +366,21 @@ class Portrait:
 
     @property
     def enabled(self) -> bool:
-        """动态读开关。
+        """动态读开关，并且支持「关着启动、之后打开」。
 
         不能在构造时把配置快照下来：那样 `#设置 画像 关` 要重启才生效，
         而这个项目的所有设置都是「改完立刻生效」，多一个例外就多一个坑。
+
+        反方向（启动时关、运行中开）原来也是坏的：构造时直接 return 不建库，
+        `_ready` 永远是 False，`#设置 画像 开` 提示成功但什么都不做。
+        所以这里在「配置说开、但还没建库」时补一次懒加载——代价只是第一次
+        开关后多一次建库，而建的是带 IF NOT EXISTS 的幂等 DDL。
         """
-        if not self._ready or self.conn is None:
+        if self.cfg is not None and not self.cfg.get("portrait.enabled", True):
             return False
-        if self.cfg is None:
-            return True
-        return bool(self.cfg.get("portrait.enabled", True))
+        if not self._ready or self.conn is None:
+            self._open()
+        return bool(self._ready and self.conn is not None)
 
     # ── 采集 ─────────────────────────────────────────────
     def observe(self, gid: str, qq: str, nick: str, text: str, ts: float,
@@ -987,3 +1004,10 @@ class Portrait:
                 self.conn.close()
             except Exception:
                 pass
+            finally:
+                # 关掉之后连 enabled 也要变成 False：不这么标，_ready 还是 True、
+                # conn 是个已关闭的连接对象，懒加载会以为「已经打开了」而放行，
+                # 之后每条 SQL 都抛 "Cannot operate on a closed database"。
+                self.conn = None
+                self._ready = False
+                self._open_failed = True   # 关了就别再自动开
