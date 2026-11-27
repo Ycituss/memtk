@@ -524,6 +524,28 @@ docker exec -it qq-chat sh -c 'cd /app && python expression.py learn \
   --config /data/bot_config.json --samples 300'              # 满意了再写库
 ```
 
+**`--scope` 和 `--gid` 是两件事，别混。** `--scope` 是记忆库里的命名空间
+（`group:bt`），决定「从哪批语料里学」；`--gid` 是真实群号
+（`751244359`），决定「学到的东西记在谁名下」。
+
+不带参数时就是最常用的那种：从库里所有群聊采样，记到 `record.group`
+指定的群号上——也就是运行时会去查的那个。1.2.5 及更早把 gid 直接当
+scope 用（拿群号去查 `scope='group:bt'`），结果一条样本都采不到，或者
+采到了却写到运行时不会查的群号上。
+
+```bash
+# 想指定：这批语料记到主群名下
+python expression.py learn --config /data/bot_config.json --scope group:bt --gid 751244359
+
+# 看学了什么 / 只留分数最高的 40 条
+python expression.py list  --config /data/bot_config.json
+python expression.py prune --config /data/bot_config.json --keep 40
+```
+
+**主群只听不说的时候也可以先学。** 学到的东西按 gid 存着，哪天主群进了
+`groups`、机器人开口，`inject()` 立刻就能用上——不用等它先在新群里从零
+积累。反复跑不会重复入库：同一句只加分数（0.5 → 0.65 → 0.8），最多 1.0。
+
 学完在群里发 `#表达` 能看到清单。**千万别把它做成自动的**——表达学习要
 调模型，而群里任何人都能触发的话，账号很快会被刷空。
 

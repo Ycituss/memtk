@@ -48,9 +48,15 @@ CREATE INDEX IF NOT EXISTS ix_exp_gid ON expressions(gid, score DESC);
 
 SCENES = ("日常", "调侃", "抱怨", "关心", "附和", "惊讶")
 
-# 记忆库里每条是 "123456: 内容"。学表达只看内容，不看是谁说的——
-# 说话的是谁不重要，一个群的味道是全群混出来的。
-PREFIX_RE = re.compile(r"^\s*\d{5,12}\s*[:：]\s*")
+# 记忆库正文是 "A: 内容"。开头那个 A 不是 QQ 号，是 qq_import.make_uid()
+# 生成的极短代号（A、B、…、AA）。这里原来写的是 \d{5,12}，对真实数据
+# 一条都匹配不上——每批样本都带着 "A:" 喂进提示词，模型会把它当成
+# 「这个群的人喜欢用字母开头」。
+UID_RE = re.compile(r"^\s*[A-Z]{1,3}\s*[:：]\s*")
+# 学的是「怎么说话」，不是「跟谁说话」。样本里的 @昵称 和 [回复消息]
+# 会原样进提示词，模型很容易照着写「@某某 你好」这种带人名的句式。
+AT_RE = re.compile(r"@[^\s@，,。！？!?]{1,16}")
+BRACKET_RE = re.compile(r"\[[^\]]{1,20}\]")
 
 LEARN_PROMPT = """你在研究一个 QQ 群说话的味道。下面是这个群里的一些原话（已去掉昵称和 QQ 号）：
 
@@ -235,7 +241,7 @@ class Expression:
                 if scene not in SCENES:
                     scene = "日常"
                 kept.append((scene, text))
-            print(f"  第 {i // batch + 1} 批：收到 {len(items)} 条，入库 {len(items) and len(kept)} 累计")
+            print(f"  第 {i // batch + 1} 批：收到 {len(items)} 条，累计可用 {len(kept)} 条")
 
         # 去重后写入。score 按「同一句被多少批独立提出来」加分：
         # 两批都提到它，说明它确实是这个群的典型，不是某一批的偶然产物。
@@ -298,13 +304,79 @@ def _data_dir(cfg_path: str) -> str:
     return os.path.dirname(os.path.abspath(cfg_path)) or "."
 
 
+def _pick_gid(scope: str, cfg, override: str = "") -> str:
+    """这条 scope 的语料该算到哪个群号上。
+
+    复用回填那套四步决策（--gid → record.group → 合并群列表只 1 个 →
+    scope 末段），不要再写第二遍。这个文件原来把 gid 直接当 scope 用：
+    拿 cfg.groups() 里的号码去查 memories.scope，而 scope 是 group:bt，
+    结果是「一条样本都查不到」或者「学到了运行时不会去查的群号上」——
+    和 1.2.2 回填踩的是同一个坑。
+    """
+    try:
+        from backfill import _pick_gid as pick
+        return pick(scope, cfg, override)
+    except Exception:
+        return str(override or "").strip() or scope.split(":", 1)[-1]
+
+
+def _samples(conn, scope: str, n: int) -> list[str]:
+    """从记忆库里抽 n 条「像人话」的样本。
+
+    一条记忆是一个 chunk：同一个人连着说的几句话，用 " / " 拼起来。
+    整段拿去学会把「一个人连说五句」误读成「这个群说话很长」，所以先
+    拆句；再逐句过噪声——「发起了语音通话」「撤回了一条消息」这类系统
+    提示学不出任何语气。
+
+    多取几倍再筛：库里三成是十来个字的系统提示，按 n 条直接取会不够用。
+    """
+    try:
+        from qq_analyze import is_noise
+    except Exception:
+        def is_noise(t, prev_text=None):
+            return not (t or "").strip()
+
+    rows = conn.execute(
+        "SELECT text FROM memories WHERE scope=? AND kind='note'"
+        " AND length(text) BETWEEN 8 AND 400"
+        " ORDER BY RANDOM() LIMIT ?", (scope, max(int(n) * 6, 400))).fetchall()
+    out: list[str] = []
+    for r in rows:
+        body = UID_RE.sub("", r["text"] or "")
+        for seg in body.split(" / "):
+            seg = AT_RE.sub("", BRACKET_RE.sub("", seg)).strip()
+            if not (6 <= len(seg) <= 70) or seg.startswith("#"):
+                continue
+            if is_noise(seg):
+                continue
+            # 带 6 位以上连续数字的多半是 QQ 号、房间号、订单号；
+            # 学表达要的是语气，不是号码（提示词里明确要求不许出现数字）
+            if re.search(r"\d{6,}", seg):
+                continue
+            out.append(seg)
+            if len(out) >= int(n):
+                return out
+    return out
+
+
+def _known_gids(exp) -> list[str]:
+    """库里真正有表达的群号。不能拿 cfg.groups() 充数——主群通常在
+    listen_only 里，不在 groups 中，那样 list 永远显示不了学到的东西。"""
+    try:
+        return [r["gid"] for r in exp.conn.execute(
+            "SELECT DISTINCT gid FROM expressions ORDER BY gid")]
+    except Exception:
+        return []
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="学这个群怎么说话（离线跑，运行时零调用）")
     ap.add_argument("cmd", choices=["learn", "list", "prune"])
     ap.add_argument("--config", default="/data/bot_config.json", help="bot_config.json 路径")
     ap.add_argument("--db", default="", help="记忆库路径，默认 /data/qq_memory.db")
-    ap.add_argument("--scope", default="", help="只学某个群，如 group:123456")
+    ap.add_argument("--scope", default="", help="只从某个 scope 学，如 group:bt（默认：库里所有群聊）")
+    ap.add_argument("--gid", default="", help="学到的表达记在哪个群号上（默认按 #设置 归属群）")
     ap.add_argument("--samples", type=int, default=200, help="采样条数")
     ap.add_argument("--batch", type=int, default=60, help="每批多少条（决定调用次数）")
     ap.add_argument("--keep", type=int, default=40, help="prune 保留几条")
@@ -324,8 +396,7 @@ def main(argv=None):
         return 2
 
     if a.cmd == "list":
-        groups = [a.scope] if a.scope else cfg.groups()
-        for gid in groups:
+        for gid in ([a.gid] if a.gid else _known_gids(exp)):
             rows = exp.list_all(gid)
             print(f"\n── {gid}：{len(rows)} 条")
             for r in rows:
@@ -333,16 +404,22 @@ def main(argv=None):
         return 0
 
     if a.cmd == "prune":
-        groups = [a.scope] if a.scope else cfg.groups()
-        for gid in groups:
+        for gid in ([a.gid] if a.gid else _known_gids(exp)):
             print(f"{gid}: {exp.prune(gid, a.keep)}")
         return 0
 
-    # learn
+    # learn：scope 决定「从哪批语料学」，gid 决定「学到的东西记在谁名下」。
+    # 两者本来就不同（scope 是 group:bt，gid 是 751244359），混用就会
+    # 要么查不到样本、要么学到运行时不会去查的群号上。
     store = M.Store(db)
-    groups = [a.scope] if a.scope else cfg.groups()
-    if not groups:
-        print("配置里没有群（groups 为空），用 --scope group:xxx 指定")
+    if a.scope:
+        scopes = [a.scope]
+    else:
+        scopes = [r["scope"] for r in store.conn.execute(
+            "SELECT scope, COUNT(*) c FROM memories WHERE kind='note'"
+            " GROUP BY scope ORDER BY c DESC")]
+    if not scopes:
+        print("记忆库里没有群聊记录（还没导入？）")
         return 2
     llm_args = type("A", (), {
         "base_url": cfg.llm()["base_url"], "api_key": cfg.llm()["api_key"],
@@ -351,16 +428,12 @@ def main(argv=None):
         print("缺少 api_key（配置文件或 MEMKIT_API_KEY），学不了")
         return 2
 
-    for gid in groups:
-        rows = store.conn.execute(
-            "SELECT text FROM memories WHERE scope=? AND kind='note'"
-            " AND length(text) BETWEEN 8 AND 70"
-            " ORDER BY RANDOM() LIMIT ?", (gid, int(a.samples))).fetchall()
-        samples = [PREFIX_RE.sub("", r["text"]).strip() for r in rows]
-        samples = [s for s in samples if 6 <= len(s) <= 70 and not s.startswith("#")]
-        print(f"\n── {gid}：采样 {len(samples)} 条，batch={a.batch}")
+    for scope in scopes:
+        gid = _pick_gid(scope, cfg, a.gid)
+        samples = _samples(store.conn, scope, a.samples)
+        print(f"\n── {scope} → gid {gid}：采样 {len(samples)} 条，batch={a.batch}")
         if not samples:
-            print("  这个群没有可用样本（记忆库是空的？scope 对吗？）")
+            print("  这个 scope 没有可用样本（记忆库是空的？）")
             continue
         r = exp.learn(gid, samples, M.chat, llm_args,
                       batch=a.batch, dry_run=a.dry_run)
