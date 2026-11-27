@@ -142,7 +142,7 @@ HELP = """设置命令（只有管理号能用，其他人发这些不会有任�
 #设置 url https://...  换接口地址
 #设置 模型 deepseek-flash
 以上三项发「#设置 key 清空」可恢复成跟随环境变量
-#人物         看这个群说话最多的人（画像，纯本地统计不花钱）
+#人物         看说话最多的人（私聊里默认看主群；要看别的群把群号写在最前面）
 #人物 123456   看某个人的画像，也可以 #人物 昵称
 #人物 张三 李四  看两个人熟不熟（谁主动找谁、来往对不对等）
 #说法         看这个群反复出现的说法，这些词会拼进提示词
@@ -240,6 +240,14 @@ class Admin:
             return None
         args = parts[1:]
 
+        # 私聊里没有「当前群」，查询类命令允许把群号写在最前面
+        # （#人物 966348161 张三）。没写就回落到主群，见 _qgid。
+        # 统一在这里处理，免得四个命令各写一遍、各漏一个。
+        if not gid and verb in ("who", "style", "portrait", "expression"):
+            _g, args = self._split_gid_arg(args)
+            if _g:
+                gid = _g
+
         if verb == "help":
             return HELP
         if verb == "status":
@@ -272,13 +280,66 @@ class Admin:
             return None
         return p if p and getattr(p, "enabled", False) else None
 
+    # ── 群号解析（私聊场景）──────────────────────────────
+
+    def _all_groups(self) -> list[str]:
+        """在看的全部群：会说话的 + 只听群。
+
+        只听群也得算进来：主群常常就是只听那个（大群不插话，但语料全在
+        它身上），画像几十万人也挂它名下。漏掉它，#状态 里就永远看不见
+        主群有多少人，看着像画像没生效。
+        """
+        gs = [str(g) for g in (self.cfg.groups() or [])]
+        for g in (self.cfg.listen_only() or []):
+            g = str(g)
+            if g not in gs:
+                gs.append(g)
+        return gs
+
+    def _main_group(self) -> str:
+        """主群：record.group 声明的那个；没声明就取在看的第一个群。"""
+        declared = str(self.cfg.get("record.group") or "").strip()
+        if declared:
+            return declared
+        gs = self._all_groups()
+        return gs[0] if gs else ""
+
+    def _qgid(self, gid: str) -> str:
+        """画像查询实际用哪个群号。
+
+        带 # 的命令基本都在私聊里发（群里发要么被忽略，要么是只听群不认
+        命令），而私聊的 gid 是空的。原来四个查询命令都在这上面硬拒绝——
+        「这个命令要在群里发」——等于它们根本没有可用的场合。
+
+        私聊没有「当前群」这个概念，就回落到主群：那是语料和历史画像所在
+        的地方，也是想问的东西。
+        """
+        if gid:
+            return str(gid)
+        return self._main_group()
+
+    def _split_gid_arg(self, args: list[str]) -> tuple[str, list[str]]:
+        """私聊里想在别的群查东西时，把群号写在最前面。
+
+        #人物 966348161 张三 —— 第一个参数是正在看的群号才算，不然
+        「#人物 123456」这种查 QQ 号的写法会被吃掉。
+        """
+        if args:
+            a0 = str(args[0]).strip()
+            if (a0.isdigit() and 5 <= len(a0) <= 12
+                    and a0 in self._all_groups()):
+                return a0, args[1:]
+        return "", args
+
     # ── 画像三件 ─────────────────────────────────────────
     def _who(self, args: list[str], gid: str) -> str:
         p = self._pf()
         if not p:
             return "画像没开（配置文件里 portrait.enabled=true 才采）"
+        # 私聊没有当前群，回落到主群；真要看别的群，把群号写在命令最前面
+        gid = self._qgid(gid)
         if not gid:
-            return "这个命令要在群里发；私聊的话得带上群号，现在没实现跨群查人"
+            return "现在没配置任何群，先 #群 加 群号"
         if not args:
             rows = p.top_members(gid, 8)
             if not rows:
@@ -332,8 +393,9 @@ class Admin:
         p = self._pf()
         if not p:
             return "画像没开"
+        gid = self._qgid(gid)
         if not gid:
-            return "这个命令要在群里发"
+            return "现在没配置任何群"
         terms = p.group_style(gid, limit=12)
         if not terms:
             need = self.cfg.get("portrait.term_min", 5)
@@ -347,8 +409,9 @@ class Admin:
         if not p:
             return ("画像：关\n"
                     "开：配置文件 portrait.enabled=true，或 #设置 画像 开")
+        gid = self._qgid(gid)
         if not gid:
-            return "画像要在群里看（数据是按群存的）"
+            return "现在没配置任何群，画像没有可看的对象"
         # 群说法表会随消息量一直长：长尾词（只出现一两次的）留着既没用又占注入预算，
         # 所以给一个手动清理入口，顺手把「表有多大」报出来让人知道该不该清
         if args and args[0].lower() in ("清理", "clean", "prune"):
@@ -380,8 +443,9 @@ class Admin:
             e = None
         if not e or not getattr(e, "enabled", False):
             return ("表达：关\n开：配置文件 expression.enabled=true，或 #设置 表达 开")
+        gid = self._qgid(gid)
         if not gid:
-            return "表达要在群里看（数据是按群存的）"
+            return "现在没配置任何群，表达没有可看的对象"
         rows = e.list_all(gid)
         lines = [
             e.stats(gid),
@@ -411,9 +475,12 @@ class Admin:
             except Exception as e:
                 print(f"  [admin] 取运行状态失败: {e}")
 
+        main_g = self._main_group()
+        gs_txt = ("、".join(f"{g} ★主群" if str(g) == main_g else str(g) for g in gs)
+                  if gs else "（空，现在不响应任何群）")
         lines = [
             "状态",
-            f"群：{'、'.join(gs) if gs else '（空，现在不响应任何群）'}",
+            f"群：{gs_txt}",
             f"管理号：{'、'.join(ad) if ad else '（未设置，命令全静默）'}",
             f"记录：{'开' if self.cfg.get('record.enabled') else '关'}"
             f"（{'全部消息' if self.cfg.get('record.all') else '仅 @ 我的'}）",
@@ -443,7 +510,10 @@ class Admin:
             )
         lo = self.cfg.listen_only()
         if lo:
-            lines.insert(2, f"只听群：{'、'.join(lo)}（只记录，不发言）")
+            # 标出主群：私聊时画像按群列，不标一眼看不出哪行是 482 人的那份
+            main = main_g
+            lo_txt = "、".join(f"{g} ★主群" if str(g) == main else str(g) for g in lo)
+            lines.insert(2, f"只听群：{lo_txt}（只记录，不发言）")
         # 白饭/情绪是按群存的：群里发只报这个群，私聊发就把每个应答群各列一行。
         # 管理命令绝大多数是在私聊发的，原来这里 gid 为空就整段跳过，
         # 帮助里写着「看肥鱼的白饭和心情」却永远看不到——文档承诺了就得给。
@@ -472,8 +542,14 @@ class Admin:
         if p:
             if gid:
                 lines.append(p.stats(gid))
-            elif gs:
-                lines.append("画像：" + "；".join(p.stats(g).replace("画像：", "") for g in gs))
+            else:
+                # 私聊没有当前群，就每个在看的群各报一行。原来这里只遍历
+                # groups（会说话的群），主群若是只听群就永远不出现——
+                # 而历史画像恰恰全在主群名下，看着像回填没生效。
+                main = self._main_group()
+                for g in self._all_groups():
+                    tag = "（主群）" if g == main else ""
+                    lines.append(f"画像 {g}{tag}：{p.stats(g).replace('画像：', '')}")
         # 表达紧挨着画像：两者都是「本地攒出来的印象」，放一起看着像一类东西
         try:
             e = self._exprs() if self._exprs else None
@@ -482,9 +558,11 @@ class Admin:
         if e and getattr(e, "enabled", False):
             if gid:
                 lines.append(e.stats(gid))
-            elif gs:
-                lines.append("表达：" + "；".join(
-                    e.stats(g).replace("表达：", "") for g in gs))
+            else:
+                main = self._main_group()
+                for g in self._all_groups():
+                    tag = "（主群）" if g == main else ""
+                    lines.append(f"表达 {g}{tag}：{e.stats(g).replace('表达：', '')}")
         lm = self.cfg.llm()
         src = lm.get("source") or {}
         lines.append(f"模型：{lm['model']}（{src.get('model', '?')}）")        # key 只显示前后几位。#状态 常在群里发，整条打出来等于自己泄密。
