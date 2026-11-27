@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 6
+CONFIG_VERSION = 7
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -62,10 +62,20 @@ DEFAULTS = {
         "base_url": "",
         "model": "",
         "api_key": "",
+        # 向量模型。留空 = 不走向量检索（纯词法 FTS5），行为和之前完全一致。
+        # 注意：DeepSeek 只有 chat 接口，没有 /embeddings——填 deepseek 的模型名
+        # 会 404。要用就填真正提供 embeddings 的服务（bge-m3、text-embedding-3 等）。
+        "embed_model": "",
     },
     "record": {
         "enabled": True,     # 是否把群聊写进记忆库
         "all": True,         # True=记全部群聊，False=只记 @ 机器人的
+        # 每天整理一次记忆：按半衰期衰减，清掉「短碎话 + 从没被检索到」的。
+        # 0 = 关。只做衰减清理，不做相似合并——合并是 O(n²)，四十万条要跑几小时。
+        # 长内容一律不动：原始消息删了找不回来，那是语料不是垃圾。
+        "consolidate_hours": 24,
+        "consolidate_half_life": 60,   # 天。比画像的 45 天保守：记忆是原始凭证
+        "consolidate_floor": 0.05,     # 衰减后低于此值、且从未被检索过才删
     },
     # 角色状态：白饭（token 的实体化）、情绪、主动发言
     "persona": {
@@ -98,9 +108,15 @@ DEFAULTS = {
     "portrait": {
         "enabled": True,        # 总开关（关掉就不采集也不注入）
         "inject": True,         # 采集了要不要拼进提示词
-        "budget": 120,          # 注入块的字数预算（中文 1 字≈1 token）
+        "budget": 160,          # 注入块的字数预算（中文 1 字≈1 token）
         "term_min": 5,          # 一个说法在全群出现几次才算「这个群的调调」
         "member_term_min": 3,   # 一个人的某个词出现几次才算口头禅
+        # 词表与关系的半衰期（天）。计数仍按累计存，但读取时按半衰期折算：
+        # 三年前的「绝了」不该和这个月的「搞不定」一样重。0 = 不衰减。
+        "half_life_days": 45,
+        # 「近期作息」的窗口（天）。超过这个窗口没说话，近期时段清零重算，
+        # 免得换了班的人永远挂着两年前的作息。
+        "recent_window_days": 30,
         # 自我认知：让模型定期总结「我在这个群是什么处境」。这是本模块唯一
         # 花 token 的地方，默认关——画像的价值在省心，不该偷偷加账单。
         "self_enabled": False,
@@ -115,6 +131,18 @@ DEFAULTS = {
         "max_chars": 150,    # 回复字数上限（提示词里的字数要求按它的 0.8 倍生成）
         "max_tokens": 800,   # 模型生成上限。角色话短，留足余量不会被截
         "temperature": 0.7,  # 角色要有点随机性，0.3 会说话太板正
+        # 检索时要不要带查询向量。只有 llm.embed_model 填了才真正生效，
+        # 且库里得先有向量（跑 backfill.py --embed）。每次回复多一次
+        # embeddings 调用，约 100ms；嫌慢就把这项关掉。
+        "embed": True,
+    },
+    # 表达：离线学「这个群怎么说话」，运行时零模型调用地挑几条当调子。
+    # 学是显式动作（python expression.py learn），不会在聊天里偷偷跑。
+    "expression": {
+        "enabled": True,        # 关掉就既不用也不学
+        "inject": True,         # 要不要把学到的调子拼进提示词
+        "pick": 2,              # 每次注入几条
+        "budget": 60,           # 表达块字数预算
     },
 }
 
@@ -149,10 +177,18 @@ NUM_RULES = {
     "portrait.member_term_min": (int, 1, 99, "口头禅出现次数门槛"),
     "portrait.self_every": (int, 20, 10000, "多少条消息总结一次自我认知"),
     "portrait.self_keep": (int, 1, 10, "自我认知留几条"),
+    "portrait.half_life_days": (int, 0, 3650, "词表与关系的半衰期天数"),
+    "portrait.recent_window_days": (int, 1, 3650, "近期作息的统计窗口天数"),
+    "record.consolidate_hours": (int, 0, 720, "多少小时整理一次记忆（0=关）"),
+    "record.consolidate_half_life": (int, 1, 3650, "记忆衰减半衰期天数"),
+    "record.consolidate_floor": (float, 0.0, 1.0, "记忆清理阈值"),
+    "expression.pick": (int, 0, 10, "每次注入几条表达"),
+    "expression.budget": (int, 0, 400, "表达注入字数预算"),
 }
 
 BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
-              "portrait.enabled", "portrait.inject", "portrait.self_enabled")
+              "portrait.enabled", "portrait.inject", "portrait.self_enabled",
+              "reply.embed", "expression.enabled", "expression.inject")
 
 READ_ME = (
     "qq_chat 的运行时设置。改完在 QQ 里发 #重载 就生效，"
@@ -546,6 +582,9 @@ class Config:
                              LLM_DEFAULT_BASE).rstrip("/"),
             "api_key": pick("llm.api_key", "MEMKIT_API_KEY", ""),
             "model": pick("llm.model", "MEMKIT_MODEL", LLM_DEFAULT_MODEL),
+            # 空 = 不启用向量检索。这里不给默认值，是因为「默认值」必须是某个
+            # 真实存在的 embedding 模型名，而不同服务商的名字不通用，填错就 404。
+            "embed_model": pick("llm.embed_model", "MEMKIT_EMBED_MODEL", ""),
             "source": src,
         }
 
@@ -575,6 +614,13 @@ class Config:
             s += "｜画像只记不注"
         else:
             s += f"｜画像 {self.get('portrait.budget')}字"
+        if self.get("expression.enabled") and self.get("expression.inject"):
+            s += f"｜表达 {self.get('expression.pick')}条"
+        # 向量检索只在真配了模型时才算「开着」：填了名字但没回填向量，
+        # 检索照样是纯词法，这里报「开」会误导。
+        em = (self.llm().get("embed_model") or "").strip()
+        if em:
+            s += f"｜向量 {em}"
         return s
 
     def snapshot(self) -> str:

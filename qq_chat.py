@@ -69,6 +69,7 @@ from bot_config import Config, ConfigError, mask_key
 from qq_import import QQIndex
 from persona import Persona
 from portrait import Portrait
+from expression import Expression
 from qq_live import LiveWriter, ScopeError, guard_db, guard_scope
 
 try:
@@ -86,7 +87,7 @@ SYSTEM_TMPL = """你是大肥鱼，一只软乎乎的蓝色鲸鱼娘。身体圆
 {memory}
 这些是你脑子里的旧事，不是资料。想得起来就自然说，想不起来就说忘了，别硬编。
 
-{about_block}【刚才群里在聊】
+{about_block}{tone_block}【刚才群里在聊】
 {context}
 
 【此刻的状态】
@@ -115,19 +116,25 @@ CHATTER_JUDGE = """群里刚才在聊：
 
 
 def system_prompt(max_chars: int, memory: str = "", context: str = "",
-                  status: str = "", group: str = "", about: str = "") -> str:
+                  status: str = "", group: str = "", about: str = "",
+                  tone: str = "") -> str:
     """拼 system prompt。
 
     各段注入都可空：没翻到旧话、群里刚安静、状态读不出来、对这人没印象，都不该让
     这次调用失败。缺什么就写一句「没什么特别的」——留一片空白时模型最容易自己编一段
     来填，那正是角色化之后最怕的。
 
-    唯一的例外是「对眼前这些人的印象」：画像没内容时整段连标题一起去掉，而不是写
-    「新面孔」。关掉画像的人不该为这段付 token，而且「（新面孔）」写在提示词里
-    等于暗示模型「这人你不认识」，反而容易引出「你是新来的吧」这种话。
+    唯一的例外是「对眼前这些人的印象」和「你们平时说话的样子」：没内容时整段连标题
+    一起去掉，而不是写「（新面孔）」。关掉画像的人不该为这段付 token，而且
+    「（新面孔）」写在提示词里等于暗示模型「这人你不认识」，反而容易引出
+    「你是新来的吧」这种话。
     """
     limit = max(30, int(max_chars * 0.8))
     about_block = (f"【你对眼前这些人的印象】\n{about}\n\n" if about else "")
+    # 表达是「怎么说话」，画像里已经有一行「群里常这么说」（哪些词），
+    # 两者不重复：一个是词，一个是句式。同一个人既可以说「搞不定」，
+    # 也可以用反问句收尾，模型需要的是后者。
+    tone_block = (f"【你们平时说话的样子】\n{tone}\n\n" if tone else "")
     return SYSTEM_TMPL.format(
         limit=limit,
         memory=(memory or "（这次没翻到旧话）"),
@@ -135,6 +142,7 @@ def system_prompt(max_chars: int, memory: str = "", context: str = "",
         status=(status or "白饭还够，心情平常"),
         group=(f"「{group}」" if group else "群里"),
         about_block=about_block,
+        tone_block=tone_block,
     )
 
 
@@ -244,6 +252,7 @@ class Bot:
         self.dropped = 0
         self.persona: Persona | None = None
         self.profile: Portrait | None = None
+        self.expression: Expression | None = None
         # message_id → 发信人 QQ。关系模块要靠它把「引用回复」还原成「回了谁」。
         # 只留最近 400 条，够覆盖群里的正常引用范围，又不至于常驻几万条。
         self.mid_owner: dict[str, str] = {}
@@ -251,22 +260,27 @@ class Bot:
         self._reflect_count: dict[str, int] = {}   # 群号 → 距上次自我总结过了几条消息
         self.group_names: dict[str, str] = {}   # 群号 → 群名，懒加载
         self._last_idle_check = 0.0
+        # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
+        # 多付一次 embeddings 调用，后者决定要不要跑衰减清理。
+        self._vec_ready = False
+        self._last_consolidate = 0.0
         # 管理命令：所有 DB 访问都在 worker 线程，所以 stats 用回调而不是提前查
         self.admin = Admin(cfg, cfg.path, stats=self.stats,
                            on_record=self.set_record_enabled, dry_run=a.dry_run,
                            self_id=a.self_id, on_llm=self.refresh_llm,
                            persona=self.persona_summary,
-                           profiles=lambda: self.profile)
+                           profiles=lambda: self.profile,
+                           expressions=lambda: self.expression)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
         self.refresh_llm()
 
     def persona_summary(self, gid: str) -> str:
-        """给 #状态 用：这个群的白饭和心情。"""
+        """给 #状态 用：这个群的白饭和心情（带情绪坐标）。"""
         if not self.persona:
             return "（还没开起来）"
-        return self.persona.status_line(gid)
+        return self.persona.status_text(gid)
 
     def refresh_llm(self) -> dict:
         """按配置解析模型接口参数，塞进 llm_args。
@@ -281,8 +295,17 @@ class Bot:
         self.llm_conf = c
         self.llm_args = types.SimpleNamespace(
             base_url=c["base_url"], api_key=c["api_key"],
-            model=c["model"], embed_model=None,
+            model=c["model"], embed_model=c.get("embed_model") or None,
         )
+        # 在 QQ 里 `#设置 向量 xxx` 之后要立刻知道库里有不有向量，否则新配的
+        # 模型要等重启才生效，而重启恰恰是用户想避免的事。__init__ 里还没
+        # store，用 getattr 兜一下。
+        if getattr(self, "store", None):
+            try:
+                self._vec_ready = bool(self.store.conn.execute(
+                    "SELECT 1 FROM memories WHERE embed IS NOT NULL LIMIT 1").fetchone())
+            except Exception:
+                self._vec_ready = False
         return c
 
     # ── 运行时状态（给 #状态 用）──
@@ -351,7 +374,11 @@ class Bot:
         cdir = os.path.dirname(os.path.abspath(self.cfg.path)) or "."
         self.persona = Persona(os.path.join(cdir, "persona_state.json"), self.cfg)
         # 画像库跟状态文件放同一个目录：备份和迁移都只需要搬一个 /data
-        self.profile = Portrait(os.path.join(cdir, "profiles.db"), self.cfg)
+        self.profile = Portrait(os.path.join(cdir, "profiles.db"), self.cfg,
+                                self_qq=self.a.self_id)
+        # 表达和画像共用 profiles.db（同一个文件、两个连接）。它只在回复时读，
+        # 写入全部发生在命令行的 learn 里，所以不会和画像的批量提交打架。
+        self.expression = Expression(os.path.join(cdir, "profiles.db"), self.cfg)
         # 启动时还不知道有哪些群，这里只报开关和路径；按群的统计在 #状态 里看
         if self.profile.enabled:
             self_feat = "关" if not self.cfg.get("portrait.self_enabled") else "开"
@@ -361,6 +388,22 @@ class Bot:
         else:
             print("[portrait] 关（portrait.enabled=false 或库打不开）")
         print(f"[ready] 记忆库 {self.a.db}｜成员 {len(self.nick)} 个｜scope={self.a.scope}")
+        # 向量检索是否真的可用：配了模型还不够，库里得有向量。没有就明确说
+        # 「配了但没回填」，否则用户会以为是检索算法坏了。
+        em = (self.llm_conf or {}).get("embed_model") or ""
+        try:
+            has_v = self.store.conn.execute(
+                "SELECT 1 FROM memories WHERE embed IS NOT NULL LIMIT 1").fetchone()
+            self._vec_ready = bool(has_v)
+        except Exception:
+            self._vec_ready = False
+        if em and not self._vec_ready:
+            print(f"[search] 已配向量模型 {em}，但库里还没有向量——先跑 "
+                  f"backfill.py --embed，在此之前走纯词法")
+        elif em:
+            print(f"[search] 向量检索开｜模型 {em}")
+        else:
+            print("[search] 纯词法检索（llm.embed_model 留空即此模式）")
         print(f"[persona] 状态文件 {self.persona.path}")
         print(f"[config] {self.cfg.summary()}")
         print(f"[config] 文件 {self.cfg.path}（直接改它会自动生效，不用重启）")
@@ -405,6 +448,9 @@ class Bot:
             # 配置文件被外面改过就热更新。放循环顶部：每条消息处理前都看一眼，
             # 改完立刻生效，不用等下班消息。
             self.maybe_reload()
+            # 记忆整理：内部先判断「离上次够不够久」，平时就是一次浮点比较，
+            # 不占什么。放在这里而不是定时线程里，是因为 DB 只能这个线程碰。
+            self.maybe_consolidate()
             try:
                 ev = self.q.get(timeout=2.0)
             except queue.Empty:
@@ -424,6 +470,34 @@ class Bot:
             self.live.stats()
         if self.persona:
             self.persona.flush()
+
+    def maybe_consolidate(self, force: bool = False) -> None:
+        """隔一段时间整理一次记忆：衰减 + 清理从没被用过的低价值条目。
+
+        为什么必须做：memtk 的记忆是只增不减的。四年下来库里堆着大量「嗯」
+        「哈哈」「[图片]」这种碎片，检索时它们和白饭钱一样占 top-k 名额。
+        长时间不整理，「检索回来的全是废话」会慢慢变成常态。
+
+        为什么不做相似合并：合并是两两比较，四十万条就是八百亿次，
+        这辈子跑不完。合并留给命令行，人手一次、带 --dry-run 先看。
+        """
+        hours = float(self.cfg.get("record.consolidate_hours", 24) or 0)
+        if hours <= 0 or not self.store:
+            return
+        now = time.time()
+        if not force and now - self._last_consolidate < hours * 3600:
+            return
+        self._last_consolidate = now
+        hl = float(self.cfg.get("record.consolidate_half_life", 90) or 90)
+        floor = float(self.cfg.get("record.consolidate_floor", 0.02) or 0.02)
+        t0 = time.time()
+        try:
+            r = self.store.consolidate(half_life_days=hl, floor=floor, merge=False)
+            n = len(r.get("dropped") or [])
+            print(f"  [consolidate] 清掉 {n} 条（半衰期 {hl:g} 天／阈值 {floor:g}），"
+                  f"{int((time.time() - t0) * 1000)}ms")
+        except Exception as e:
+            print(f"  [consolidate] 失败（不影响使用）: {type(e).__name__}: {e}")
 
     def maybe_idle(self):
         """群里安静太久时自己冒一句。默认关闭（chatter.idle_minutes = 0）。
@@ -659,6 +733,10 @@ class Bot:
         # NapCat 返回的 message_id，作为幂等键更准）
         if self_id and qq == self_id:
             return
+        # 命令行没给 --self-id 时，a.self_id 是空的（画像拿不到自己的号，
+        # 「@机器人」就会被记成人际关系）。这里从事件里补一次，之后一直用。
+        if self.profile and not self.profile.self_qq and self_id:
+            self.profile.self_qq = self_id
         mid = str(ev.get("message_id") or "")
         if self.is_dup(mid):
             return
@@ -739,10 +817,12 @@ class Bot:
                 self.profile.note_at_bot(gid, qq)
             n_at = self.persona.note_at(gid, ts)
             if n_at >= 3:
-                # 规则里「讨厌被使唤、被一直催」要在状态上真体现，否则只是句空话
-                self.persona.set_mood(gid, "grumpy", now=ts,
-                                      reason=f"十分钟内被喊了{n_at}次")
-                print(f"  [mood] 连着被喊 {n_at} 次，开始闹小脾气")
+                # 规则里「讨厌被使唤、被一直催」要在状态上真体现，否则只是句空话。
+                # 用 bump 而不是 set_mood：被催的烦躁是叠上去的，不该把原本
+                # 「有点高兴」整个抹成「闹脾气」。
+                self.persona.bump(gid, dv=-0.22, da=0.18, now=ts,
+                                  reason=f"十分钟内被喊了{n_at}次")
+                print(f"  [mood] 连着被喊 {n_at} 次，烦躁值上去了")
         elif fed:
             mode = "feed"
         else:
@@ -765,20 +845,23 @@ class Bot:
 
     # ── 情绪识别（只认最明显的两类）─────────────────────
     def detect_mood(self, gid: str, text: str, now: float) -> None:
-        """被夸 → 害羞，被欺负 → 委屈。
+        """被夸 → 愉悦度上去，被欺负 → 愉悦度下来。
 
         只有这两类能在本地可靠识别。更细腻的判断（是不是在阴阳、是不是在开玩笑）
         交给模型自己在台词里处理，写死规则只会越判越错。
+
+        用 bump 叠增量而不是整块替换：这样「连着被夸三次」会真的越来越飘，
+        「刚被喂过又挨了一句」也不会一下从高兴跳到委屈。
         """
         t = (text or "").strip()
         if not t:
             return
         if PRAISE_RE.search(t):
-            self.persona.set_mood(gid, "shy", now=now, reason="被夸了")
-            print("  [mood] 被夸，嘴硬着害羞")
+            self.persona.bump(gid, dv=+0.22, da=+0.04, now=now, reason="被夸了")
+            print("  [mood] 被夸，愉悦度 +0.22")
         elif TEASE_RE.search(t):
-            self.persona.set_mood(gid, "sulky", now=now, reason="被欺负了")
-            print("  [mood] 被说了一句，蔫掉")
+            self.persona.bump(gid, dv=-0.26, da=-0.08, now=now, reason="被欺负了")
+            print("  [mood] 被说了一句，愉悦度 -0.26")
 
     # ── 投喂白饭 ─────────────────────────────────────────
     def detect_feed(self, gid: str, qq: str, nick: str, text: str,
@@ -886,8 +969,18 @@ class Bot:
         if mode == "reply" and text:
             mins = float(self.cfg.get("reply.min_score", 0.0) or 0.0)
             t0 = time.time()
+            # 向量检索：只在「配了 embed 模型」且「库里真有向量」时才发请求。
+            # 少这一道判断，会出现最费解的浪费——每句话都调一次 embeddings，
+            # 结果一条也召回不到，因为库里 embed 全是 NULL。
+            qvec = None
+            if self._vec_ready and self.cfg.get("reply.embed", True):
+                try:
+                    vs = M.embed([text], self.llm_args)
+                    qvec = vs[0] if vs else None
+                except Exception as e:
+                    print(f"  [search] 查询向量失败，退回词法：{type(e).__name__}: {e}")
             rows = self.store.search(text, scope=self.a.scope,
-                                     k=int(self.cfg.get("reply.k", 8)))
+                                     k=int(self.cfg.get("reply.k", 8)), qvec=qvec)
             # 排除刚才写进去的那条提问本身：它和 query 字面几乎一样，必然排第一
             if wrote_mid:
                 rows = [r for r in rows if r.get("id") != wrote_mid]
@@ -917,6 +1010,12 @@ class Bot:
             user = f"{tag} 问你：{text}"
 
         max_chars = int(self.cfg.get("reply.max_chars", 150))
+        # 情绪影响话的长短：只把心情写进提示词，模型多半当背景音；把上限一起
+        # 调了，低落时它才真的说不出长句。系数限制在 0.75~1.10，不至于跑偏。
+        try:
+            max_chars = max(20, int(max_chars * self.persona.verbosity(gid)))
+        except Exception:
+            pass
         # 画像注入：谁在跟我说话、这个群怎么讲话。全是本地统计出来的，不额外花钱。
         # 插话和冒泡时 qq 是触发者，同样有意义——「是谁的话把我引出来的」。
         about = ""
@@ -925,7 +1024,16 @@ class Bot:
                 about = self.profile.inject(gid, qq, nick)
             except Exception as e:
                 print(f"  [portrait] 注入失败（忽略）: {type(e).__name__}: {e}")
-        sys_p = system_prompt(max_chars, memory, context, status, group, about)
+
+        # 表达：这个群的句式习惯。表是命令行学出来的，这里只是查两行，零调用。
+        tone = ""
+        if self.expression and self.expression.enabled:
+            try:
+                tone = self.expression.pick(gid)
+            except Exception as e:
+                print(f"  [expression] 注入失败（忽略）: {type(e).__name__}: {e}")
+
+        sys_p = system_prompt(max_chars, memory, context, status, group, about, tone)
 
         if self.a.dry_run:
             print("  [dry-run] system ↓\n" + sys_p
@@ -1285,6 +1393,9 @@ def main():
         # 画像攒了最多 20 条没提交，退出前补一次，否则最后几句话白记
         if bot.profile:
             bot.profile.flush()
+        # 表达的使用次数在运行期只记在内存里（避免和画像抢写锁），这里落盘
+        if bot.expression:
+            bot.expression.flush_usage()
         if bot.live:
             print(f"[stat] 本次运行 {bot.live.stats()}｜新增 {bot.live.written} 条"
                   f"｜幂等 {bot.live.dups} 条")

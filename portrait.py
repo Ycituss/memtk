@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS members_profile(
     char_n   INTEGER NOT NULL DEFAULT 0,
     first_at REAL NOT NULL DEFAULT 0,
     last_at  REAL NOT NULL DEFAULT 0,
-    hours    INTEGER NOT NULL DEFAULT 0,   -- 24 位掩码：哪几个小时说过话
+    hours    INTEGER NOT NULL DEFAULT 0,   -- 24 位掩码：历史累计哪几个小时说过话
+    recent_hours INTEGER NOT NULL DEFAULT 0, -- 近 30 天的同一张掩码，用来分辨「以前」和「现在」
+    recent_at REAL NOT NULL DEFAULT 0,     -- recent_hours 的窗口起点
     feed_n   INTEGER NOT NULL DEFAULT 0,   -- 喂过机器人几次
     at_bot_n INTEGER NOT NULL DEFAULT 0,   -- 喊过机器人几次
     got_n    INTEGER NOT NULL DEFAULT 0,   -- 机器人回过他几次
@@ -53,9 +55,15 @@ CREATE TABLE IF NOT EXISTS member_terms(
     PRIMARY KEY(gid, qq, term)
 );
 
+-- 关系：n 是双向合计，n_out 是 a 主动找 b，n_in 是 b 主动找 a。
+-- 为什么必须分方向：「我 @ 他十次」和「他 @ 我十次」在社交上完全不是一回事，
+-- 只留合计会把单方面热情的人和互相捧场的人算成一样。
 CREATE TABLE IF NOT EXISTS relations(
     gid TEXT NOT NULL, a TEXT NOT NULL, b TEXT NOT NULL,
-    n INTEGER NOT NULL DEFAULT 1, last_at REAL NOT NULL DEFAULT 0,
+    n INTEGER NOT NULL DEFAULT 1,
+    n_out INTEGER NOT NULL DEFAULT 0,
+    n_in INTEGER NOT NULL DEFAULT 0,
+    last_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY(gid, a, b)
 );
 
@@ -74,11 +82,51 @@ CREATE TABLE IF NOT EXISTS self_notes(
     made_at REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_self_gid ON self_notes(gid, made_at DESC);
+-- 词表的读法永远是「这个群/这个人里出现最多的几个」。没有这两个索引，
+-- 每次 injection 都要全表扫——两万条消息就能堆出十万行，扫一次几十毫秒，
+-- 而注入是每条回复都要做的。
+CREATE INDEX IF NOT EXISTS ix_mt_lookup ON member_terms(gid, qq, n DESC);
+CREATE INDEX IF NOT EXISTS ix_mt_term ON member_terms(gid, term);
+CREATE INDEX IF NOT EXISTS ix_gt_lookup ON group_terms(gid, n DESC);
+CREATE INDEX IF NOT EXISTS ix_rel_lookup ON relations(gid, a, n DESC);
+
+-- 表达：这个群「怎么说话」。由 expression.py 离线学出来，运行时只读不写，
+-- 所以聊天里一条模型调用都不会多。放在同一个库是为了备份时只搬一个文件。
+CREATE TABLE IF NOT EXISTS expressions(
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    gid     TEXT NOT NULL,
+    scene   TEXT NOT NULL DEFAULT '',
+    text    TEXT NOT NULL,
+    score   REAL NOT NULL DEFAULT 0.5,
+    n_used  INTEGER NOT NULL DEFAULT 0,
+    made_at REAL NOT NULL DEFAULT 0,
+    UNIQUE(gid, text)
+);
+CREATE INDEX IF NOT EXISTS ix_exp_gid ON expressions(gid, score DESC);
 """
+
+# 老库升级：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，必须单独 ALTER。
+# 只加列不加索引，全是带默认值的，几十万行也是一瞬间的事。
+MIGRATIONS = (
+    ("members_profile", "recent_hours", "INTEGER NOT NULL DEFAULT 0"),
+    ("members_profile", "recent_at", "REAL NOT NULL DEFAULT 0"),
+    ("relations", "n_out", "INTEGER NOT NULL DEFAULT 0"),
+    ("relations", "n_in", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 # 按标点和空白切短语。切完的片段本身就是候选「说法」——群里的黑话几乎都是
 # 逗号之间那几个字（「搞不定」「含水率超标」），不需要分词器。
-PHRASE_SPLIT = re.compile(r"[，。！？、；：\s,.!?;:~…\[\]（）()\"'“”‘’【】《》<>]+")
+PHRASE_SPLIT = re.compile(r"[，。！？、；：\s,.!?;:~…/\[\]（）()\"'“”‘’【】《》<>]+")
+
+# 切分前先剥掉的噪音。不剥的话，[表情] 会贡献一个「表情」、「@水意」会贡献
+# 「水意」和「@水」——真实数据里这两类能占到群说法的一半以上，全是垃圾。
+NOISE_RE = re.compile(r"\[CQ:[^\]]*\]|\[[^\[\]]{1,6}\]|@[^\s@，,。！？!?]{1,16}")
+
+# 只由这些字组成的片段没有信息量（「我也」「就是」「不是」）。用「全部字都是
+# 功能字」判，比维护一张短语黑名单稳：中文的虚词组合是穷举不完的。
+FUNC_CHARS = set(
+    "的了着过吗呢吧啊呀哈嗯哦呃是在有和跟就都也还很太不没别让把被给对从向为以与及或但而"
+    "且如因所以这那个我你他她它您咱啥又再才更最")
 
 # 纯套话，出现再多也不值得当成这个群的特色
 STOP_PHRASES = {
@@ -88,18 +136,52 @@ STOP_PHRASES = {
     "今天", "现在", "时候", "问题", "东西", "事情", "知道", "觉得", "应该",
 }
 
+# 以这些字开头的短片段几乎不可能是口头禅，只会是滑窗切出来的半截话。
+# 例子：从「这个料又断丝了」滑出「个料又」——频次够高、也不是任何已选词的
+# 子串，光靠 _dedupe_terms 压不掉。真正的口头禅极少以虚词开头（「搞不定」
+# 「离谱」「绝了」都不），所以这条规则误伤的代价很小。
+STOP_HEADS = set("的了个这那就又也还都很不没在是有和跟把被让给去来上下中里着过地得要会能")
+
+# 高频通用词。为什么要一张人工表而不是统计过滤：试过「多少人说过」的比例
+# 判据，但一个 161 人的群里真正活跃的只有三四十人，「真的」「喜欢」的覆盖率
+# 也才 15%，跟「离谱」拉不开差距。没有通用语料做基准时，词表是最直接的解法。
+# 代价是会漏掉一些新的通用词，但那只是多一条噪音，不会说错话。
+COMMON_WORDS = {
+    "真的", "看看", "喜欢", "好看", "一个", "可以", "觉得", "知道", "什么", "这个",
+    "那个", "现在", "时候", "就是", "不是", "我们", "你们", "他们", "没有", "还是",
+    "因为", "所以", "如果", "已经", "今天", "明天", "昨天", "东西", "事情", "问题",
+    "感觉", "可能", "应该", "需要", "希望", "开心", "难过", "厉害", "可爱", "漂亮",
+    "不错", "好玩", "谢谢", "晚安", "早安", "吃饭", "睡觉", "上班", "下班", "工作",
+    "学习", "游戏", "手机", "电脑", "照片", "视频", "表情", "图片", "语音", "红包",
+    "群里", "大家", "朋友", "兄弟", "姐妹", "老板", "老师", "同学", "自己", "这样",
+    "那样", "一下", "一点", "有点", "很多", "非常", "特别", "一直", "总是", "刚才",
+    "马上", "后来", "然后", "但是", "而且", "或者", "虽然", "不过", "其实", "确实",
+    "反正", "简单", "麻烦", "重要", "主要", "开始", "结束", "出来", "进去", "回来",
+    "过去", "起来", "下来", "上来", "好像", "大概", "差不多", "有意思", "为什么",
+    "怎么办", "什么样", "怎么样", "是不是", "有没有", "能不能", "对不对", "好的",
+    "行吧", "算了", "没事", "有空", "一起", "准备", "发现", "记得", "告诉", "看到",
+    "听到", "想到", "做到", "找到", "遇到", "跑到", "拿到", "回到", "不到", "得到",
+    # 「我 + 单字动词」这类组合出现频率天然高，但完全没有群的特色。
+    # 注意不要连「我服了」「我说真的」一起挡掉——那些是真口癖，很好用。
+    "我要", "我想", "我看", "我说", "我也", "我就", "我的", "我们", "直接", "但是",
+    "不过", "然后", "还有", "没有", "你们", "他们", "啥都", "啥也",
+}
+
 
 def phrases(text: str, lo: int = 2, hi: int = 10) -> list[str]:
     """切出候选短语。太短的没信息量，太长的塞不进预算。"""
     out = []
-    for seg in PHRASE_SPLIT.split(text or ""):
+    for seg in PHRASE_SPLIT.split(NOISE_RE.sub(" ", text or "")):
         seg = seg.strip()
         if not (lo <= len(seg) <= hi):
             continue
-        if seg.isdigit() or seg in STOP_PHRASES:
+        if seg.isdigit() or seg in STOP_PHRASES or seg in COMMON_WORDS:
             continue
         # 纯符号/纯英文字母的片段对判断「怎么说话」没帮助
         if not any("\u4e00" <= ch <= "\u9fff" for ch in seg):
+            continue
+        # 「我也」「就是啊」这类纯虚词拼出来的片段：看着像词，实际谁都会说
+        if all(ch in FUNC_CHARS for ch in seg):
             continue
         out.append(seg)
     return out
@@ -121,10 +203,12 @@ def subphrases(seg: str, lo: int = 2, hi: int = 3) -> list[str]:
     for n in range(lo, min(hi, len(seg)) + 1):
         for i in range(len(seg) - n + 1):
             piece = seg[i:i + n]
-            if piece in STOP_PHRASES:
+            if piece in STOP_PHRASES or piece in COMMON_WORDS:
                 continue
             # 「70」「0度」这种带数字的碎片不进词表，灌进去只会污染统计
             if not any("\u4e00" <= ch <= "\u9fff" for ch in piece):
+                continue
+            if all(ch in FUNC_CHARS for ch in piece):
                 continue
             out.append(piece)
     return out
@@ -132,6 +216,19 @@ def subphrases(seg: str, lo: int = 2, hi: int = 3) -> list[str]:
 
 def _hour_bit(ts: float) -> int:
     return 1 << datetime.fromtimestamp(ts, TZ).hour
+
+
+def _val(row, key, default=None):
+    """读 Row 里可能不存在的列。
+
+    老版本的 profiles.db 没有 recent_hours 这些列（迁移只在新库/升级时补），
+    这里用 getattr 式的宽容读法，缺列就当默认值，不让一句 SQL 把整个画像搞挂。
+    """
+    try:
+        v = row[key]
+        return default if v is None else v
+    except (IndexError, KeyError, TypeError):
+        return default
 
 
 def _span_text(first: float, last: float, now: float) -> str:
@@ -170,10 +267,15 @@ def _dedupe_terms(rows, limit: int) -> list[str]:
     且次数没明显更多，说明它只是碎片，丢掉——否则会输出「搞不定/不定/搞不」，
     看着像程序坏了。反过来，如果短词次数远高于长词，说明长词才是偶然组合，替换掉。
     """
-    picked: list[tuple[str, int]] = []
+    picked: list[tuple[str, float]] = []
     for r in rows:
-        t, n = r["term"], int(r["n"])
+        t, n = r["term"], float(r["n"])
+        # 短的已在表里、次数又接近 → 这个更长的只是它的变体（「搞不定」和
+        # 「搞不定啊」同时出现，模型看着像复读）。反过来，长词次数远高于短词，
+        # 说明长词才是真正常用的组合，下面那条把短词换掉。
         if any(t != p and t in p and n <= pn * 1.5 for p, pn in picked):
+            continue
+        if any(t != p and p in t and pn <= n * 1.5 for p, pn in picked):
             continue
         picked = [(p, pn) for p, pn in picked if not (p in t and pn <= n)]
         picked.append((t, n))
@@ -185,9 +287,13 @@ def _dedupe_terms(rows, limit: int) -> list[str]:
 class Portrait:
     """一个群一份画像。所有方法都在 worker 线程里调用，单线程访问 SQLite。"""
 
-    def __init__(self, path: str, cfg, now: float | None = None):
+    def __init__(self, path: str, cfg, now: float | None = None, self_qq: str = ""):
         self.path = path
         self.cfg = cfg
+        # 机器人自己的 QQ。必须显式传进来：cfg 是配置对象，里面没有这个字段，
+        # 原先靠 getattr(cfg, "self_qq") 兜底，实际永远拿到空串，于是
+        # 「别人 @ 机器人」会被当成两个人的关系记下来。
+        self.self_qq = str(self_qq or "")
         self._ready = False       # 库打开成功才算可用
         self._pending = 0
         self._batch = 20          # 攒 20 次改动提交一次，别每条消息都 fsync
@@ -197,16 +303,32 @@ class Portrait:
             return
         try:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            self.conn = sqlite3.connect(path)
+            self.conn = sqlite3.connect(path, timeout=15)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.executescript(SCHEMA)
+            self._migrate()
             self.conn.commit()
             self._ready = True
         except Exception as e:
             # 画像挂了不能让机器人起不来：它只是让回复更像人，不是主流程
             print(f"[portrait] 打不开 {path}（{e}），本次运行不记画像")
             self.conn = None
+
+    def _migrate(self) -> None:
+        """把老库补到当前表结构。重复执行安全，加过的列会被跳过。"""
+        for table, col, decl in MIGRATIONS:
+            try:
+                cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            except Exception:
+                continue
+            if not cols or col in cols:
+                continue
+            try:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+                print(f"[portrait] 升级表结构：{table}.{col}")
+            except Exception as e:
+                print(f"[portrait] 补列 {table}.{col} 失败（不影响使用）: {e}")
 
     @property
     def enabled(self) -> bool:
@@ -223,16 +345,20 @@ class Portrait:
 
     # ── 采集 ─────────────────────────────────────────────
     def observe(self, gid: str, qq: str, nick: str, text: str, ts: float,
-                at_list: list[str] | None = None, to_qq: str = "") -> None:
+                at_list: list[str] | None = None, to_qq: str = "",
+                terms: bool = True) -> None:
         """每条群消息调一次。纯 SQL，不调模型，正常耗时在 1 毫秒以内。
 
         at_list  这条消息 @ 了谁（关系的最强信号）
         to_qq    这条消息在回复谁（引用回复，次强信号）
+        terms    要不要同时更新词表。历史回填时传 False：四十万条消息生成的
+                 滑窗碎片能把 member_terms 灌到上千万行，而其中 99% 只会出现
+                 一次——那是纯噪音，事后还得清理。
         """
         if not self.enabled or not self.conn or not qq:
             return
         try:
-            self._observe(gid, qq, nick, text, ts, at_list or [], to_qq)
+            self._observe(gid, qq, nick, text, ts, at_list or [], to_qq, terms)
             self._pending += 1
             if self._pending >= self._batch:
                 self.conn.commit()
@@ -241,60 +367,79 @@ class Portrait:
             # 画像是附加价值，出错只打一行，绝不打断回复
             print(f"  [portrait] 记录失败（不影响回复）: {type(e).__name__}: {e}")
 
-    def _observe(self, gid, qq, nick, text, ts, at_list, to_qq):
+    def _observe(self, gid, qq, nick, text, ts, at_list, to_qq, terms=True):
         gid, qq = str(gid), str(qq)
         text = (text or "").strip()
         c = self.conn
+        bit = _hour_bit(ts)
+        # 近 30 天窗口：超过一个窗口没说话，就把「近期活跃时段」清零重算。
+        # 这样换班、换时区、长期潜水的成员不会一直挂着两年前的作息。
+        win = float(self.cfg.get("portrait.recent_window_days", 30) or 30) * 86400
+        old = c.execute(
+            "SELECT recent_at FROM members_profile WHERE gid=? AND qq=?", (gid, qq)).fetchone()
+        reset = old is not None and ts - float(old["recent_at"] or 0) > win
         # 单条 UPSERT：第一次出现就插，之后累加。用 ON CONFLICT 而不是先查再写，
         # 少一次往返，也不会在两个分支里写两份字段。
         c.execute(
-            "INSERT INTO members_profile(gid,qq,nick,msg_n,char_n,first_at,last_at,hours)"
-            " VALUES(?,?,?,1,?,?,?,?)"
+            "INSERT INTO members_profile(gid,qq,nick,msg_n,char_n,first_at,last_at,"
+            " hours,recent_hours,recent_at)"
+            " VALUES(?,?,?,1,?,?,?,?,?,?)"
             " ON CONFLICT(gid,qq) DO UPDATE SET"
             "  nick=CASE WHEN excluded.nick<>'' THEN excluded.nick ELSE members_profile.nick END,"
             "  msg_n=msg_n+1, char_n=char_n+?,"
             "  first_at=CASE WHEN first_at=0 THEN excluded.first_at ELSE first_at END,"
             "  last_at=MAX(last_at, excluded.last_at),"
-            "  hours=hours|?",
-            (gid, qq, nick or "", len(text), ts, ts, _hour_bit(ts),
-             len(text), _hour_bit(ts)))
+            "  hours=hours|?,"
+            "  recent_hours=CASE WHEN ?=1 THEN excluded.recent_hours"
+            "                   ELSE recent_hours|excluded.recent_hours END,"
+            "  recent_at=CASE WHEN ?=1 THEN excluded.recent_at"
+            "                ELSE MAX(recent_at, excluded.recent_at) END",
+            (gid, qq, nick or "", len(text), ts, ts, bit, bit, ts,
+             len(text), bit, 1 if reset else 0, 1 if reset else 0))
 
-        # 这个人的口头禅：整段短语 + 2~3 字滑窗，前者抓「含水率超标」，后者抓
-        # 「搞不定」这种嵌在句子里的短词。两者都进同一张表，展示时再去重。
-        ps = phrases(text)
-        cands = set(ps)
-        for p in ps:
-            cands.update(subphrases(p))
+        if terms:
+            # 这个人的口头禅：整段短语 + 2~3 字滑窗，前者抓「含水率超标」，后者抓
+            # 「搞不定」这种嵌在句子里的短词。两者都进同一张表，展示时再去重。
+            ps = phrases(text)
+            cands = set(ps)
+            for p in ps:
+                cands.update(subphrases(p))
 
-        for p in cands:
-            c.execute(
-                "INSERT INTO member_terms(gid,qq,term,n,last_at) VALUES(?,?,?,1,?)"
-                " ON CONFLICT(gid,qq,term) DO UPDATE SET n=n+1, last_at=MAX(last_at,excluded.last_at)",
-                (gid, qq, p, ts))
+            for p in cands:
+                c.execute(
+                    "INSERT INTO member_terms(gid,qq,term,n,last_at) VALUES(?,?,?,1,?)"
+                    " ON CONFLICT(gid,qq,term) DO UPDATE SET n=n+1, last_at=MAX(last_at,excluded.last_at)",
+                    (gid, qq, p, ts))
 
-        # 群表达：全群共用一份，用来知道「这个群说话是什么调调」
-        for p in cands:
-            c.execute(
-                "INSERT INTO group_terms(gid,term,n,first_at,last_at) VALUES(?,?,1,?,?)"
-                " ON CONFLICT(gid,term) DO UPDATE SET n=n+1, last_at=MAX(last_at,excluded.last_at)",
-                (gid, p, ts, ts))
+            # 群表达：全群共用一份，用来知道「这个群说话是什么调调」
+            for p in cands:
+                c.execute(
+                    "INSERT INTO group_terms(gid,term,n,first_at,last_at) VALUES(?,?,1,?,?)"
+                    " ON CONFLICT(gid,term) DO UPDATE SET n=n+1, last_at=MAX(last_at,excluded.last_at)",
+                    (gid, p, ts, ts))
 
         # 关系：@ 是显式的，引用回复也是显式的，两者都记。机器人的号不记（那是
         # 另一个维度，走 at_bot_n，混进来会把「谁跟谁熟」算歪）。
-        self_id = str(getattr(self.cfg, "self_qq", "") or "")
+        self_id = str(getattr(self, "self_qq", "") or "") or str(getattr(self.cfg, "self_qq", "") or "")
         for target in at_list:
             target = str(target)
             if target and target != qq and target != self_id:
-                self._bump_relation(gid, qq, target, ts)
-                self._bump_relation(gid, target, qq, ts)   # 互动的对称性
+                self._bump_relation(gid, qq, target, ts, out=True)
+                self._bump_relation(gid, target, qq, ts, out=False)   # 互动的对称性
         if to_qq and to_qq != qq and to_qq != self_id:
-            self._bump_relation(gid, qq, to_qq, ts)
+            self._bump_relation(gid, qq, to_qq, ts, out=True)
 
-    def _bump_relation(self, gid, a, b, ts):
+    def _bump_relation(self, gid, a, b, ts, out: bool = True):
+        """a 和 b 之间加一次互动。out=True 表示这次是 a 主动找 b。
+
+        n 仍然维护成合计，是为了兼容老库和老查询；方向信息在 n_out/n_in 里。
+        """
         self.conn.execute(
-            "INSERT INTO relations(gid,a,b,n,last_at) VALUES(?,?,?,1,?)"
-            " ON CONFLICT(gid,a,b) DO UPDATE SET n=n+1, last_at=MAX(last_at,excluded.last_at)",
-            (gid, a, b, ts))
+            "INSERT INTO relations(gid,a,b,n,n_out,n_in,last_at) VALUES(?,?,?,1,?,?,?)"
+            " ON CONFLICT(gid,a,b) DO UPDATE SET n=n+1,"
+            "  n_out=n_out+?, n_in=n_in+?, last_at=MAX(last_at,excluded.last_at)",
+            (gid, a, b, 1 if out else 0, 0 if out else 1, ts,
+             1 if out else 0, 0 if out else 1))
 
     def note_feed(self, gid: str, qq: str, ts: float) -> None:
         if not self.enabled or not self.conn or not qq:
@@ -352,7 +497,10 @@ class Portrait:
                 span = _span_text(r["first_at"], r["last_at"], now)
                 if span:
                     bits.append(span)
-                act = _active_hours(r["hours"])
+                # 近期作息优先于历史作息：问的是「他现在什么时候在线」，
+                # 不是「他这四年都是什么时候在线」。
+                mask = int(_val(r, "recent_hours") or 0) or int(r["hours"] or 0)
+                act = _active_hours(mask)
                 if act:
                     bits.append(act)
                 terms = self._top_terms(
@@ -361,12 +509,37 @@ class Portrait:
                 if terms:
                     bits.append("口头禅「" + "」「".join(terms) + "」")
             out = "，".join(bits)
-            if rel:
-                out = (out + "。" if out else "") + rel
+            # 关系接在同一个句子里而不是另起一段：省一个「他跟谁」的标签，
+            # 也读得顺——「喂过你 5 碗饭，常主动找老王」比两行更像人说的话。
+            rel = self._rel_text(r)
+            who = self.relations_text(gid, qq, now=now)
+            tail = "，".join(x for x in (rel, who) if x)
+            if tail:
+                out = (out + "。" if out else "") + tail
             return out
         except Exception as e:
             print(f"  [portrait] 取画像失败: {e}")
             return ""
+
+    def _half_life(self) -> float:
+        """词表与关系的半衰期（天）。0 或负数 = 不衰减，退回纯次数排序。"""
+        try:
+            return float(self.cfg.get("portrait.half_life_days", 45) or 0)
+        except Exception:
+            return 45.0
+
+    def _weight(self, n: float, last_at: float, now: float) -> float:
+        """把「出现过 n 次、最后一次在 last_at」折算成当前权重。
+
+        为什么要衰减：口头禅是会长出来的东西。三年前挂嘴边的「绝了」和这个月
+        天天说的「搞不定」在累加计数里一样重，模型就会照着三年前的调子说话。
+        改成半衰期加权后，不做任何定时任务、不写库，读的时候顺手算一遍。
+        """
+        hl = self._half_life()
+        if hl <= 0 or not last_at:
+            return float(n)
+        age_days = max(0.0, (now - float(last_at)) / 86400)
+        return float(n) * (0.5 ** (age_days / hl))
 
     def _top_terms(self, gid: str, qq: str, limit: int = 3, min_n: int = 3) -> list[str]:
         """取口头禅，压掉「搞不定/不定/搞不」这类互为子串的碎片。
@@ -374,13 +547,27 @@ class Portrait:
         长度卡在 6 字以内：口头禅是词不是句子。整句高频通常说明他在反复说同一件事
         （测试里 20 条一样的话会把「今天那个料又断丝了」顶上来），那是话题不是口癖，
         塞进「口头禅」里很别扭。
+
+        SQL 只负责粗筛（多取一倍候选），加权排序放在 Python 里做：SQLite 的
+        pow() 不是所有编译版本都有，缺了会直接抛「no such function」。
         """
+        now = time.time()
         rows = self.conn.execute(
-            "SELECT term, n FROM member_terms WHERE gid=? AND qq=? AND n>=?"
+            "SELECT term, n, last_at FROM member_terms WHERE gid=? AND qq=? AND n>=?"
             " AND length(term)<=6"
-            " ORDER BY n DESC, length(term) DESC LIMIT 24",
+            " ORDER BY n DESC, length(term) DESC LIMIT 48",
             (str(gid), str(qq), int(min_n))).fetchall()
-        return _dedupe_terms(rows, int(limit))
+        scored = sorted(
+            ((r["term"], self._weight(r["n"], r["last_at"], now)) for r in rows
+             if r["term"] and r["term"][0] not in STOP_HEADS),
+            key=lambda x: x[1], reverse=True)
+        # 绝对门槛：衰减到「等效不足一次」就不算现在还在说的口癖。
+        # 只靠排序不够——一个人最近不说话时，三年前的口癖会独占前几名。
+        nicks = self._nicks(gid)
+        scored = [(t, w) for t, w in scored
+                  if w >= 1.0 and t not in nicks
+                  and t not in COMMON_WORDS and t not in STOP_PHRASES]
+        return _dedupe_terms([{"term": t, "n": w} for t, w in scored], int(limit))
 
     def _rel_text(self, row) -> str:
         """把「喂过几次、喊过几次」说成一句关系判断。"""
@@ -401,13 +588,18 @@ class Portrait:
         return "，".join(bits)
 
     def relationship(self, gid: str, a: str, b: str) -> tuple[str, int]:
-        """a 跟 b 的互动次数与说法。用于「你俩熟不熟」和 #人物 命令。"""
+        """a 跟 b 的互动次数与说法。用于「你俩熟不熟」和 #人物 命令。
+
+        次数按半衰期折算过：三年里 @ 过 40 次、但最后一次在去年，不该算「很熟」。
+        返回的 n 是折算后的有效次数（整数），档位阈值保持原样。
+        """
         if not self.enabled or not self.conn:
             return "", 0
         try:
             r = self.conn.execute(
-                "SELECT n FROM relations WHERE gid=? AND a=? AND b=?", (str(gid), str(a), str(b))).fetchone()
-            n = int(r["n"]) if r else 0
+                "SELECT n, last_at FROM relations WHERE gid=? AND a=? AND b=?",
+                (str(gid), str(a), str(b))).fetchone()
+            n = int(self._weight(r["n"], r["last_at"], time.time())) if r else 0
             if n >= 30:
                 return "很熟", n
             if n >= 8:
@@ -418,22 +610,115 @@ class Portrait:
         except Exception:
             return "", 0
 
+    def relations_text(self, gid: str, qq: str, limit: int = 2,
+                       now: float | None = None) -> str:
+        """他跟群里谁走得近，一句话。没料时返回空串。
+
+        方向和强度都要看：两个人都主动找对方，是「常来回搭话」；只有他主动、
+        对方从不回，那是「他老找人搭话」——后者对判断这个人挺有用，别混成一个说法。
+        """
+        if not self.enabled or not self.conn or not qq:
+            return ""
+        now = time.time() if now is None else now
+        try:
+            rows = self.conn.execute(
+                "SELECT b, n_out, n_in, last_at FROM relations WHERE gid=? AND a=?"
+                " ORDER BY n DESC LIMIT 40", (str(gid), str(qq))).fetchall()
+            if not rows:
+                return ""
+            scored = []
+            for r in rows:
+                out = self._weight(r["n_out"], r["last_at"], now)
+                inn = self._weight(r["n_in"], r["last_at"], now)
+                # 主动发起的信号比被动接收强：主动 @ 一个人，基本说明在意他
+                w = out + inn * 0.5
+                # 门槛 3：算上半个来回，大约等于「至少三次主动互动」。
+                # 太低会把「问过一次路」写成「常跟老王搭话」，太高则小群
+                # 永远出不来——小群的互动本来就少。
+                if w >= 3:
+                    scored.append((r["b"], w, out, inn))
+            if not scored:
+                return ""
+            scored.sort(key=lambda x: x[1], reverse=True)
+            picked = scored[:max(1, int(limit))]
+            names = [self._nick(gid, b) for b, _, _, _ in picked]
+            names = [n for n in names if n]
+            if not names:
+                return ""
+            two_way = sum(1 for _, _, out, inn in picked if inn >= out * 0.5)
+            verb = "常来回搭话" if two_way == len(picked) else (
+                   "常主动找" if two_way == 0 else "常跟")
+            return f"{verb}{'、'.join(names)}"
+        except Exception:
+            return ""
+
+    def _nick(self, gid: str, qq: str) -> str:
+        try:
+            r = self.conn.execute(
+                "SELECT nick FROM members_profile WHERE gid=? AND qq=?",
+                (str(gid), str(qq))).fetchone()
+            return (r["nick"] or "") if r else ""
+        except Exception:
+            return ""
+
     def group_style(self, gid: str, limit: int = 4) -> list[str]:
         """这个群反复出现的说法。数量够了才算「这个群的调调」。
 
         长度卡 8 字：再长的基本是某句完整发言，占预算又不像「说法」。
+
+        要剔掉成员昵称：群里天天有人被 @、被喊名字，昵称的频次天然比任何
+        口癖都高。不剔的话，「群里常这么说：小王 / 老李 / 阿晴」——这不是
+        说话方式，是把花名册抄了一遍。
         """
         if not self.enabled or not self.conn:
             return []
         try:
             min_n = int(self.cfg.get("portrait.term_min", 5))
             rows = self.conn.execute(
-                "SELECT term, n FROM group_terms WHERE gid=? AND n>=? AND length(term)<=8"
-                " ORDER BY n DESC, length(term) DESC LIMIT 40",
+                "SELECT term, n, last_at FROM group_terms WHERE gid=? AND n>=?"
+                " AND length(term)<=8 ORDER BY n DESC LIMIT 60",
                 (str(gid), min_n)).fetchall()
-            return _dedupe_terms(rows, int(limit))
+            now = time.time()
+            # 「多少个人说过」是区分「群梗」和「普通话」的关键：
+            # 「真的」「好看」全群都在用，是语言本身；「绝了」「离谱」只有
+            # 一部分人反复说，那才是这个群的调调。光看总次数分不出这两类——
+            # 通用词的总次数一定更高。
+            total = max(1, self.conn.execute(
+                "SELECT COUNT(*) c FROM members_profile WHERE gid=?", (str(gid),)).fetchone()["c"])
+            spread = {r["term"]: int(r["c"]) for r in self.conn.execute(
+                "SELECT term, COUNT(*) c FROM member_terms WHERE gid=? AND term IN ("
+                " SELECT term FROM group_terms WHERE gid=? AND n>=? AND length(term)<=8"
+                " ORDER BY n DESC LIMIT 60) GROUP BY term",
+                (str(gid), str(gid), min_n))}
+            ratio = float(self.cfg.get("portrait.common_ratio", 0.45) or 0.45)
+            scored = []
+            for r in rows:
+                t = r["term"]
+                if not t or t[0] in STOP_HEADS:
+                    continue
+                # 老库里已经灌进去的通用词也要挡住——清洗规则改了，
+                # 存量数据不会自己变干净
+                if t in COMMON_WORDS or t in STOP_PHRASES:
+                    continue
+                # 超过这个比例的成员都说过 → 当成普通话，不进「群说法」
+                if spread.get(t, 0) / total > ratio:
+                    continue
+                scored.append((t, self._weight(r["n"], r["last_at"], now)))
+            scored.sort(key=lambda x: x[1], reverse=True)
+            nicks = self._nicks(gid)
+            picked = _dedupe_terms(
+                [{"term": t, "n": w} for t, w in scored if t not in nicks],
+                int(limit) * 2)
+            return picked[:int(limit)]
         except Exception:
             return []
+
+    def _nicks(self, gid: str) -> set[str]:
+        try:
+            return {r["nick"] for r in self.conn.execute(
+                "SELECT nick FROM members_profile WHERE gid=? AND nick<>''", (str(gid),))}
+        except Exception:
+            return set()
 
     def inject(self, gid: str, qq: str, nick: str = "",
                now: float | None = None, budget: int | None = None) -> str:
@@ -444,7 +729,7 @@ class Portrait:
         if not self.enabled or not self.cfg.get("portrait.inject", True):
             return ""
         now = time.time() if now is None else now
-        budget = int(self.cfg.get("portrait.budget", 120) if budget is None else budget)
+        budget = int(self.cfg.get("portrait.budget", 160) if budget is None else budget)
         parts, used = [], 0
 
         card = self.member_card(gid, qq, now)
@@ -453,12 +738,21 @@ class Portrait:
             if len(line) <= budget:
                 parts.append(line)
                 used += len(line)
+            elif card:
+                # 预算不够时截到句号前，宁可只说身份，不输出半句话
+                head = f"这个人：{card.split('。')[0]}"
+                if len(head) < budget:
+                    parts.append(head)
+                    used += len(head)
 
+        # 顺序是「越具体越靠前」：是谁 → 群里怎么说话 → 我怎么看自己。
+        # 预算不够时砍后面的，因为越靠前的越影响这次回复。
         style = self.group_style(gid)
         if style:
             line = "群里常这么说：" + " / ".join(style)
             if used + len(line) <= budget:
                 parts.append(line)
+                used += len(line)
 
         selftxt = self.self_card(gid)
         if selftxt and used + len(selftxt) + 8 <= budget:

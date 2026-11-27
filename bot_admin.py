@@ -41,6 +41,8 @@ VERBS = {
     "人物": "who", "who": "who", "成员": "who",
     "说法": "style", "style": "style", "口头禅": "style", "黑话": "style",
     "画像": "portrait", "portrait": "portrait",
+    # 表达：这个群的句式习惯，命令行离线学，这里只查看
+    "表达": "expression", "expression": "expression", "语气": "expression",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -83,6 +85,14 @@ SET_KEYS = {
     "画像": "portrait.enabled", "注入": "portrait.inject",
     "自我": "portrait.self_enabled", "自我认知": "portrait.self_enabled",
     "画像预算": "portrait.budget", "说法门槛": "portrait.term_min",
+    "半衰期": "portrait.half_life_days", "衰减": "portrait.half_life_days",
+    # 表达两项：总开关和每次挑几条
+    "表达": "expression.enabled", "语气": "expression.enabled",
+    "表达条数": "expression.pick", "表达预算": "expression.budget",
+    # 记忆整理：0 = 不整理
+    "整理": "record.consolidate_hours", "记忆整理": "record.consolidate_hours",
+    # 向量模型是字符串项，走 STR_KEYS
+    "向量": "llm.embed_model", "embed": "llm.embed_model",
     # 接口三项是字符串，走单独的 STR_KEYS 分支（数字规则管不到）
     "key": "llm.api_key", "密钥": "llm.api_key", "apikey": "llm.api_key",
     "url": "llm.base_url", "接口": "llm.base_url", "地址": "llm.base_url",
@@ -94,6 +104,7 @@ STR_KEYS = {
     "llm.api_key": ("模型 key", True),
     "llm.base_url": ("接口地址", False),
     "llm.model": ("模型名", False),
+    "llm.embed_model": ("向量模型", False),
 }
 
 # 「清空」的几种说法：清掉后回落到环境变量 / 内置默认
@@ -128,8 +139,13 @@ HELP = """设置命令（只有管理号能用，其他人发这些不会有任�
 #人物 123456   看某个人的画像，也可以 #人物 昵称
 #说法         看这个群反复出现的说法，这些词会拼进提示词
 #画像         画像采集规模、注入预算、自我认知开关
+#表达         看这个群学到了哪些说话的样子（离线学，聊天时零调用）
 #设置 画像 关   关掉画像采集（#设置 注入 关 只关注入、继续记）
 #设置 自我 开   开启「自我认知」：让模型定期总结自己在群里的处境（会花 token）
+#设置 半衰期 45  口头禅和关系的衰减半衰期（天）。0 = 不衰减
+#设置 表达 关   关掉表达注入（学到的还留着，只是不用）
+#设置 向量 bge-m3   启用向量检索（要先跑 backfill.py --embed 回填向量）
+#设置 整理 24   每几小时整理一次记忆（0 = 关，只清从没被检索过的旧碎片）
 #重载         立刻重读配置文件（改文件本来就会自动生效，这个用于马上看结果）
 #帮助         这张表"""
 
@@ -139,7 +155,7 @@ class Admin:
 
     def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
                  dry_run: bool = False, self_id: str = "", on_llm=None,
-                 persona=None, profiles=None):
+                 persona=None, profiles=None, expressions=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -152,6 +168,8 @@ class Admin:
         # () -> Portrait|None：画像实例是 boot() 之后才有的，所以用取值函数
         # 而不是直接传对象，否则 Admin 在 __init__ 里只能拿到 None
         self._profiles = profiles
+        # 同上：表达实例在 boot() 之后才有
+        self._exprs = expressions
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -234,6 +252,8 @@ class Admin:
             return self._style(gid)
         if verb == "portrait":
             return self._portrait(args, gid)
+        if verb == "expression":
+            return self._expression(gid)
         return None
 
     def _pf(self):
@@ -306,6 +326,39 @@ class Admin:
             "看人：#人物 / #人物 昵称；看说法：#说法",
             "长尾词太多时发 #画像 清理（删掉只出现一次的）",
         ])
+
+    # ── 表达 ─────────────────────────────────────────────
+    def _expression(self, gid: str) -> str:
+        """#表达：看这个群学到了哪些说话的样子。
+
+        这里只「看」。学要花一批模型调用，绝不能由群里一条命令触发——
+        谁都能发的命令一旦能烧钱，账号很快就会被刷空。
+        """
+        e = None
+        try:
+            e = self._exprs() if self._exprs else None
+        except Exception:
+            e = None
+        if not e or not getattr(e, "enabled", False):
+            return ("表达：关\n开：配置文件 expression.enabled=true，或 #设置 表达 开")
+        if not gid:
+            return "表达要在群里看（数据是按群存的）"
+        rows = e.list_all(gid)
+        lines = [
+            e.stats(gid),
+            f"注入：{'开' if self.cfg.get('expression.inject') else '关'}"
+            f"｜每次 {self.cfg.get('expression.pick')} 条",
+        ]
+        if rows:
+            lines.append("")
+            for r in rows[:8]:
+                lines.append(f"[{r['scene']}] {r['text']}（用过 {r['n_used']} 次）")
+            if len(rows) > 8:
+                lines.append(f"……还有 {len(rows) - 8} 条")
+        else:
+            lines.append("还没学过。学是离线操作（会花 token）：")
+            lines.append("python expression.py learn --config /data/bot_config.json")
+        return "\n".join(lines)
 
     # ── 状态 ─────────────────────────────────────────────
     def _status(self, gid: str = "") -> str:
@@ -382,12 +435,28 @@ class Admin:
                 lines.append(p.stats(gid))
             elif gs:
                 lines.append("画像：" + "；".join(p.stats(g).replace("画像：", "") for g in gs))
+        # 表达紧挨着画像：两者都是「本地攒出来的印象」，放一起看着像一类东西
+        try:
+            e = self._exprs() if self._exprs else None
+        except Exception:
+            e = None
+        if e and getattr(e, "enabled", False):
+            if gid:
+                lines.append(e.stats(gid))
+            elif gs:
+                lines.append("表达：" + "；".join(
+                    e.stats(g).replace("表达：", "") for g in gs))
         lm = self.cfg.llm()
         src = lm.get("source") or {}
         lines.append(f"模型：{lm['model']}（{src.get('model', '?')}）")        # key 只显示前后几位。#状态 常在群里发，整条打出来等于自己泄密。
         key_src = src.get("api_key", "?")
         lines.append(f"Key：{mask_key(lm['api_key'])}（{key_src}）"
                      f"｜接口 {lm['base_url']}（{src.get('base_url', '?')}）")
+        # 向量检索分两种状态：配了模型但库里没向量等于没开，必须说清楚，
+        # 否则用户改完配置看不到效果，只会怀疑「是不是坏了」。
+        em = (lm.get("embed_model") or "").strip()
+        if em:
+            lines.append(f"向量：{em}（库里有向量才生效，没有就还是纯词法）")
         mem = s.get("mem")
         if mem is not None:
             lines.append(f"库：{mem:,} 条记忆 · {s.get('members') or 0} 成员")
@@ -562,6 +631,14 @@ class Admin:
 
         key = args[0].lower()
         path = SET_KEYS.get(key)
+        if not path:
+            # 兜底：直接写全路径或字段名也能改（#设置 portrait.half_life_days 45、
+            # #设置 recent_window_days 30）。中文别名是给人用的快捷方式，
+            # 但字段一多就列不全，而「命令说没有这一项」比「懒得加别名」更烦人。
+            for cand in list(NUM_RULES) + list(BOOL_PATHS) + list(STR_KEYS):
+                if cand.lower() == key or cand.split(".")[-1].lower() == key:
+                    path = cand
+                    break
         if not path:
             num = "、".join(path.split(".")[-1] for path in NUM_RULES)
             return f"没有「{key}」这一项。\n可改（数值）：{num}\n可改（文本）：key、url、模型"

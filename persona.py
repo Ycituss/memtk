@@ -28,6 +28,9 @@ TZ = timezone(timedelta(hours=float(os.environ.get("QQ_TZ_OFFSET", "8"))))
 
 # 情绪 → (给模型看的说法, 默认持续时间分钟)
 # 这些不是给用户看的标签，是喂给提示词的内心状态；输出里绝不出现「【情绪】」。
+#
+# 注意：这张表现在只是「说法的字典」，不是情绪本身。真正存的是 valence/arousal
+# 两个连续值，标签由它们推导出来——原因见 MOOD_VA 下面那段。
 MOODS = {
     "normal": ("平常", 0),
     "happy": ("心情不错，有点雀跃", 20),
@@ -36,6 +39,21 @@ MOODS = {
     "sleepy": ("犯困，眼皮打架", 40),
     "sulky": ("有点委屈，蔫蔫的", 25),
 }
+
+# 每种标签对应的情绪坐标（valence 愉悦度 -1~1，arousal 唤醒度 0~1）。
+# 为什么要有这张表：set_mood("grumpy") 这种调用已经在代码里散着好几处，
+# 不能为了改成连续值就把调用方全翻一遍。保留标签 API，内部换算成坐标。
+MOOD_VA = {
+    "normal": (0.0, 0.35),
+    "happy": (0.55, 0.60),
+    "shy": (0.30, 0.42),
+    "grumpy": (-0.45, 0.65),
+    "sleepy": (-0.10, 0.10),
+    "sulky": (-0.40, 0.25),
+}
+
+# 情绪的静息点。回归是往这里靠，不是往 0 靠：一条鱼平时不悲不喜，但也不呆滞。
+VA_BASE = (0.0, 0.35)
 
 CTX_MAX = 40          # 内存里最多留 40 条，注入时再按配置截取
 
@@ -117,6 +135,10 @@ class Persona:
         st.setdefault("mood", "normal")
         st.setdefault("mood_until", 0.0)
         st.setdefault("mood_reason", "")
+        # 情绪坐标。老状态文件里没有这两项——第一次读时按 mood 标签反推，
+        # 所以升级到连续情绪不会让「正在闹脾气」的群突然变回平常。
+        st.setdefault("va", None)
+        st.setdefault("va_at", 0.0)
         st.setdefault("last_chatter", 0.0)
         st.setdefault("chatter_hour", -1)
         st.setdefault("chatter_count", 0)
@@ -177,7 +199,9 @@ class Persona:
                     by.pop(k, None)
             st["last_feed_by"] = by
         self.dirty = True
-        self.set_mood(gid, "happy", now=now, reason="有人投喂", minutes=20)
+        # 投喂是最强的正向事件，用增量叠上去：连着被喂三碗会越来越飘，
+        # 这比每次都「重置成开心」更像活物。
+        self.bump(gid, dv=+0.30, da=+0.22, now=now, reason="有人投喂")
         return float(st["bowl"]), True
 
     def bowl_state(self, gid: str, now: float | None = None) -> tuple[float, str]:
@@ -194,37 +218,138 @@ class Persona:
         return b, "白饭够吃，饱饱的有力气"
 
     # ── 情绪 ─────────────────────────────────────────────
+    def _va(self, gid: str, now: float | None = None) -> list[float]:
+        """取当前情绪坐标，顺手按半衰期往静息点回归。
+
+        为什么回归放在「读」的时候而不是定时任务里：这个进程可能几天不重启，
+        也可能一小时重启三次，定时器两种情况下都不准。按「上次计算到现在过了
+        多久」折算，任何时候读都是对的，而且不写库、不加线程。
+        """
+        now = time.time() if now is None else now
+        st = self.g(gid, now)
+        va = st.get("va")
+        if not isinstance(va, (list, tuple)) or len(va) != 2:
+            base = MOOD_VA.get(st.get("mood") or "normal", VA_BASE)
+            va = [float(base[0]), float(base[1])]
+            st["va_at"] = now
+        at = float(st.get("va_at") or now)
+        hl = float(self.cfg.get("persona.va_half_life_min", 45) or 0)
+        dt = max(0.0, now - at) / 60.0
+        if hl > 0 and dt > 0:
+            k = 0.5 ** (dt / hl)
+            va = [VA_BASE[0] + (float(va[0]) - VA_BASE[0]) * k,
+                  VA_BASE[1] + (float(va[1]) - VA_BASE[1]) * k]
+        st["va"] = [round(max(-1.0, min(1.0, float(va[0]))), 4),
+                    round(max(0.0, min(1.0, float(va[1]))), 4)]
+        st["va_at"] = now
+        return st["va"]
+
+    def bump(self, gid: str, dv: float = 0.0, da: float = 0.0,
+             now: float | None = None, reason: str = "") -> list[float]:
+        """在情绪坐标上叠一次影响，而不是整个换掉。
+
+        这是连续值和标签最大的区别：「被夸」让愉悦度 +0.2，如果本来就高兴，
+        会更高；本来就蔫，只是没那么蔫。换成 set_mood("shy") 就丢掉这个差别。
+        """
+        now = time.time() if now is None else now
+        st = self.g(gid, now)
+        v, a = self._va(gid, now)
+        st["va"] = [round(max(-1.0, min(1.0, v + float(dv))), 4),
+                    round(max(0.0, min(1.0, a + float(da))), 4)]
+        st["va_at"] = now
+        if reason:
+            st["mood_reason"] = reason
+        self.dirty = True
+        return st["va"]
+
     def set_mood(self, gid: str, mood: str, now: float | None = None,
                  reason: str = "", minutes: float | None = None) -> None:
+        """强事件直接把情绪拉到某个坐标。保留标签式 API 给既有调用方用。
+
+        和 bump 的分工：投喂、被骂这种「确定了的事」用 set_mood；日常的语气
+        微调（说了句好笑的、被冷落）用 bump。两者最终都落在同一对坐标上。
+        """
         if mood not in MOODS:
             mood = "normal"
         now = time.time() if now is None else now
         st = self.g(gid, now)
         mins = MOODS[mood][1] if minutes is None else minutes
+        v, a = MOOD_VA.get(mood, VA_BASE)
+        st["va"] = [float(v), float(a)]
+        st["va_at"] = now
         st["mood"] = mood
         st["mood_until"] = now + mins * 60
         st["mood_reason"] = reason
         self.dirty = True
 
+    def _mood_of(self, v: float, a: float) -> str:
+        """(愉悦度, 唤醒度) → 最接近的标签。只是给说法用的，不影响存储。
+
+        判断顺序有讲究：先看「高唤醒 + 低愉悦」= 烦躁（被连着使唤就是这种），
+        再看「低唤醒 + 低愉悦」= 委屈。反过来的话，被催三次会被说成「蔫蔫的」，
+        而实际表现应该是「烦」。
+        """
+        if v >= 0.32 and a >= 0.50:
+            return "happy"
+        if v <= -0.30 and a >= 0.42:
+            return "grumpy"
+        if v <= -0.28:
+            return "sulky"
+        if a <= 0.18:
+            return "sleepy"
+        if v >= 0.18 and a < 0.45:
+            return "shy"
+        return "normal"
+
     def mood(self, gid: str, now: float | None = None) -> tuple[str, str]:
-        """当前情绪 → (给模型看的一句话, 触发原因)。过期的自动回落。"""
+        """当前情绪 → (给模型看的一句话, 触发原因)。"""
         now = time.time() if now is None else now
         st = self.g(gid, now)
         b, _ = self.bowl_state(gid, now)
         weak = float(self.cfg.get("persona.weak_below", 3))
+        v, a = self._va(gid, now)
         # 饿肚子盖过一切情绪：饿着还雀跃不合理
         if b < weak:
             return MOODS["sulky"][0] if b > 0 else MOODS["sleepy"][0], "白饭不够"
-        if st["mood"] != "normal" and now > float(st["mood_until"] or 0):
-            st["mood"] = "normal"
-            st["mood_reason"] = ""
+        tag = self._mood_of(v, a)
+        # 陈旧的情绪标签不能一直挂着：坐标已经回归静息点，标签就该跟着掉
+        if st.get("mood") != tag:
+            st["mood"] = tag
+            if tag == "normal":
+                st["mood_reason"] = ""
             self.dirty = True
-        if st["mood"] == "normal":
+        if tag == "normal":
             h = datetime.fromtimestamp(now, TZ).hour
             if 1 <= h < 6:          # 北京时间凌晨，犯困是自然的
                 return MOODS["sleepy"][0], "这个点困了"
-            return MOODS["normal"][0], ""
-        return MOODS.get(st["mood"], MOODS["normal"])[0], st.get("mood_reason") or ""
+            return MOODS["normal"][0], st.get("mood_reason") or ""
+        return MOODS.get(tag, MOODS["normal"])[0], st.get("mood_reason") or ""
+
+    def mood_detail(self, gid: str, now: float | None = None) -> str:
+        """给 #状态 看的带数值版本。提示词里不用这个——模型看数字没意义。"""
+        now = time.time() if now is None else now
+        v, a = self._va(gid, now)
+        m, why = self.mood(gid, now)
+        s = f"{m}（v={v:+.2f} a={a:.2f}"
+        if why:
+            s += f"，{why}"
+        return s + "）"
+
+    def verbosity(self, gid: str, now: float | None = None) -> float:
+        """情绪 → 说话长短的系数。低落时话少，兴奋时话多一点。
+
+        这是让情绪「真的有用」的地方：只写进提示词，模型多半当背景音忽略；
+        把上限一起调了，低落时它才真的说不出长句。
+        """
+        now = time.time() if now is None else now
+        v, a = self._va(gid, now)
+        if v <= -0.45:
+            return 0.75
+        if v <= -0.20:
+            return 0.88
+        if v >= 0.45 and a >= 0.5:
+            return 1.10
+        return 1.0
 
     def note_at(self, gid: str, now: float | None = None) -> int:
         """记一次「被 @ / 被使唤」，返回最近 10 分钟内的次数。
@@ -333,3 +458,15 @@ class Persona:
 
     def summary(self, gid: str, now: float | None = None) -> str:
         return self.status_line(gid, now)
+
+    def status_text(self, gid: str, now: float | None = None) -> str:
+        """给 #状态 用的人话版：带情绪坐标，看得出「在往哪边走」。
+
+        status_line 是喂给模型的，故意不带数字——模型看「v=+0.55」没有意义，
+        反而容易在回复里把数字念出来。这个给人看，所以带上。
+        """
+        now = time.time() if now is None else now
+        b, desc = self.bowl_state(gid, now)
+        cap = self.cfg.get("persona.bowl_max", 20)
+        return (f"白饭 {b:g} 碗（上限 {cap}，{desc}）"
+                f"｜心情：{self.mood_detail(gid, now)}")

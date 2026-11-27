@@ -410,6 +410,64 @@ docker compose -f /opt/qqbot/docker-compose.yml up -d --force-recreate qqchat
 
 ---
 
+### 5.6 1.2.0 之后要手动做两件事（各一次）
+
+更新本身不用管这些，但这两步不做，新功能等于没开。
+
+**① 回填画像** —— 把记忆库里的历史消息灌进画像。不跑的话，画像只能从
+更新那一刻开始长，几十万条旧档案白放着。
+
+```bash
+# 先进容器，脚本都在 app 目录
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json'
+
+# 先看看会处理多少、不写库
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --dry-run'
+
+# 只想补某个群、或者只补最近一年
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json \
+  --scope group:123456789 --since 2025-01-01'
+```
+
+四十万条大约 3~5 分钟（实测 2000 条/秒）。跑完最后会打「清理长尾词」和
+「画像规模」两段，看一眼人数对不对。
+
+**② 学表达**（可选，会花 token）—— 让模型读一批群聊，提炼这个群的说话方式。
+一次 200 条样本、分 4 批调用，几毛钱。
+
+```bash
+docker exec -it qqchat sh -c 'cd /app && python expression.py learn \
+  --config /data/bot_config.json --samples 200 --dry-run'   # 先看学到什么
+
+docker exec -it qqchat sh -c 'cd /app && python expression.py learn \
+  --config /data/bot_config.json --samples 300'              # 满意了再写库
+```
+
+学完在群里发 `#表达` 能看到清单。**千万别把它做成自动的**——表达学习要
+调模型，而群里任何人都能触发的话，账号很快会被刷空。
+
+**③ 向量检索（可选，要先有 embedding 服务）**
+
+DeepSeek 只有 chat 接口，没有 `/embeddings`，填 deepseek 的模型名会 404。
+要开就配一个真正提供 embeddings 的服务：
+
+```
+#设置 向量 bge-m3        （或你服务商的实际模型名）
+#设置 url https://...    （如果 embedding 和 chat 不在同一个端点）
+```
+
+然后回填向量（只处理还没有向量的，可以反复跑）：
+
+```bash
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json \
+  --embed --embed-limit 2000'
+```
+
+`#状态` 里会显示「向量：xxx」；如果配了但库里没向量，启动日志会直说
+「先跑 backfill.py --embed」。
+
+---
+
 ## 六、回滚
 
 ```bash
@@ -426,8 +484,11 @@ bash /opt/qqbot/update.sh --rollback 20261125-1215   # 退回指定快照
 20261124-0930          0.9.3      172K
 ```
 
-回滚只换代码，**不动数据**。所以如果新版本改过数据库结构（目前没有，
-记忆库 schema 是稳定的），回滚后要留意日志有没有报错。
+回滚只换代码，**不动数据**。记忆库的 schema 至今没变过，回滚是安全的。
+
+唯一有变化的是 `profiles.db`（画像库）：1.2.0 给它加了几列（关系方向、
+近期作息），升级时自动 `ALTER TABLE` 补上。退回到 1.1.0 时多出来的列会被
+忽略（代码按列名取值，不是按位置），不会报错；退回去再升上来也不会重复加。
 
 如果连容器都起不来了、脚本也跑不动，最后手段是手动铺一遍：
 
@@ -554,6 +615,10 @@ compose 里已经限制成 `10m × 3` 个文件，不会撑爆磁盘。
 | 日志 `[ver]` 和包里的版本一致，但新功能没生效 | 改了 `.py` 但没 `--force-recreate`（`restart` 不重解析 bind mount） | `update.sh` 会强制重建；手动的要 `docker compose up -d --no-deps --force-recreate qqchat` |
 | `update.sh` 报 sha256 对不上 | 传输中断 | 重传，两个文件一起传 |
 | 记忆库起不来，日志提 FTS5 | 用了 alpine 镜像 | 镜像必须是 `python:3.11-slim-bookworm` |
+| `#状态` 里画像一直是 0 人 | 没跑过回填，或者画像被计划任务/`#设置 画像 关` 关掉了 | 先 `backfill.py`，再确认 `#画像` 显示「开」 |
+| 配了 `#设置 向量` 但检索没变好 | 库里没有向量（新配的模型不会自动补历史） | 跑 `backfill.py --embed --embed-limit 2000`，看启动日志有没有「先跑 backfill.py --embed」 |
+| 回填后 `#人物` 说「数据太少」 | 只回填了很少的 `--limit`，或者成员库对不上（日志里会警告「成员库是空的」） | 去掉 `--limit` 全量跑一次 |
+| 表达一直是「还没学过」 | 没跑过 `expression.py learn`（这是刻意的，学要花 token，绝不在聊天里自动跑） | 见 5.6 第 ② 步 |
 
 ---
 
@@ -568,6 +633,12 @@ bash /opt/qqbot/update.sh --rollback                # 退回上一版
 # ── 数据 ──────────────────────────────────────────
 bash /opt/qqbot/backup.sh                           # 备份一次
 du -sh /opt/qqbot/data /opt/qqbot/backups           # 看占用
+
+# ── 画像 / 表达（在容器里跑，不在宿主机）────────────
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --dry-run'
+docker exec -it qqchat sh -c 'cd /app && python backfill.py --config /data/bot_config.json'
+docker exec -it qqchat sh -c 'cd /app && python expression.py learn --config /data/bot_config.json --samples 200 --dry-run'
+docker exec -it qqchat sh -c 'cd /app && python expression.py list --config /data/bot_config.json'
 
 # ── 日常 ──────────────────────────────────────────
 docker logs -f --tail 50 qq-chat                    # 跟日志
@@ -613,6 +684,9 @@ chmod 755 /opt/qqbot /opt/qqbot/app /opt/qqbot/data /opt/qqbot/napcat
 | `qq_live.py` | `/opt/qqbot/app/` | ✅ | 新消息回写 |
 | `qq_import.py` | `/opt/qqbot/app/` | ✅ | `qq_live` 依赖它，**不能省** |
 | `qq_analyze.py` | `/opt/qqbot/app/` | ✅ | `qq_import` 依赖它，**不能省** |
+| `portrait.py` | `/opt/qqbot/app/` | ✅ | 人物画像/关系/群说法，1.1.0 起 `qq_chat` 直接 import，**缺了起不来** |
+| `expression.py` | `/opt/qqbot/app/` | ✅ | 表达学习，1.2.0 起同上，**缺了起不来** |
+| `backfill.py` | `/opt/qqbot/app/` | ⭕ | 画像回填工具，跑着不用它（但升级后建议跑一次） |
 | `VERSION` | `/opt/qqbot/app/VERSION` | ✅ | 日志第一行 `[ver]`，用来确认版本 |
 | `qce_import.py` | `/opt/qqbot/app/` | ⭕ | QCE 历史导入工具，跑着不用它 |
 | `deploy/docker-compose.yml` | 不用上传，内容**粘贴进面板编排**（见 A.5） | ✅ | 想以后用脚本方式，才需要放到 `/opt/qqbot/docker-compose.yml` |

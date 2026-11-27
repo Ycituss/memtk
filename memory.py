@@ -404,10 +404,44 @@ class Store:
 
     # —— 整理 ——
     def consolidate(self, half_life_days: float = 30.0, floor: float = 0.12,
-                    dry_run: bool = False) -> dict:
-        """按重要度与新鲜度衰减，清理长期未用的低价值记忆；再合并高度相似项。"""
+                    dry_run: bool = False, merge: bool = True,
+                    max_short: int = 12) -> dict:
+        """按重要度与新鲜度衰减，清理长期未用的低价值记忆；再合并高度相似项。
+
+        merge=False 只做衰减清理。运行时定时任务必须传 False——相似合并是
+        两两比较，O(n²)，四十万条要跑几个小时，挂上去等于把机器人卡死。
+        合并留给命令行，一次跑一次、可以先 --dry-run 看结果。
+        """
         now = time.time()
         dropped, merged = [], []
+
+        if not merge:
+            # 只做衰减清理。这条路径会在运行时的定时任务里跑，库里四十万条，
+            # 所以：① 不取 text（只取长度）② 只把要删的 id 记下来，最后分批删。
+            # 逐条 delete 每条 commit 一次，四十万条能把一次整理拖成几分钟。
+            #
+            # 只清「短碎话」是刻意的：原始消息删了就永远找不回来，而「嗯」
+            # 「哈哈」「[图片]」这类既没有检索价值、又占着 top-k 名额。长内容
+            # 哪怕很久没被用到也留着——那是语料，不是垃圾。
+            for r in self.conn.execute(
+                    "SELECT id, importance, hits, last_used_at, length(text) AS len"
+                    " FROM memories"):
+                if int(r["hits"] or 0) > 0 or int(r["len"] or 0) > max_short:
+                    continue
+                age_days = (now - (r["last_used_at"] or now)) / 86400
+                decayed = float(r["importance"] or 0) * (
+                    0.5 ** (age_days / max(0.1, half_life_days)))
+                if decayed < floor:
+                    dropped.append(r["id"])
+            if dropped and not dry_run:
+                for i in range(0, len(dropped), 500):
+                    chunk = dropped[i:i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    self.conn.execute(f"DELETE FROM mem_fts WHERE rowid IN ({ph})", chunk)
+                    self.conn.execute(f"DELETE FROM memories WHERE id IN ({ph})", chunk)
+                self.conn.commit()
+            return {"dropped": dropped, "merged": merged}
+
         rows = [dict(r) for r in self.conn.execute(
             "SELECT id,text,scope,importance,hits,last_used_at FROM memories")]
 
