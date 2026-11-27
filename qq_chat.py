@@ -69,7 +69,7 @@ from bot_config import Config, ConfigError, mask_key
 from qq_import import QQIndex
 from persona import Persona
 from portrait import Portrait
-from expression import Expression
+from expression import Expression, teach as expr_teach
 from qq_live import LiveWriter, ScopeError, guard_db, guard_scope
 
 try:
@@ -270,7 +270,8 @@ class Bot:
                            self_id=a.self_id, on_llm=self.refresh_llm,
                            persona=self.persona_summary,
                            profiles=lambda: self.profile,
-                           expressions=lambda: self.expression)
+                           expressions=lambda: self.expression,
+                           on_learn=self.teach_expression)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -281,6 +282,39 @@ class Bot:
         if not self.persona:
             return "（还没开起来）"
         return self.persona.status_text(gid)
+
+    def teach_expression(self, gid: str, samples: int, batch: int,
+                         dry_run: bool = False) -> dict:
+        """#表达 学：采样 + 调模型，同步跑完再回话。
+
+        为什么不开线程：expression 的 sqlite 连接是 worker 线程建的，换线程
+        用会抛 ProgrammingError；重开一条连接又要自己管锁和 WAL 竞争。而这条
+        命令是管理号在私聊主动点的，等二三十秒换掉一整类并发问题，划算。
+
+        代价得说清：这几批调用期间群消息在队列里排队，回复会晚到。所以默认
+        只采 120 条（2 批），一次别学太多。
+        """
+        if not self.expression:
+            return {"error": "表达模块没开（expression.enabled=false 或 profiles.db 打不开）"}
+        if not self.store:
+            return {"error": "记忆库没打开"}
+        # 一分钟内不许重入：这条命令一次几毛钱，手抖连点两下就是两份。
+        # 失败不锁——配错 key 的人改完要能立刻重试。
+        now = time.time()
+        last = getattr(self, "_last_learn", 0.0)
+        if last and now - last < 60:
+            return {"error": f"上一次学是 {int(now - last)} 秒前，"
+                             f"等满一分钟再点（每学一次都真花钱）"}
+        self._last_learn = now
+        t0 = time.time()
+        n = int(samples or 120)
+        print(f"  [expression] 开始学：gid={gid} / 样本 {n} 条 / batch={batch}")
+        r = expr_teach(self.expression, self.store.conn, self.cfg, gid,
+                       M.chat, self.llm_args, n, int(batch or 60), bool(dry_run))
+        if isinstance(r, dict) and r.get("error"):
+            self._last_learn = 0.0
+        print(f"  [expression] 学完（{time.time() - t0:.1f}s）：{r}")
+        return r
 
     def refresh_llm(self) -> dict:
         """按配置解析模型接口参数，塞进 llm_args。

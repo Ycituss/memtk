@@ -202,7 +202,33 @@ class Expression:
         except Exception:
             return "表达：读取失败"
 
-    # ── 离线学（唯一花 token 的地方，只在命令行里跑）──────────
+    def detail(self, gid: str) -> dict:
+        """#表达 要看的那些数：条数、分数、场景分布、最近学习时间。
+
+        原来只回「表达：N 条」，看着像在报一个永远不动的数字——没有「上次
+        什么时候学的」「分数在不在涨」，就没法判断该不该再学一遍。
+        """
+        out: dict = {"n": 0}
+        if not self.conn:
+            return out
+        try:
+            r = self.conn.execute(
+                "SELECT COUNT(*) c, AVG(score) a, MAX(score) hi, MIN(score) lo,"
+                " MAX(made_at) last, SUM(n_used) used"
+                " FROM expressions WHERE gid=?", (str(gid),)).fetchone()
+            out.update({
+                "n": int(r["c"] or 0), "avg": float(r["a"] or 0),
+                "hi": float(r["hi"] or 0), "lo": float(r["lo"] or 0),
+                "last": float(r["last"] or 0), "used": int(r["used"] or 0),
+            })
+            out["scenes"] = [(x["scene"], int(x["c"])) for x in self.conn.execute(
+                "SELECT scene, COUNT(*) c FROM expressions WHERE gid=?"
+                " GROUP BY scene ORDER BY c DESC", (str(gid),))]
+        except Exception as e:
+            out["error"] = f"{type(e).__name__}: {e}"
+        return out
+
+    # ── 离线学（唯一花 token 的地方，命令行或管理号私聊触发）──────────
     def learn(self, gid: str, samples: list[str], chat_fn, llm_args,
               batch: int = 60, dry_run: bool = False) -> dict:
         """把样本分批喂给模型，提炼出说话的样子，写进表。
@@ -216,7 +242,7 @@ class Expression:
         if not samples:
             return {"added": 0, "calls": 0, "error": "没有可用样本"}
         batch = max(10, int(batch))
-        added, calls, kept = 0, 0, []
+        calls, kept = 0, []
         for i in range(0, len(samples), batch):
             chunk = samples[i:i + batch]
             prompt = LEARN_PROMPT.format(
@@ -256,6 +282,14 @@ class Expression:
             return {"added": 0, "calls": calls, "preview": [
                 {"scene": s, "text": t, "score": round(sc, 2)} for t, (s, sc) in seen.items()]}
         now = time.time()
+        # 先取库里已有的句子：upsert 写进去的行，分不清是新增还是给旧句加分，
+        # 而这两件事对看结果的人意思完全不同——「又入库 12 条」和「12 条各加了
+        # 一次分」，一个说明语料还新鲜，一个说明这批是同一批人的老习惯。
+        try:
+            exist = {r["text"] for r in self.conn.execute(
+                "SELECT text FROM expressions WHERE gid=?", (str(gid),))}
+        except Exception:
+            exist = set()
         for text, (scene, score) in seen.items():
             self.conn.execute(
                 "INSERT INTO expressions(gid,scene,text,score,n_used,made_at)"
@@ -268,9 +302,10 @@ class Expression:
                 "  score=MIN(1.0, score+0.15),"
                 "  made_at=excluded.made_at",
                 (str(gid), scene, text, float(score), now))
-            added += 1
         self.conn.commit()
-        return {"added": added, "calls": calls}
+        fresh = sum(1 for t in seen if t not in exist)
+        return {"added": len(seen), "calls": calls,
+                "new": fresh, "bumped": len(seen) - fresh}
 
     def prune(self, gid: str, keep: int = 40) -> str:
         """只留分数最高的 keep 条。学多了会稀释——提示词预算就那么多，
@@ -357,6 +392,56 @@ def _samples(conn, scope: str, n: int) -> list[str]:
             if len(out) >= int(n):
                 return out
     return out
+
+
+def _scope_for(conn, cfg, gid: str, override: str = "") -> str:
+    """反过来找：这个群号在记忆库里对应哪个 scope。
+
+    learn 要两样东西——从哪个 scope 取语料、结果记到哪个 gid。命令行有人手
+    写 --scope，聊天里没有（管理号只会说「#表达 学」），只能反着推：把库里
+    每个 scope 按 _pick_gid 折算成 gid，命中哪个就用哪个。
+
+    多个 scope 折算出同一个 gid 时取语料最多的那个。这是记忆库单 scope 时代
+    的近似：真要做到「两个群各学各的」，得让它们各自一个 scope。
+    """
+    gid = str(gid or "").strip()
+    if not gid:
+        return ""
+    try:
+        rows = conn.execute(
+            "SELECT scope, COUNT(*) c FROM memories WHERE kind='note'"
+            " GROUP BY scope ORDER BY c DESC").fetchall()
+    except Exception:
+        return ""
+    for r in rows:
+        if _pick_gid(r["scope"], cfg, override) == gid:
+            return r["scope"]
+    return ""
+
+
+def teach(exp, conn, cfg, gid: str, chat_fn, llm_args,
+          samples: int = 120, batch: int = 60, dry_run: bool = False) -> dict:
+    """采样 + 学，命令行和聊天命令共用这一份。
+
+    返回值统一成 dict，调用方只管格式化：命令行打日志，bot_admin 回消息。
+    出错也走返回值而不是抛异常——「#表达 学」失败不该让整条命令没反应。
+    """
+    t0 = time.time()
+    if not (cfg.llm().get("api_key") or "").strip():
+        return {"error": "没有可用的 api_key，学不了"}
+    scope = _scope_for(conn, cfg, gid)
+    if not scope:
+        return {"error": f"记忆库里找不到属于 {gid} 的语料"
+                         f"（scope 没对上？先用 #设置 归属群 指定主群）"}
+    got = _samples(conn, scope, int(samples))
+    if not got:
+        return {"error": f"scope {scope} 里没采到像人话的样本"
+                         f"（都是短句或系统提示）"}
+    r = exp.learn(str(gid), got, chat_fn, llm_args,
+                  batch=int(batch), dry_run=dry_run)
+    r.update({"scope": scope, "samples": len(got),
+              "seconds": round(time.time() - t0, 1)})
+    return r
 
 
 def _known_gids(exp) -> list[str]:

@@ -19,6 +19,7 @@
 import copy
 import re
 import sys
+import time
 
 from bot_config import BOOL_PATHS, NUM_RULES, Config, ConfigError, mask_key
 
@@ -147,7 +148,9 @@ HELP = """设置命令（只有管理号能用，其他人发这些不会有任�
 #人物 张三 李四  看两个人熟不熟（谁主动找谁、来往对不对等）
 #说法         看这个群反复出现的说法，这些词会拼进提示词
 #画像         画像采集规模、注入预算、自我认知开关
-#表达         看这个群学到了哪些说话的样子（离线学，聊天时零调用）
+#表达         看这个群学到了哪些说话的样子、分数、多久前学的
+#表达 学 120   学一遍（只能私聊发，会花 token；跑的时候要等二三十秒）
+#表达 清 40    只留分数最高的 40 条（学多了会稀释，挑中哪条变随机）
 #设置 画像 关   关掉画像采集（#设置 注入 关 只关注入、继续记）
 #设置 自我 开   开启「自我认知」：让模型定期总结自己在群里的处境（会花 token）
 #设置 半衰期 45  口头禅和关系的衰减半衰期（天）。0 = 不衰减
@@ -163,7 +166,7 @@ class Admin:
 
     def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
                  dry_run: bool = False, self_id: str = "", on_llm=None,
-                 persona=None, profiles=None, expressions=None):
+                 persona=None, profiles=None, expressions=None, on_learn=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -178,6 +181,10 @@ class Admin:
         self._profiles = profiles
         # 同上：表达实例在 boot() 之后才有
         self._exprs = expressions
+        # (gid, samples, batch, dry_run) -> dict：真的去调模型学表达。
+        # 采样要用记忆库连接、调用要用最新的 key，这些都只有 Bot 手上有，
+        # Admin 不引进来（否则命令层就跟 DB 绑死了，也没法单测）。
+        self.on_learn = on_learn
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -269,7 +276,7 @@ class Admin:
         if verb == "portrait":
             return self._portrait(args, gid)
         if verb == "expression":
-            return self._expression(gid)
+            return self._expression(args, gid, private)
         return None
 
     def _pf(self):
@@ -440,11 +447,12 @@ class Admin:
         ])
 
     # ── 表达 ─────────────────────────────────────────────
-    def _expression(self, gid: str) -> str:
-        """#表达：看这个群学到了哪些说话的样子。
+    def _expression(self, args: list[str], gid: str, private: bool = False) -> str:
+        """#表达：看 / 学 / 清。
 
-        这里只「看」。学要花一批模型调用，绝不能由群里一条命令触发——
-        谁都能发的命令一旦能烧钱，账号很快就会被刷空。
+        原来这里只「看」，学全靠上服务器敲命令。但管理号的活动场景就是私聊，
+        要为了学一次去开终端，实际结果就是「永远不学」——状态里那个 0 条挂了
+        好几天。现在加两条子命令，学仍然只在私聊触发（理由见 _expr_learn）。
         """
         e = None
         try:
@@ -456,22 +464,145 @@ class Admin:
         gid = self._qgid(gid)
         if not gid:
             return "现在没配置任何群，表达没有可看的对象"
+
+        sub = (args[0].lower() if args else "")
+        if sub in self.SUB_LEARN:
+            return self._expr_learn(args[1:], gid, private)
+        if sub in self.SUB_PRUNE:
+            return self._expr_prune(args[1:], gid, e)
+        return self._expr_show(args, gid, e)
+
+    def _expr_show(self, args: list[str], gid: str, e) -> str:
         rows = e.list_all(gid)
-        lines = [
-            e.stats(gid),
-            f"注入：{'开' if self.cfg.get('expression.inject') else '关'}"
-            f"｜每次 {self.cfg.get('expression.pick')} 条",
-        ]
+        d = e.detail(gid)
+        want = self._arg_int(args, 8, 1, 40, "条数")
+        lines = [e.stats(gid)]
+        if d.get("last"):
+            lines[0] += f"（最近学于 {self._ago(d['last'])}）"
+        lines.append(f"注入：{'开' if self.cfg.get('expression.inject') else '关'}"
+                     f"｜每次 {self.cfg.get('expression.pick')} 条"
+                     f"｜预算 {self.cfg.get('expression.budget')} 字")
+        if d.get("n"):
+            # 平均分是要看的：学第二遍时被重复提到的句子会涨，平均分该往上走。
+            # 一直不涨说明每次采的都是新语料，该固定一批反复学。
+            lines.append(f"分数：平均 {d.get('avg'):.2f} / 最高 {d.get('hi'):.2f}"
+                         f"｜累计用过 {d.get('used')} 次")
+            sc = "、".join(f"{s or '未分场景'} {c}" for s, c in d.get("scenes") or [])
+            if sc:
+                lines.append(f"分布：{sc}")
         if rows:
             lines.append("")
-            for r in rows[:8]:
-                lines.append(f"[{r['scene']}] {r['text']}（用过 {r['n_used']} 次）")
-            if len(rows) > 8:
-                lines.append(f"……还有 {len(rows) - 8} 条")
+            for r in rows[:want]:
+                lines.append(f"[{r['scene']}] {r['text']}"
+                             f"（{r['score']:.2f}，用过 {r['n_used']} 次）")
+            if len(rows) > want:
+                lines.append(f"……还有 {len(rows) - want} 条（#表达 看 {min(len(rows), 40)}）")
+            lines.append("")
+            lines.append("再学一遍：#表达 学 120（私聊才认，几毛钱一次）"
+                         f"｜精简：#表达 清 40")
         else:
-            lines.append("还没学过。学是离线操作（会花 token）：")
-            lines.append("python expression.py learn --config /data/bot_config.json")
+            lines.append("")
+            lines.append("还没学过。学要花 token，但要先有东西可学：")
+            lines.append(f"  私聊发「#表达 学 120」——从记忆库抽 120 条群聊喂给模型，"
+                         f"分 2 批调用，约 20~40 秒")
+            if not self.on_learn:
+                lines.append("  （当前进程没接上学接口，只能跑命令行 "
+                             "python expression.py learn）")
         return "\n".join(lines)
+
+    def _expr_learn(self, args: list[str], gid: str, private: bool) -> str:
+        """学：唯一会花 token 的命令，两道锁——管理号（run 已拦）+ 私聊。
+
+        为什么还要拦群聊：群里发一条命令，成本、耗时、结果全落在所有人眼皮
+        底下，而真正付钱的人看不到；有人起哄就会连着发。私聊是一对一，
+        谁花的钱谁自己点，这是唯一合理的授权点。
+        """
+        if not private:
+            return ("学表达会调模型（要花钱），只能在私聊触发。\n"
+                    "私聊我发「#表达 学 120」就行，学完我把结果发你。")
+        if not self.on_learn:
+            return ("这个进程没接上学接口，只能用命令行：\n"
+                    "docker exec -it qq-chat sh -c 'cd /app && python expression.py "
+                    "learn --config /data/bot_config.json'")
+        want = self._arg_int(args, 120, 30, 400, "样本数")
+        r = self.on_learn(gid, want, 60, False)
+        if not isinstance(r, dict):
+            return f"学是跑了，但返回了什么看不懂：{r!r}"
+        if r.get("error"):
+            return f"没学成：{r['error']}"
+        # 真跑一次 2 批调用要二三十秒，回来必须把「花了什么、换到多少」说清，
+        # 否则下次没人敢再点。「新增」和「加分」要分开报：学第二遍时全是老句子，
+        # 说成「入库 12 条」会让人以为重复写了一遍。
+        new = int(r.get("new") or 0)
+        bump = int(r.get("bumped") or 0)
+        if new and bump:
+            detail = f"新增 {new} 条，给已有的 {bump} 条加分"
+        elif new:
+            detail = f"新增 {new} 条"
+        elif bump:
+            detail = f"全是老句子，给 {bump} 条各加了一次分（这批语料很典型）"
+        else:
+            detail = "没提炼出可用的话（模型这批没给出东西，换个样本量再试）"
+        lines = [f"学完了：采样 {r.get('samples')} 条（scope {r.get('scope')}）"
+                 f"→ 调用 {r.get('calls')} 次，耗时 {r.get('seconds')} 秒",
+                 detail]
+        d = None
+        try:
+            e = self._exprs() if self._exprs else None
+            d = e.detail(gid) if e else None
+        except Exception:
+            d = None
+        if d and d.get("n"):
+            lines.append(f"库里现在 {d['n']} 条，平均分 {d.get('avg'):.2f}")
+        lines.append("同一句被多批同时提到会加分，所以隔一阵再学一遍比一次"
+                     "学很多更划算；学多了用 #表达 清 40 收敛。")
+        return "\n".join(lines)
+
+    def _expr_prune(self, args: list[str], gid: str, e) -> str:
+        keep = self._arg_int(args, 40, 5, 200, "保留条数")
+        before = e.detail(gid).get("n") or 0
+        if not before:
+            return "库里一条都没有，没东西可清。先发「#表达 学 120」。"
+        msg = e.prune(gid, keep)
+        after = e.detail(gid).get("n") or 0
+        if after == before:
+            return (f"{msg}\n一条都没删：现在只有 {before} 条，没超过 {keep} 条的上限。")
+        return (f"{msg}\n留 {after} 条（原来 {before} 条，删了 {before - after} 条）\n"
+                f"删掉的是分数最低的——注入预算就那么多，库里有 200 条和 30 条"
+                f"对模型来说没区别，只是挑中的那两条变随机。")
+
+    @staticmethod
+    def _arg_int(args: list[str], default: int, lo: int, hi: int,
+                 label: str = "") -> int:
+        """从参数里取一个小整数并卡在区间内。
+
+        不用 _pick_num：那个要求 5-12 位，是给群号/QQ 号用的，120 这种样本数
+        根本匹配不上。超出范围就夹住而不是报错——#表达 学 5000 的人真实意思
+        是「尽量多」，回一句格式错误只会让人重发一遍。
+        """
+        for a in args or []:
+            try:
+                v = int(float(a))
+            except (TypeError, ValueError):
+                continue
+            if v < lo:
+                return lo
+            if v > hi:
+                return hi
+            return v
+        return default
+
+    @staticmethod
+    def _ago(ts: float) -> str:
+        """把时间戳说成人话。状态里要的是「多久以前」，不是一串秒数。"""
+        d = max(0.0, time.time() - float(ts or 0))
+        if d < 90:
+            return "刚刚"
+        if d < 3600:
+            return f"{int(d // 60)} 分钟前"
+        if d < 86400:
+            return f"{int(d // 3600)} 小时前"
+        return f"{int(d // 86400)} 天前"
 
     # ── 状态 ─────────────────────────────────────────────
     def _status(self, gid: str = "") -> str:
@@ -602,6 +733,10 @@ class Admin:
     #   listen_only  只听群（只记录，一个字都不说：不回复、不接话、不认命令）
     SUB_SILENT = {"听", "只听", "仅听", "监听", "只读", "只看",
                   "silent", "listen", "readonly"}
+
+    # #表达 的子命令。学是唯一花钱的：必须私聊 + 管理号，两道锁缺一不可。
+    SUB_LEARN = {"学", "学习", "训练", "learn"}
+    SUB_PRUNE = {"清", "清理", "精简", "prune"}
 
     def _group(self, args: list[str]) -> str:
         if args and args[0].lower() in self.SUB_SILENT:
