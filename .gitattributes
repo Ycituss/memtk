@@ -1,0 +1,11 @@
+# 这个仓库在 Windows 上编辑、在 Linux 上运行。行尾必须锁死 LF：
+# .sh 带 CRLF 会让 bash 报 "$'\r': command not found"（这个坑已经踩过一次）。
+* text=auto eol=lf
+*.py  text eol=lf
+*.sh  text eol=lf
+*.md  text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
+*.db  binary
+*.tar binary

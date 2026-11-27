@@ -1,0 +1,138 @@
+# QQ 群记忆机器人 —— 1Panel 容器编排
+#
+# 两个容器，同一个 bridge 网络，互相用服务名访问：
+#   napcat  协议端，登录 2082207556，把群消息上报给 qqchat
+#   qqchat  记忆库 + 检索 + 调模型，通过 napcat 的 HTTP API 回消息
+#
+# 部署前把下面三处改掉：群号、/opt/qqbot 实际路径、以及 /data/bot_config.json
+# 里的 admins。接口的 key 不在这里配，见下面 environment 段的说明。
+#
+# 更新的正确姿势：只替换 /opt/qqbot/app 里的 .py 文件，然后重启 qqchat。
+# 不要为了更新去改这个文件——这个文件只在「目录结构或启动参数变了」时才动，
+# 平时改动它等于给每次更新多加一个变量。用 deploy/update.sh 自动完成。
+
+services:
+  # ── 协议端 ──────────────────────────────────────────────
+  napcat:
+    # ⚠️ 2026-11 上游变天，这条别改回 mlikiowa/napcat-docker:latest
+    #
+    # 原来用的 mlikiowa/napcat-docker 已在 2026-11-12~16 之间从 Docker Hub 全部下架：
+    # 作者把 4 个 napcat* 仓库删了，GitHub NapNeko/NapCatQQ 也只剩一行 "Ending"，
+    # 文档站 napneko.github.io 404。现在 pull 只会得到 404 / 422，换加速源也没用
+    # ——加速源拉的是同一个已不存在的仓库。
+    #
+    # 现做法：用社区留档仓库 XingYunStar/NapCatQQ 发布的镜像 tar，docker load 进来。
+    #   curl -fLO https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/napcat-docker-v4.18.42-amd64.tar
+    #   sha256sum -c *.sha256 && docker load -i napcat-docker-v4.18.42-amd64.tar
+    #   docker images | grep -i napcat          # 确认实际的 REPOSITORY:TAG
+    # 然后把下面 image 改成 load 出来的那个名字（导出时一般保留原 repo 名）。
+    #
+    # pull_policy: never 是必须的：不写的话 compose 会尝试去 Docker Hub 拉这个
+    # 已经不存在的仓库，然后失败——哪怕本地明明有镜像。
+    image: mlikiowa/napcat-docker:v4.18.42
+    pull_policy: never
+    container_name: qq-napcat
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      NAPCAT_UID: "0"
+      NAPCAT_GID: "0"
+    volumes:
+      # 登录态：删了就得上手机重新扫码
+      - /opt/qqbot/napcat/qq:/app/.config/QQ
+      # OneBot 配置：HTTP 服务器/客户端都写在这里
+      - /opt/qqbot/napcat/config:/app/napcat/config
+      # 二维码落盘目录：无桌面服务器靠这个拿登录码
+      - /opt/qqbot/napcat/cache:/app/napcat/cache
+    ports:
+      # 只绑本机。要开 WebUI 就用 SSH 隧道：
+      #   ssh -L 6099:127.0.0.1:6099 你的用户@服务器
+      # 配完临时改成 "6099:6099" 也行，但别长期开着——它只是个 token 保护的面板
+      - "127.0.0.1:6099:6099"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks:
+      - qqbot
+
+  # ── 记忆库本体 ──────────────────────────────────────────
+  qqchat:
+    # 明确锁 bookworm：不跟 latest 漂到新 Debian 大版本。
+    # 不要换成 alpine —— 那套镜像的 SQLite 常缺 FTS5，记忆库会直接起不来
+    # （代码里有自检，真缺了会打印明确原因）。
+    image: python:3.11-slim-bookworm
+    container_name: qq-chat
+    restart: unless-stopped
+    depends_on:
+      - napcat
+    working_dir: /app
+    # 不加任何 pip 依赖：整套代码只用标准库，镜像拉下来就能跑
+    environment:
+      TZ: Asia/Shanghai
+      # 不加这个，stdout 是块缓冲：1Panel 的日志面板要等攒满 4KB 才出东西，
+      # 看起来像「启动失败」。实测过，必须加。
+      PYTHONUNBUFFERED: "1"
+      # 群聊时间戳按 UTC+8 记，跟容器系统时区无关（slim 镜像里通常没 tzdata）
+      QQ_TZ_OFFSET: "8"
+      # ── 接口参数（base_url / model / api_key）不在这里配 ──────────
+      # 统一放 /data/bot_config.json 的 llm 段，或者私聊机器人发
+      # 「#设置 key sk-xxx」（写回文件、立刻生效、文件权限自动 600）。
+      #
+      # 优先级是：bot_config.json > 这里的环境变量 > 代码内置默认。
+      # 也就是说，只要下面三行留空，就完全由配置文件说了算；如果这里也填，
+      # 文件里为空时才会用到它们——两处都填最容易出现「改了没反应」。
+      # 需要临时覆盖（比如换第三方端点调试）时再取消注释填值：
+      # MEMKIT_API_KEY: "sk-xxx"
+      # MEMKIT_BASE_URL: "https://api.deepseek.com/v1"
+      # MEMKIT_MODEL: "deepseek-flash"
+      #
+      # V4 起「思考模式」默认开启，思考内容按输出价计费（是正文的 3-8 倍），
+      # 更麻烦的是它会跟正文抢 max_tokens，把回复截成半句话。这个机器人只需要
+      # 「看几段群聊原话、几百字回答」，所以显式关掉。
+      # 行为开关，不是接口参数，所以留在环境变量里。
+      # 换成火山方舟等不认这个字段的端点时改成 "default"（完全不传该字段）。
+      MEMKIT_THINKING: "disabled"
+    volumes:
+      - /opt/qqbot/app:/app          # 代码，改完重启容器生效，不用重建镜像
+      - /opt/qqbot/data:/data        # 记忆库，务必持久化
+    # --host 0.0.0.0 是必须的：默认只监听 127.0.0.1 的话，
+    # 旁边的 napcat 容器根本连不进来（跨容器不走回环地址）。
+    # 没有 ports 映射，所以 0.0.0.0 只对 docker 网络内部可见，不会暴露到公网。
+    command:
+      - python
+      - qq_chat.py
+      - --db
+      - /data/qq_memory.db
+      - --scope
+      - group:bt
+      # 运行时设置（生效的群、管理号、记录开关、检索参数）都在这个文件里。
+      # 它必须在 /data 下，否则容器重建就丢：
+      - --config
+      - /data/bot_config.json
+      # 下面这个只在「配置文件还不存在」时用来生成初始设置。文件已存在时
+      # 命令行参数会被忽略——两套配置同时生效是最难查的一类问题。
+      # 之后改群请改 /data/bot_config.json，或在 QQ 里发 #帮助。
+      - --group
+      - "751244359"
+      - --host
+      - 0.0.0.0
+      - --napcat-api
+      - http://napcat:3000
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/',timeout=3)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # 停容器时先让它把队列里的话写完、把开放段落定，再强杀
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks:
+      - qqbot
+
+networks:
+  qqbot:
+    driver: bridge

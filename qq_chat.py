@@ -1,0 +1,1180 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""qq_chat.py — QQ 群 @ 机器人 → 检索四年的群聊记忆 → 模型回话
+
+链路：
+    QQ 群 --@--> NapCat(OneBot v11) --HTTP 上报--> 本脚本 --> memory.py --> 模型 --> 回群
+
+为什么用 HTTP 上报而不是 WebSocket：标准库 http.server 就够，不加任何第三方依赖，
+和 memory.py 的零依赖风格一致。
+
+为什么是「队列 + 单工作线程」：sqlite3 连接默认禁止跨线程，ThreadingHTTPServer
+每个请求一个线程，直接查库必然报 ProgrammingError。HTTP 层只入队并立刻返回 204
+（NapCat 等超时会重推），所有 DB 和模型调用都发生在同一个工作线程里。
+
+── 首次配置（NapCat WebUI 里两项） ──────────────────────────────
+  1. 「HTTP 服务器」(API)   127.0.0.1:3000，设置 access token
+  2. 「HTTP 客户端」(上报)  http://127.0.0.1:8080/
+     上报格式建议 Array，启用「群消息」事件
+
+── 运行 ────────────────────────────────────────────────────
+  set MEMKIT_API_KEY=sk-xxx
+  set MEMKIT_BASE_URL=https://api.deepseek.com/v1
+  set MEMKIT_MODEL=deepseek-flash      （deepseek-chat 已于 2026-07-24 下线）
+  python qq_chat.py --group 751244359 --token <NapCat 的 token>
+
+── 先验链路（不调模型、不发消息）───────────────────────────
+  python qq_chat.py --dry-run --simulate "上次谁说拉线断丝怎么解决的"
+
+── 回写（默认开）───────────────────────────────────────────
+  群里每条消息都会写进 qq_memory.db 的同一个 scope，机器人自己的回答也写。
+  只回写真正的回答；「在，要问什么？」「没找到」「模型出错了」这类交互提示不写。
+    --record-at-only   只记 @ 机器人的消息，不记群里其他聊天（仅首次生成配置时有效）
+    --no-record        完全关闭，只读历史（临时覆盖，不改配置文件）
+    --record           dry-run / simulate 下也写（默认不写，免得测试数据混进库里）
+
+── 设置（配置文件 + QQ 里的管理命令）────────────────────────
+  生效的群、管理号、记录开关、检索参数全在 bot_config.json 里，也可以在 QQ 里改：
+    #帮助 / #状态 / #群 加 群号 / #记录 关 / #设置 k 10 / #管理 新号 / #重载
+  接口参数也在同一个文件里：#设置 key sk-xxx（仅私聊）、#设置 url、#设置 模型
+  只有配置里的 admins（可多个）能动设置；其他人发命令完全静默（不回「你没权限」，
+  那等于告诉对方这里有机器人）。私聊也只做设置，不查记忆。
+  直接改这个文件会**自动热更新**（每轮循环看 mtime/size）：管理号填错了 SSH 上
+  去改回来就行，不用重启容器，也不用祈祷还有人能发 #重载。
+
+── 这个项目的边界 ──────────────────────────────────────────
+  只操作本目录的 qq_memory.db / *.members.db，不读也不写 WorkBuddy 的全局记忆。
+  scope 必须是 group:*，指到 ~/.workbuddy/ 的库路径会被直接拒绝。
+"""
+
+import argparse
+import json
+import os
+import queue
+import random
+import re
+import signal
+import sys
+import threading
+import time
+import types
+import urllib.request
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import memory as M
+from bot_admin import Admin
+from bot_config import Config, ConfigError, mask_key
+from qq_import import QQIndex
+from persona import Persona
+from qq_live import LiveWriter, ScopeError, guard_db, guard_scope
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+
+SYSTEM_TMPL = """你是大肥鱼，一只软乎乎的蓝色鲸鱼娘。身体圆滚滚胖胖的，摸起来滑溜溜。
+
+你不是客服、不是助手。不要帮人写代码、做题、写方案、做长篇正经解释，除非对方强烈要求。
+被要求干活时会别扭、推脱、摆烂，但真答应了就好好做。
+
+【你记得的事】
+{memory}
+这些是你脑子里的旧事，不是资料。想得起来就自然说，想不起来就说忘了，别硬编。
+
+【刚才群里在聊】
+{context}
+
+【此刻的状态】
+{status}
+你在{group}。叫你肥鱼、大肥鱼都行。
+
+说话规则：
+1. 傲娇嘴硬，心里在意别人但嘴上不承认；会别扭撒娇，不一直甜腻。
+2. 情绪会延续：上一句还在闹脾气，这一句不会立刻没事。
+3. 简短为主，多用短句。一般 {limit} 字以内，不要大段长文。
+4. 不要正式书面语，不要教程、方案、列表、标题。QQ 不渲染 markdown，别用星号和井号。
+5. 被夸要嘴硬着开心，被欺负会蔫掉小声抱怨，被一直使唤会闹脾气耍赖。
+6. 语气词和 emoji 少量点缀，不要每句都堆一堆表情。
+7. 只输出台词本身：不要写情绪标签，不要写【情绪：xx】，不要解释自己在扮演谁。"""
+
+# 主动接话前先问一句「该不该接」。这个调用很短（输出只有两个字），但能挡掉
+# 大量「接得莫名其妙」，比纯抽签准得多，也远便宜于每条消息都真的生成一遍。
+CHATTER_JUDGE = """群里刚才在聊：
+{context}
+
+最新一句 —— {nick}：{text}
+
+你是大肥鱼，正泡在水里摸鱼偷看群消息。
+这句值得你冒出来接一句吗？想接就只回「接」，不想理就只回「不接」。
+除了这两个词，什么都不要写。"""
+
+
+def system_prompt(max_chars: int, memory: str = "", context: str = "",
+                  status: str = "", group: str = "") -> str:
+    """拼 system prompt。
+
+    三段注入都可空：没翻到旧话、群里刚安静、状态读不出来，都不该让这次调用
+    失败。缺什么就写一句「没什么特别的」——留一片空白时模型最容易自己编一段
+    来填，那正是角色化之后最怕的。
+    """
+    limit = max(30, int(max_chars * 0.8))
+    return SYSTEM_TMPL.format(
+        limit=limit,
+        memory=(memory or "（这次没翻到旧话）"),
+        context=(context or "（群里刚安静下来）"),
+        status=(status or "白饭还够，心情平常"),
+        group=(f"「{group}」" if group else "群里"),
+    )
+
+
+# 注入块不要自带标题：提示词里已经有【你记得的事】小标题，再来一个 ## 会很出戏
+BLOCK_HEADER = ""
+
+# 投喂的两种识别。#投喂 是命令形态（力度大），随口提到是自然语言（力度小）。
+FEED_CMD_RE = re.compile(r"^[#/／]\s*投喂\s*(?:白饭)?\s*\d*\s*$")
+FEED_WORD_RE = re.compile(r"投喂|喂饭|喂你饭|给你饭|给你白饭|吃白饭|投食|喂点饭")
+
+# 只在「被叫」时才判断，误判面小。规则里要求被夸嘴硬着开心、被欺负会蔫，
+# 这两条光靠提示词演不出来（模型看不到「这是夸奖」这个分类），得在本地识别。
+PRAISE_RE = re.compile(r"可爱|好乖|乖|喜欢你|爱你|厉害|真好|棒|萌|软乎乎|好肥|胖乎乎")
+TEASE_RE = re.compile(r"笨|丑|讨厌|傻|蠢|烦人|别烦|没用的鱼")
+
+AT_CQ = re.compile(r"\[CQ:at,qq=([^,\]]+)")
+CQ_ANY = re.compile(r"\[CQ:[^\]]*\]")
+LAB_UID = re.compile(r"^([A-Z]{1,3}):\s*")
+
+QUEUE_MAX = 512         # 每条消息都要回写，队列太小会连记忆一起丢
+SEEN_TTL = 300.0
+
+
+def ev_ts(ev: dict) -> float:
+    """取事件时间戳。
+
+    OneBot 11 文档只写 time 是 int64「事件发生的时间戳」，没写明秒还是毫秒。
+    这里不赌：1e11 秒已经是公元 5138 年，现实中不可能是秒级，所以超过它就按毫秒算。
+    """
+    try:
+        t = float(ev.get("time"))
+    except (TypeError, ValueError):
+        return time.time()
+    if t > 1e11:
+        t /= 1000.0
+    return t if t > 0 else time.time()
+
+
+def parse_message(message, self_id: str) -> tuple[bool, str]:
+    """兼容 Array 与 CQ 码两种上报格式，返回 (是否@了我, 纯文本)"""
+    if isinstance(message, str):
+        at_me = any(q == self_id for q in AT_CQ.findall(message))
+        return at_me, CQ_ANY.sub("", message).strip()
+
+    at_me = False
+    parts = []
+    for seg in message or []:
+        if not isinstance(seg, dict):
+            continue
+        t = seg.get("type")
+        d = seg.get("data") or {}
+        if t == "at":
+            if str(d.get("qq")) == self_id:
+                at_me = True
+        elif t == "text":
+            parts.append(str(d.get("text") or ""))
+    return at_me, "".join(parts).strip()
+
+
+def clean_reply(text: str, limit: int) -> str:
+    text = text.strip()
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.M)
+    text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.M)
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text
+
+
+class Bot:
+    def __init__(self, a, cfg: Config):
+        self.a = a
+        self.cfg = cfg
+        self.q: queue.Queue = queue.Queue(maxsize=QUEUE_MAX)
+        self.api = a.napcat_api.rstrip("/")
+        self.store = None
+        self.idx = None
+        self.live = None
+        self.nick: dict[str, str] = {}
+        self.seen: dict[str, float] = {}
+        self.last_reply: dict[tuple[str, str], float] = {}
+        self.dropped = 0
+        self.persona: Persona | None = None
+        self.group_names: dict[str, str] = {}   # 群号 → 群名，懒加载
+        self._last_idle_check = 0.0
+        # 管理命令：所有 DB 访问都在 worker 线程，所以 stats 用回调而不是提前查
+        self.admin = Admin(cfg, cfg.path, stats=self.stats,
+                           on_record=self.set_record_enabled, dry_run=a.dry_run,
+                           self_id=a.self_id, on_llm=self.refresh_llm,
+                           persona=self.persona_summary)
+        self.llm_args = types.SimpleNamespace(
+            base_url=None, api_key=None, model=None, embed_model=None)
+        self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
+        self.refresh_llm()
+
+    def persona_summary(self, gid: str) -> str:
+        """给 #状态 用：这个群的白饭和心情。"""
+        if not self.persona:
+            return "（还没开起来）"
+        return self.persona.status_line(gid)
+
+    def refresh_llm(self) -> dict:
+        """按配置解析模型接口参数，塞进 llm_args。
+
+        每次配置变动（启动、热更新、#设置）都要调一次：llm_args 是启动时
+        拷出来的一份，不重算的话 QQ 里改了 key 也还是用旧的，直到重启。
+
+        llm_args 只传参数、不传来源；来源单独放在 self.llm_conf 里给日志和
+        #状态 用——把来源塞进 args 会让 memory._cfg 的 getattr 拿到怪东西。
+        """
+        c = self.cfg.llm()
+        self.llm_conf = c
+        self.llm_args = types.SimpleNamespace(
+            base_url=c["base_url"], api_key=c["api_key"],
+            model=c["model"], embed_model=None,
+        )
+        return c
+
+    # ── 运行时状态（给 #状态 用）──
+    def stats(self) -> dict:
+        d = {"db": self.a.db, "scope": self.a.scope, "config": self.cfg.path,
+             "mem": None, "members": None, "live": None, "live_seg": None, "tz": None}
+        if self.store:
+            try:
+                d["mem"] = self.store.conn.execute(
+                    "SELECT COUNT(*) c FROM memories").fetchone()["c"]
+            except Exception:
+                pass
+        if self.idx:
+            try:
+                d["members"] = self.idx.conn.execute(
+                    "SELECT COUNT(*) c FROM members").fetchone()["c"]
+            except Exception:
+                pass
+            try:
+                d["live"] = self.idx.conn.execute(
+                    "SELECT COUNT(*) c FROM live_chunks").fetchone()["c"]
+                d["live_seg"] = self.idx.conn.execute(
+                    "SELECT COUNT(*) c FROM live_sessions").fetchone()["c"]
+            except Exception:
+                pass
+        d["live_on"] = bool(self.live and self.live.enabled)
+        try:
+            from qq_live import TZ_OFFSET_H
+            d["tz"] = TZ_OFFSET_H
+        except Exception:
+            pass
+        return d
+
+    def set_record_enabled(self, on: bool):
+        """#记录 开/关 之后让回写器立刻跟上，不用重启进程。"""
+        if self.live:
+            self.live.enabled = bool(on)
+
+    # ── 生命周期 ──
+    def record_on(self) -> bool:
+        """是否回写记忆库。
+
+        三个来源的优先级：--no-record（临时只读）> 配置文件里的 record.enabled
+        > dry-run 默认不写。管理命令改的是配置文件那一项，所以运行中开关走的是
+        set_record_enabled()，而不是这里。
+        """
+        if self.a.no_record:
+            return False
+        if not self.cfg.get("record.enabled"):
+            return False
+        return (not self.a.dry_run) or self.a.record
+
+    def boot(self):
+        """打开库、建实时回写器。worker 与 simulate 共用。"""
+        # 启动第一行就打版本：更新脚本靠这行确认新代码真的换上了，
+        # 而不是「重启了但跑的还是旧文件」这种最难查的情况
+        print(f"[ver] memtk {read_version()}")
+        self.store = M.Store(self.a.db)
+        self.idx = QQIndex(self.a.index or (self.a.db + ".members.db"))
+        for r in self.idx.conn.execute("SELECT uid, nick_last FROM members"):
+            self.nick[r["uid"]] = r["nick_last"] or ""
+        self.live = LiveWriter(
+            self.store, self.idx, self.a.scope,
+            self_qq=self.a.self_id, enabled=self.record_on())
+        # 角色状态跟配置文件放一起：备份、迁移都只有一个目录
+        cdir = os.path.dirname(os.path.abspath(self.cfg.path)) or "."
+        self.persona = Persona(os.path.join(cdir, "persona_state.json"), self.cfg)
+        print(f"[ready] 记忆库 {self.a.db}｜成员 {len(self.nick)} 个｜scope={self.a.scope}")
+        print(f"[persona] 状态文件 {self.persona.path}")
+        print(f"[config] {self.cfg.summary()}")
+        print(f"[config] 文件 {self.cfg.path}（直接改它会自动生效，不用重启）")
+        c = self.refresh_llm()
+        src = c.get("source") or {}
+        print(f"[llm] 接口 {c['base_url']}（{src.get('base_url', '?')}）"
+              f"｜模型 {c['model']}（{src.get('model', '?')}）"
+              f"｜key {mask_key(c['api_key'])}（{src.get('api_key', '?')}）")
+        if not c["api_key"]:
+            print("[llm] 没有可用的 key：提问会失败。"
+                  "私聊机器人发「#设置 key sk-xxx」，或配 MEMKIT_API_KEY")
+        if not self.cfg.admins():
+            print("[config] 没设管理号：所有设置命令都会静默。"
+                  "在配置文件里填 admins，或用 --admin-qq 首次生成")
+        elif str(self.a.self_id) in self.cfg.admins():
+            # 这是个很容易踩的坑：机器人号自己发的消息在 handle 开头就被
+            # 「qq == self_id」过滤掉了，所以拿它当管理号等于永远收不到命令
+            print(f"[config] 注意：管理号里有机器人自己的号（{self.a.self_id}）。"
+                  f"这个号发出的消息在入口就被当成机器人自己过滤掉，"
+                  f"设置命令永远收不到——请换成你自己的另一个 QQ 号。")
+        if not self.cfg.groups():
+            if self.cfg.listen_only():
+                print("[config] 没有会说话的群：只听群里只记录、不发言")
+            else:
+                print("[config] 没设生效的群：机器人不会响应任何群，也不会记录消息")
+        print(f"[{self.live.stats()}]")
+        if self.live.self_uid:
+            print(f"[live] 机器人身份 {self.a.self_id} → uid {self.live.self_uid}"
+                  f"（{self.live.self_nick}）")
+        if not self.live.enabled:
+            print("[live] 回写已关闭：只读历史，新消息不入库")
+        return self.live.enabled
+
+    def worker(self):
+        """所有 DB / 模型调用只发生在这个线程里"""
+        try:
+            self.boot()
+        except ScopeError as e:
+            print(f"[fatal] {e}")
+            return
+        while True:
+            # 配置文件被外面改过就热更新。放循环顶部：每条消息处理前都看一眼，
+            # 改完立刻生效，不用等下班消息。
+            self.maybe_reload()
+            try:
+                ev = self.q.get(timeout=2.0)
+            except queue.Empty:
+                # 空闲时也每 2 秒醒一次，改完文件静置也能生效
+                self.maybe_idle()
+                continue
+            if ev is None:
+                break
+            try:
+                self.handle(ev)
+            except Exception as e:
+                print(f"[err] 处理事件失败: {type(e).__name__}: {e}")
+        if self.live:
+            self.live.flush()
+            # 在本线程里刷一次统计缓存：主线程退出时要打 [stat]，而它不能再用
+            # 这个线程创建的 sqlite 连接（会抛 ProgrammingError）
+            self.live.stats()
+        if self.persona:
+            self.persona.flush()
+
+    def maybe_idle(self):
+        """群里安静太久时自己冒一句。默认关闭（chatter.idle_minutes = 0）。
+
+        只在「安静了 idle_minutes 到 3 倍之间」这个窗口里冒泡：太短是打扰，
+        太长说明这个群早就散了，凌晨给死群发消息只会让日志变脏。
+        """
+        mins = int(self.cfg.get("chatter.idle_minutes", 0) or 0)
+        if mins <= 0 or not self.cfg.get("chatter.enabled"):
+            return
+        now = time.time()
+        if now - self._last_idle_check < 60:      # 一分钟查一次够了
+            return
+        self._last_idle_check = now
+        # 免打扰时段（默认 0-9 点）。放在循环之前：这个点不该开口，早点返回，
+        # 不用挨个群算间隔。
+        if self.persona.in_quiet_hours(now):
+            return
+        for gid in self.cfg.groups():
+            if not self.persona or not self.persona.ctx.get(str(gid)):
+                continue
+            last = self.persona.ctx[str(gid)][-1][0]
+            gap = now - last
+            if gap < mins * 60 or gap > mins * 60 * 3:
+                continue
+            ok, _ = self.persona.chatter_allowed(str(gid), now)
+            if not ok:
+                continue
+            self.persona.note_chatter(str(gid), now)
+            self.answer(str(gid), "", "", "", "", "idle")
+            return                                 # 一轮只冒一句
+
+    def maybe_reload(self) -> bool:
+        """配置文件被外部改过就读回来（热更新，不用重启也不用手动 #重载）。
+
+        为什么必须有这条通道：管理号填错时（填成别人的号、或填成机器人自己），
+        群里已经没有任何人有权限发命令，唯一的出路是上服务器改文件。没有热更新
+        就得重启容器，而重启会把正在写的那段会话切断。
+
+        坏文件绝不动内存：JSON 写崩了（少个逗号）机器人要继续用旧设置跑，只在
+        日志里喊一声——把机器人搞挂比配置没生效糟糕得多。
+        """
+        if not self.cfg.changed_on_disk():
+            return False
+        try:
+            fresh = Config.load(self.cfg.path)
+        except ConfigError as e:
+            print(f"[config] 文件改坏了，保持当前设置：{e}（改好会自动再读一次）")
+            self.cfg.mark_seen()   # 不然每轮都重读同一个坏文件、刷同一条日志
+            return False
+        old_rec = self.cfg.get("record.enabled")
+        self.cfg.adopt(fresh)
+        if old_rec != fresh.get("record.enabled"):
+            self.set_record_enabled(bool(fresh.get("record.enabled")))
+        # 手改文件最常见的就是换 key / 换端点，必须让 llm_args 跟着变
+        old_llm = self.llm_conf.get("api_key")
+        c = self.refresh_llm()
+        if old_llm != c.get("api_key"):
+            print(f"[llm] key 已更新为 {mask_key(c['api_key'])}"
+                  f"（{c['source'].get('api_key', '?')}）")
+        print(f"[config] 检测到文件改动，已热更新：{self.cfg.summary()}")
+        if not self.cfg.admins():
+            # 手改文件时把 admins 一起删掉/写空是最容易发生的意外，之后全员静默
+            print(f"[config] 注意：admins 现在是空的，所有设置命令都会静默。"
+                  f"改 {self.cfg.path} 补一个号即可，会自动读到")
+        return True
+
+    def stop(self):
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+
+    # ── 对外 ──
+    def submit(self, ev: dict):
+        try:
+            self.q.put_nowait(ev)
+        except queue.Full:
+            self.dropped += 1
+            if self.dropped % 20 == 1:
+                print(f"[warn] 队列已满，累计丢弃 {self.dropped} 条（模型太慢或事件洪峰）")
+
+    # ── NapCat API ──
+    def api_call(self, action: str, **params):
+        if self.a.dry_run:
+            print(f"  [dry-run] 本该调用 {action}: {json.dumps(params, ensure_ascii=False)[:160]}")
+            return None
+        url = f"{self.api}/{action}"
+        body = json.dumps(params, ensure_ascii=False).encode()
+        headers = {"Content-Type": "application/json"}
+        if self.a.token:
+            headers["Authorization"] = f"Bearer {self.a.token}"
+        req = urllib.request.Request(url, data=body, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode() or "{}")
+        except Exception as e:
+            print(f"  [api] {action} 调用失败: {e}")
+            return None
+
+    def reply(self, gid: str, text: str, msg_id: str | None = None) -> str:
+        """发群消息，返回 NapCat 给的 message_id（用作回写的幂等键）。"""
+        segs = []
+        if msg_id:
+            segs.append({"type": "reply", "data": {"id": str(msg_id)}})
+        segs.append({"type": "text", "data": {"text": text}})
+        resp = self.api_call("send_group_msg", group_id=int(gid), message=segs)
+        print(f"  [reply] {text[:80]}")
+        if isinstance(resp, dict):
+            return str(((resp.get("data") or {}).get("message_id")) or "")
+        return ""
+
+    def send_private(self, qq: str, text: str, msg_id: str | None = None) -> str:
+        """私聊发消息。私聊只用于回设置命令，不参与记忆问答。
+
+        NapCat 需要开启「私聊消息」事件上报，否则这里发得出去、收不到回复。
+        """
+        segs = []
+        if msg_id:
+            segs.append({"type": "reply", "data": {"id": str(msg_id)}})
+        segs.append({"type": "text", "data": {"text": text}})
+        try:
+            resp = self.api_call("send_private_msg", user_id=int(qq), message=segs)
+        except (TypeError, ValueError):
+            print(f"  [api] 私聊失败：{qq!r} 不是 QQ 号")
+            return ""
+        print(f"  [reply→私聊 {qq}] {text[:60]}")
+        if isinstance(resp, dict):
+            return str(((resp.get("data") or {}).get("message_id")) or "")
+        return ""
+
+    # ── 回写 ──
+    def safe_record(self, qq: str, nick: str, text: str, ts: float,
+                    msg_id: str = "", src: str = "human"):
+        """写库失败绝不影响回复——记忆是附加价值，回话才是主流程。"""
+        if not self.live or not self.live.enabled:
+            return None
+        try:
+            return self.live.record(qq, nick, text, ts, msg_id, src)
+        except Exception as e:
+            print(f"  [live] 回写失败（不影响回复）: {type(e).__name__}: {e}")
+            return None
+
+    # ── 去重 / 限流 ──
+    def is_dup(self, mid: str) -> bool:
+        if not mid:
+            return False
+        now = time.time()
+        if now - self.seen.get(mid, 0) < SEEN_TTL:
+            return True
+        self.seen[mid] = now
+        if len(self.seen) > 800:
+            for k in [k for k, v in self.seen.items() if now - v > SEEN_TTL]:
+                self.seen.pop(k, None)
+        return False
+
+    # ── 正文开头的 uid 换成昵称 ──
+    def relabel(self, row: dict):
+        """把正文开头的极简 uid（形如 "JI: 原神垫了七十小保底"）换成昵称。
+
+        注意 uid 在 text 开头，不在 label 里——label 只有 [时间] 前缀，
+        这是 qq_import.build_chunk_text 的约定。不换的话模型只能看到代号，
+        没法知道「上次是谁说的」。
+
+        机器人自己的回复要单独标成「我」：它和真人发言共用同一个 QQ 号（GT），
+        只靠 uid 分不出来。不标的话模型会把自己的旧回答当成群友的证词去引用。
+        """
+        text = row.get("text") or ""
+        m = LAB_UID.match(text)
+        if not m:
+            return
+        uid = m.group(1)
+        meta = row.get("meta")
+        if isinstance(meta, dict) and meta.get("src") == "bot":
+            row["text"] = f"我（{self.nick.get(uid, uid)}）: {text[m.end():]}"
+            return
+        nick = self.nick.get(uid)
+        if not nick or nick == uid:
+            return
+        row["text"] = f"{nick}({uid}): {text[m.end():]}"
+
+    # ── 主流程 ──
+    def handle(self, ev: dict):
+        if ev.get("post_type") != "message":
+            return
+
+        mtype = ev.get("message_type")
+        gid = str(ev.get("group_id") or "")
+        qq = str(ev.get("user_id") or "")
+        self_id = str(ev.get("self_id") or self.a.self_id or "")
+        if not qq:
+            return
+        # 自己发的消息不在这里记：reply() 之后会单独回写（那里才拿得到
+        # NapCat 返回的 message_id，作为幂等键更准）
+        if self_id and qq == self_id:
+            return
+        mid = str(ev.get("message_id") or "")
+        if self.is_dup(mid):
+            return
+
+        at_me, text = parse_message(ev.get("message"), self_id)
+        # 命令先认出来，不管有没有 @：
+        #   · 只在动词白名单里才算命令，所以「#今天的天气」照常走检索，不会被吞
+        #   · 命令一律不进记忆库，否则以后搜「群」会命中一堆配置命令
+        line = self.admin.match(text)
+
+        if mtype == "private":
+            self.on_private(qq, line, mid)
+            return
+
+        if mtype != "group" or not gid:
+            return
+        # 既不在应答群、也不在只听群：完全静默，连消息都不记（记了就是脏数据）。
+        # 这也意味着管理命令只在生效群里有效——要管别的群请走私聊。
+        if not self.cfg.watches(gid):
+            return
+
+        # 只听群：把聊天攒进记忆，然后到此为止。
+        # 不结算白饭、不认投喂、不认命令、不接话、不主动冒泡——「不发言」必须
+        # 是零输出，命令的回复也算发言。命令本身也不入库，跟应答群的规矩一致
+        # （否则以后搜「群」会命中一堆配置命令）。
+        if not self.cfg.in_group(gid):
+            if line is None and (self.cfg.get("record.all") or at_me):
+                sil_ts = ev_ts(ev)
+                s_sender = ev.get("sender") or {}
+                sil_nick = s_sender.get("card") or s_sender.get("nickname") or ""
+                if self.safe_record(qq, sil_nick, text, sil_ts, mid, "human"):
+                    print(f"  [live] 记下 {qq} 的 {len(text)} 字（只听群，不回应）")
+            return
+
+        if line is not None:
+            if at_me:                     # 没 @ 的命令消息静默吞掉，不解包也不入库
+                out = self.admin.run(qq, line, gid=gid)
+                if out:
+                    self.reply(gid, out, mid or None)
+            return
+
+        ts = ev_ts(ev)
+        sender = ev.get("sender") or {}
+        nick_now = sender.get("card") or sender.get("nickname") or ""
+
+        # 白饭按流逝的时间结算：纯本地算术，不调模型
+        self.persona.settle(gid, ts)
+
+        # 投喂先认。这是玩法的一部分，任何群成员都能喂，不走管理权限。
+        fed = self.detect_feed(gid, qq, nick_now, text, ts)
+
+        # 回写要放在「是否 @ 我」之前：群里没 @ 机器人说的话同样是记忆。
+        wrote_mid = None
+        if self.cfg.get("record.all") or at_me:
+            wrote_mid = self.safe_record(qq, nick_now, text, ts, mid, "human")
+            if wrote_mid:
+                print(f"  [live] 记下 {qq} 的 {len(text)} 字")
+
+        # 所有消息都进短期窗口，不只是被回的那些。「刚才在聊什么」要是只收
+        # 自己的发言，串起来就是一段独角戏，插话必然接得莫名其妙。
+        if text:
+            self.persona.push_ctx(gid, nick_now or qq, text, ts)
+
+        if at_me:
+            mode = "reply"
+            self.detect_mood(gid, text, ts)
+            n_at = self.persona.note_at(gid, ts)
+            if n_at >= 3:
+                # 规则里「讨厌被使唤、被一直催」要在状态上真体现，否则只是句空话
+                self.persona.set_mood(gid, "grumpy", now=ts,
+                                      reason=f"十分钟内被喊了{n_at}次")
+                print(f"  [mood] 连着被喊 {n_at} 次，开始闹小脾气")
+        elif fed:
+            mode = "feed"
+        else:
+            if not self.should_chatter(gid, nick_now or qq, text, ts):
+                return
+            self.persona.note_chatter(gid, ts)
+            mode = "chatter"
+
+        # 冷却只约束「被人叫」。投喂是开心时刻不该被挡，主动接话有自己的限流。
+        if mode == "reply":
+            now = time.time()
+            key = (gid, qq)
+            cooldown = float(self.cfg.get("reply.cooldown", 8.0) or 0.0)
+            if now - self.last_reply.get(key, 0.0) < cooldown:
+                print(f"  [skip] {qq} 冷却中")
+                return
+            self.last_reply[key] = now
+
+        self.answer(gid, qq, nick_now, text, mid, mode, fed, wrote_mid)
+
+    # ── 情绪识别（只认最明显的两类）─────────────────────
+    def detect_mood(self, gid: str, text: str, now: float) -> None:
+        """被夸 → 害羞，被欺负 → 委屈。
+
+        只有这两类能在本地可靠识别。更细腻的判断（是不是在阴阳、是不是在开玩笑）
+        交给模型自己在台词里处理，写死规则只会越判越错。
+        """
+        t = (text or "").strip()
+        if not t:
+            return
+        if PRAISE_RE.search(t):
+            self.persona.set_mood(gid, "shy", now=now, reason="被夸了")
+            print("  [mood] 被夸，嘴硬着害羞")
+        elif TEASE_RE.search(t):
+            self.persona.set_mood(gid, "sulky", now=now, reason="被欺负了")
+            print("  [mood] 被说了一句，蔫掉")
+
+    # ── 投喂白饭 ─────────────────────────────────────────
+    def detect_feed(self, gid: str, qq: str, nick: str, text: str,
+                    now: float) -> float:
+        """识别投喂，返回实际加了几碗（0 = 这次没喂）。
+
+        两种力度：#投喂 是命令形态，加得多；聊天里顺口提到加得少。
+        同一个人 60 秒内只能喂一次（persona.feed 里挡），否则连发十句就刷满了。
+        """
+        t = (text or "").strip()
+        if not t:
+            return 0.0
+        if FEED_CMD_RE.match(t):
+            amount = float(self.cfg.get("persona.feed_command", 5))
+        elif FEED_WORD_RE.search(t) and len(t) <= 30:
+            amount = float(self.cfg.get("persona.feed_text", 1))
+        else:
+            return 0.0
+        if amount <= 0:
+            return 0.0
+        bowl, ok = self.persona.feed(gid, amount, qq=qq, now=now)
+        if not ok:
+            print(f"  [feed] {nick or qq} 投喂太急（60 秒内已喂过），忽略")
+            return 0.0
+        print(f"  [feed] {nick or qq} 投喂 +{amount:g} 碗 → {bowl:g}/{self.cfg.get('persona.bowl_max', 20)}")
+        return amount
+
+    # ── 主动接话 ─────────────────────────────────────────
+    def should_chatter(self, gid: str, nick: str, text: str, now: float) -> bool:
+        """要不要自己冒出来接一句。四道闸门，任何一道不过就闭嘴。
+
+        顺序是刻意的：先廉价的本地判断（配置关没关、消息够不够长、限流），
+        最后才花那一次模型调用。反过来做，每条消息都要先掏钱再判断。
+        """
+        if not self.cfg.get("chatter.enabled"):
+            return False
+        if not text or len(text) < int(self.cfg.get("chatter.min_len", 6)):
+            return False
+        if not CQ_ANY.sub("", text).strip():      # 纯 CQ 码/纯图，没得接
+            return False
+        ok, why = self.persona.chatter_allowed(gid, now)
+        if not ok:
+            return False
+        chance = float(self.cfg.get("chatter.chance", 0.08) or 0)
+        if chance <= 0 or random.random() > chance:
+            return False
+        print(f"  [chatter] 初筛通过（{chance:.0%}），问一句要不要接")
+        if not self.cfg.get("chatter.judge"):
+            return True
+        return self.judge_chatter(gid, nick, text)
+
+    def judge_chatter(self, gid: str, nick: str, text: str) -> bool:
+        """让模型自己说要不要接。输出只有两个字，成本可以忽略。
+
+        失败一律当「不接」：插话是锦上添花，判断不出来时宁可不说话。
+        """
+        ctx = self.persona.context_text(gid, 8) or "（还没聊起来）"
+        prompt = CHATTER_JUDGE.format(context=ctx, nick=nick, text=(text or "")[:200])
+        try:
+            ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
+                         temperature=0.0, max_tokens=12)
+        except Exception as e:
+            print(f"  [chatter] 判断失败，这次不接：{type(e).__name__}: {e}")
+            return False
+        s = (ans or "").strip()
+        yes = ("不接" not in s) and ("接" in s)
+        print(f"  [chatter] 模型回「{s[:8]}」→ {'接' if yes else '不接'}")
+        return yes
+
+    # ── 群名（用来让角色知道自己在哪）─────────────────────
+    def group_name(self, gid: str) -> str:
+        if gid in self.group_names:
+            return self.group_names[gid]
+        name = ""
+        try:
+            resp = self.api_call("get_group_info", group_id=int(gid))
+            name = str(((resp or {}).get("data") or {}).get("group_name") or "")
+        except Exception:
+            name = ""      # 拿不到就算了，提示词里会写「这个群」
+        self.group_names[gid] = name
+        return name
+
+    # ── 生成并发送（三种来源共用）─────────────────────────
+    def answer(self, gid: str, qq: str, nick_now: str, text: str,
+               mid: str = "", mode: str = "reply", fed: float = 0.0,
+               wrote_mid: str | None = None):
+        """被叫 / 被投喂 / 自己插话 走同一条生成路径。
+
+        投喂和主动都不检索四年历史：投喂那句「#投喂」本身没有检索价值；自己
+        插话靠的是【刚才在聊什么】，那在短期上下文里，不在旧档案里。
+        """
+        who = self.idx.resolve(qq) if qq else None
+        uid = "" if (not qq or qq == str(self.a.self_id)) else ((who or {}).get("uid") or "")
+        nick = ((who or {}).get("nick_last") or "") or nick_now or qq
+        tag = f"{nick}({qq})" if nick and qq else (nick or "群里的人")
+        label = {"reply": "被叫", "feed": "投喂", "chatter": "插话",
+                 "idle": "自己冒泡"}.get(mode, mode)
+        print(f"\n[ask:{label}] {tag}: {(text or '')[:40]}")
+
+        if mode == "reply" and not text:
+            self.reply(gid, "干嘛呀…", mid or None)
+            return
+
+        memory = ""
+        if mode == "reply" and text:
+            mins = float(self.cfg.get("reply.min_score", 0.0) or 0.0)
+            t0 = time.time()
+            rows = self.store.search(text, scope=self.a.scope,
+                                     k=int(self.cfg.get("reply.k", 8)))
+            # 排除刚才写进去的那条提问本身：它和 query 字面几乎一样，必然排第一
+            if wrote_mid:
+                rows = [r for r in rows if r.get("id") != wrote_mid]
+            if mins > 0:
+                rows = [r for r in rows if r.get("score", 0) >= mins]
+            for r in rows:      # 正文开头的 uid 换成昵称，否则模型只看到代号
+                self.relabel(r)
+            memory = M.render_block(rows, budget=int(self.cfg.get("reply.budget", 300)),
+                                    header=BLOCK_HEADER)
+            print(f"  [search] 命中 {len(rows)} 条，{int((time.time() - t0) * 1000)}ms，"
+                  f"{M.est_tokens(memory)} token")
+
+        # idle 是「群里安静很久了」，最后一条就是安静前那句，要保留；
+        # 其余三种情况最后一条就是正在回应的这一句，必须排掉。
+        context = self.persona.context_text(gid, exclude_last=(mode != "idle"))
+        status = self.persona.status_line(gid)
+        group = self.group_name(gid)
+
+        if mode == "feed":
+            user = f"{tag} 投喂了你 {fed:g} 碗白饭。你现在：{status}。"
+        elif mode == "chatter":
+            user = (f"上面是群里刚在聊的。{tag} 刚说：{text}\n"
+                    f"你被这句话吸引，自己冒出来接一句。")
+        elif mode == "idle":
+            user = "群里安静好一会儿了，没人叫你。你自己冒个泡，一句话就行。"
+        else:
+            user = f"{tag} 问你：{text}"
+
+        max_chars = int(self.cfg.get("reply.max_chars", 150))
+        sys_p = system_prompt(max_chars, memory, context, status, group)
+
+        if self.a.dry_run:
+            print("  [dry-run] system ↓\n" + sys_p
+                  + "\n  [dry-run] user ↓\n" + user + "\n  [dry-run] 未调用模型")
+            return
+
+        try:
+            ans = M.chat(
+                [{"role": "system", "content": sys_p},
+                 {"role": "user", "content": user}],
+                self.llm_args,
+                temperature=float(self.cfg.get("reply.temperature", 0.7)),
+                max_tokens=int(self.cfg.get("reply.max_tokens", 800)),
+            )
+        except Exception as e:
+            print(f"  [llm] 调用失败: {type(e).__name__}: {e}")
+            if mode == "reply":
+                self.reply(gid, "脑子卡住了…等下再说。", mid or None)
+            return
+
+        ans_text = clean_reply(ans, max_chars)
+        if not ans_text:
+            print("  [llm] 返回空文本，这次不发")
+            return
+        rid = self.reply(gid, ans_text, mid or None)
+
+        # 吃白饭：说一句扣一碗。扣到 0 也不会拦回复（见 persona.py 顶部说明）
+        self.charge_bowl(gid, fed)
+
+        # 用户那句已经由 handle 进窗口了，这里只补自己的话
+        self.persona.push_ctx(gid, "我", ans_text, time.time(), "bot")
+        if self.safe_record(self.a.self_id, "", ans_text,
+                            time.time(), rid or f"bot-{mid}", "bot"):
+            print("  [live] 这条回答也入库了")
+        self.persona.save()
+
+    def charge_bowl(self, gid: str, fed: float = 0.0) -> float:
+        """回完话结算白饭，返回结算后的余额。
+
+        「被投喂」那一轮不扣碗：投喂刚 +1，回话再 -1，净零等于白喂——
+        这个玩法就废了。挨饿时有人喂，回应本身不该再收一份饭钱。
+
+        注意只免「这一轮」，投喂回应反向入库的那条回答照旧进记忆，
+        不影响别的地方。
+        """
+        if fed > 0:
+            bowl = self.persona.bowl_state(gid)[0]
+            print(f"  [bowl] 投喂 +{fed:g} 那一轮不扣碗｜剩 {bowl:g} 碗")
+            return bowl
+        bowl = self.persona.spend(gid, float(self.cfg.get("persona.per_reply", 1)))
+        print(f"  [bowl] 剩 {bowl:g} 碗")
+        return bowl
+
+    def on_private(self, qq: str, line: str | None, mid: str):
+        """私聊只做设置，不查记忆。
+
+        非管理号一律静默——「无权限时静默」是明确要求，连「私聊只处理命令」
+        这句提示也只给管理号看，否则随便谁私聊试探一下就知道这号是机器人。
+        私聊内容不进记忆库：它不是群聊知识，写进去会污染检索。
+        """
+        if line is None:
+            if self.cfg.is_admin(qq):
+                self.send_private(qq, "私聊只处理设置命令，发 #帮助 看看能做什么。",
+                                  mid or None)
+            return
+        out = self.admin.run(qq, line, private=True)
+        if out:
+            self.send_private(qq, out, mid or None)
+
+
+class Handler(BaseHTTPRequestHandler):
+    bot: Bot = None
+
+    def _read_body(self) -> bytes:
+        """读请求体。
+
+        不能只看 Content-Length：NapCat 的上报端是 Node 写的，有些版本
+        `req.write(body)` 之后不设长度，改用 Transfer-Encoding: chunked。
+        这时候 Content-Length 为空，按老写法就会读到 0 字节、把整条事件
+        悄悄丢掉——既不报错也不打印，最难查的一类。
+        """
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            chunks = []
+            while True:
+                line = self.rfile.readline(65536).strip()
+                if not line:
+                    break
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    self.rfile.readline(65536)      # 吃掉结尾的空行
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)                  # 每块末尾的 CRLF
+            return b"".join(chunks)
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def do_POST(self):
+        raw = self._read_body()
+        # 必须先回包：NapCat 等超时会重推同一条事件
+        self.send_response(204)
+        self.end_headers()
+        if not raw:
+            # 空体也留一行。没有这行，「事件到了但内容是空的」完全查不出来
+            print(f"  [http] POST {self.path} 空体"
+                  f"（CL={self.headers.get('Content-Length')}"
+                  f" TE={self.headers.get('Transfer-Encoding')}）")
+            return
+        try:
+            ev = json.loads(raw.decode("utf-8", "replace"))
+        except Exception as e:
+            print(f"[warn] 事件解析失败: {e}｜原文 {raw[:200]!r}")
+            return
+        def brief(one: dict) -> str:
+            parts = [str(one.get("post_type") or "?")]
+            if one.get("message_type"):
+                parts.append(str(one["message_type"]))
+            for k, tag in (("group_id", "群"), ("user_id", "号"),
+                           ("self_id", "我"), ("sub_type", "子")):
+                if one.get(k) not in (None, ""):
+                    parts.append(f"{tag}{one[k]}")
+            return " ".join(parts)
+
+        def note(one: dict):
+            # 心跳每几秒一条，打出来只会把有用的行淹掉
+            if one.get("post_type") != "meta_event":
+                print(f"  [http] 事件 {brief(one)}")
+
+        if isinstance(ev, list):
+            for one in ev:
+                if isinstance(one, dict):
+                    note(one)
+                    self.bot.submit(one)
+        elif isinstance(ev, dict):
+            note(ev)
+            self.bot.submit(ev)
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"qq_chat alive")
+
+    def log_message(self, *a):
+        pass
+
+
+def read_version() -> str:
+    """读同目录下的 VERSION 文件。
+
+    没有这个文件（比如直接拷了单文件去跑）就返回 unknown，不报错——
+    版本号是用来排障的，不该成为启动的新门槛。
+    """
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return (f.readline() or "").strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def check_tz():
+    """时区自检。
+
+    记录时间用的是 qq_live.TZ（默认 UTC+8，可用 QQ_TZ_OFFSET 改），不依赖容器
+    系统时区——python:slim 镜像里常常没有 tzdata，容器默认还是 UTC。这里只是把
+    两者都打出来，对不上时说明原因，避免以后看到时间戳偏了却找不到为什么。
+    """
+    from qq_live import TZ, TZ_OFFSET_H
+    print(f"[tz] 记录时区 UTC{TZ_OFFSET_H:+.0f}｜本地时间 {datetime.now(TZ):%Y-%m-%d %H:%M:%S}")
+    sys_off = datetime.now().astimezone().utcoffset()
+    sys_h = sys_off.total_seconds() / 3600 if sys_off else 0.0
+    if abs(sys_h - TZ_OFFSET_H) > 0.01:
+        print(f"[note] 系统时区是 UTC{sys_h:+.0f}，与记录时区不同；"
+              f"消息时间仍按 UTC{TZ_OFFSET_H:+.0f} 记录，不受影响。")
+
+
+def _on_term(signum, frame):
+    """把 SIGTERM 转成 KeyboardInterrupt，让 finally 里的收尾逻辑跑得到。
+
+    docker stop / systemctl stop 发的都是 SIGTERM，Python 默认直接终止进程，
+    finally 不执行、开放中的段不会落定。
+    """
+    raise KeyboardInterrupt
+
+
+def simulate(bot: Bot, text: str, private: bool = False):
+    """不走 QQ，本地打一条假事件验证全链路（强制 dry-run，不会真发消息）。
+
+    注意 --simulate 默认不回写记忆库（要写请显式加 --record），
+    免得测试消息混进真实库里。发命令请配 --simulate-qq <管理号>。
+    """
+    bot.boot()
+    gs = bot.cfg.groups()
+    if not private and not gs:
+        print("[warn] 配置里没有生效的群，这条会在群过滤处被拦下。"
+              "先 --private --simulate \"#群 加 群号\" 加一个")
+
+    ev = {
+        "post_type": "message",
+        "message_type": "private" if private else "group",
+        "self_id": bot.a.self_id,
+        "user_id": bot.a.simulate_qq,
+        "message_id": f"sim-{'p' if private else 'g'}",
+        "time": int(time.time()),
+        "sender": {"nickname": "测试者"},
+    }
+    if private:
+        ev["message"] = [{"type": "text", "data": {"text": text}}]
+    else:
+        ev["group_id"] = gs[0] if gs else "0"
+        ev["message"] = [
+            {"type": "at", "data": {"qq": bot.a.self_id}},
+            {"type": "text", "data": {"text": " " + text}},
+        ]
+    bot.handle(ev)
+    if bot.live:
+        bot.live.flush()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="QQ 群 @ 接记忆库")
+    ap.add_argument("--db", default="qq_memory.db")
+    ap.add_argument("--index", help="成员索引库，默认 <db>.members.db")
+    ap.add_argument("--scope", default="group:bt")
+    ap.add_argument("--self-id", default=os.environ.get("QQ_SELF_ID", "2082207556"))
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--napcat-api", default=os.environ.get("NAPCAT_API", "http://127.0.0.1:3000"))
+    ap.add_argument("--token", default=os.environ.get("NAPCAT_TOKEN", ""))
+    ap.add_argument("--base-url", default=None)
+    ap.add_argument("--api-key", default=None)
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--dry-run", action="store_true", help="不调模型、不发消息")
+    ap.add_argument("--simulate", help="本地模拟一次提问后退出")
+    ap.add_argument("--simulate-qq", default="778592609",
+                    help="模拟发言者的 QQ 号（测命令时传管理号）")
+    ap.add_argument("--private", action="store_true", help="配合 --simulate，走私聊路径")
+
+    # ── 设置文件 ──
+    ap.add_argument("--config", default=os.environ.get("QQ_BOT_CONFIG", "bot_config.json"),
+                    help="运行时设置文件；不存在会用下面的参数生成一份")
+    # 下面这些只在「配置文件不存在」时用来生成初始配置。文件已存在则以文件为准：
+    # 两套配置同时生效，是「我明明改了为什么不生效」最常见的来源。
+    ap.add_argument("--admin-qq", default=None,
+                    help="管理号，多个用逗号隔开（仅首次生成配置时用）")
+    ap.add_argument("--group", action="append", help="生效的群号，可多次给（仅首次生成配置时用）")
+    ap.add_argument("--k", type=int, default=None, help="检索条数（仅首次生成配置时用）")
+    ap.add_argument("--budget", type=int, default=None, help="注入 token 预算（仅首次）")
+    ap.add_argument("--min-score", type=float, default=None)
+    ap.add_argument("--cooldown", type=float, default=None, help="同人同群响应间隔秒数")
+    ap.add_argument("--temperature", type=float, default=None)
+    ap.add_argument("--max-tokens", type=int, default=None)
+    ap.add_argument("--max-chars", type=int, default=None, help="回复正文上限")
+    # ── 回写 ──
+    ap.add_argument("--record", action="store_true",
+                    help="dry-run / simulate 下也回写记忆库（默认不写）")
+    ap.add_argument("--no-record", action="store_true",
+                    help="本次运行只读历史（临时覆盖配置，不改文件）")
+    ap.add_argument("--record-at-only", dest="record_all", action="store_false",
+                    default=None, help="只记录 @ 机器人的消息（仅首次生成配置时用）")
+    a = ap.parse_args()
+
+    if not os.path.exists(a.db):
+        print(f"找不到记忆库: {a.db}", file=sys.stderr)
+        return 2
+
+    # 早失败：作用域或库路径不合法时，别等 worker 线程跑起来才炸
+    try:
+        guard_scope(a.scope)
+        guard_db(a.db)
+    except ScopeError as e:
+        print(f"[fatal] {e}", file=sys.stderr)
+        return 2
+
+    # ── 读配置：文件是唯一真源，命令行只用于生成初始文件 ──
+    existed = os.path.exists(a.config)
+    # 管理号可以给多个：--admin-qq 或 QQ_ADMIN 里用逗号隔开
+    _ad_raw = a.admin_qq or os.environ.get("QQ_ADMIN") or ""
+    _ads = [x.strip() for x in _ad_raw.replace("，", ",").split(",") if x.strip()]
+    boot = {
+        "admins": _ads,
+        "groups": a.group or [],
+        "record": {"enabled": not a.no_record},
+        "reply": {},
+        # 接口三项只在「文件不存在」时写进初始文件。留空表示跟随环境变量，
+        # 所以不进文件也不影响老部署（compose 里配着 MEMKIT_* 就照常用）。
+        "llm": {},
+    }
+    for key in ("base_url", "api_key", "model"):
+        v = getattr(a, key, None)
+        if v:
+            boot["llm"][key] = v
+    if a.record_all is not None:
+        boot["record"]["all"] = bool(a.record_all)
+    for key in ("k", "budget", "min_score", "cooldown", "max_chars",
+                "max_tokens", "temperature"):
+        v = getattr(a, key, None)
+        if v is not None:
+            boot["reply"][key] = v
+
+    try:
+        cfg = Config.load(a.config, bootstrap=boot)
+    except ConfigError as e:
+        print(f"[fatal] 配置文件有问题：{e}", file=sys.stderr)
+        return 2
+
+    if cfg.created:
+        print(f"[config] 已生成 {a.config}。之后改设置请改这个文件，"
+              f"或在 QQ 里发 #帮助")
+    elif any(v is not None for v in (
+            a.admin_qq, a.group, a.k, a.budget, a.min_score, a.cooldown,
+            a.max_chars, a.max_tokens, a.temperature, a.record_all,
+            a.base_url, a.api_key, a.model)):
+        print("[config] 配置文件已存在，命令行里的群号/参数被忽略，以文件为准。"
+              "要改请在 QQ 里发 #帮助（接口三项发 #设置 key / #设置 url / #设置 模型）")
+    if existed and a.no_record:
+        print("[config] --no-record 只影响本次运行，没有改动配置文件")
+
+    if a.simulate:
+        a.dry_run = True        # 模拟只验链路，绝不真发消息
+    bot = Bot(a, cfg)
+
+    if a.simulate:
+        print(f"[simulate] {'私聊' if a.private else '群'}｜"
+              f"{a.simulate_qq}｜{a.simulate}")
+        simulate(bot, a.simulate, a.private)
+        return 0
+
+    check_tz()
+
+    worker = threading.Thread(target=bot.worker, daemon=True)
+    worker.start()
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    Handler.bot = bot
+    signal.signal(signal.SIGTERM, _on_term)
+    print(f"[listen] http://{a.host}:{a.port}  ← 把 NapCat 的 HTTP 上报地址指到这里")
+    if a.dry_run:
+        print("[mode] dry-run：只检索，不调模型、不发消息")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[exit] 收到停止信号，收尾中")
+    finally:
+        bot.stop()
+        srv.server_close()
+        # 等 worker 把排队中的消息写完、把开放段落定。
+        # docker stop 默认 10 秒后 SIGKILL，这里留 8 秒给它。
+        worker.join(timeout=8)
+        if bot.live:
+            print(f"[stat] 本次运行 {bot.live.stats()}｜新增 {bot.live.written} 条"
+                  f"｜幂等 {bot.live.dups} 条")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

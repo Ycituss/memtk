@@ -1,0 +1,881 @@
+# 部署与更新手册（Docker + 1Panel，Debian 系 / RHEL 系通用）
+
+这份是**操作的顺序**，照着从上到下敲就行。原理和排错的细节在 `README.md`。
+
+三条原则，先记住，后面所有内容都是它们的展开：
+
+1. **代码和数据分开放。** 代码在 `/opt/qqbot/app`，随时可换；记忆库、配置、角色状态在 `/opt/qqbot/data`，永远不动。
+2. **更新只换 `app/` 里的 `.py`，不碰 compose。** compose 只在「启动参数或目录结构变了」时才改。改动它等于给每次更新多引入一个变量。
+3. **每次更新前自动留快照，起不来自动退回去。** 你不用手动备份代码。
+
+---
+
+## 一、最终目录长什么样
+
+```
+/opt/qqbot/
+├── app/                        ← 代码（bind mount 到容器的 /app）
+│   ├── qq_chat.py  memory.py  persona.py  bot_config.py  bot_admin.py
+│   ├── qq_live.py  qq_import.py  qq_analyze.py  qce_import.py
+│   ├── VERSION                 ← 版本号，更新后靠它确认真的换上了
+│   └── .updated                ← update.sh 留下的时间戳，不参与运行
+├── data/                       ← 数据（bind mount 到容器的 /data）★备份这个
+│   ├── qq_memory.db            记忆库，400 万条，200MB+
+│   ├── qq_memory.db.members.db 成员索引
+│   ├── bot_config.json         群、管理号、接口、角色参数（权限 600）
+│   └── persona_state.json      白饭余额、情绪、最近上下文
+├── napcat/
+│   ├── qq/                     登录态，删了要重新扫码 ★
+│   ├── config/                 OneBot 的 HTTP 服务器/客户端配置
+│   └── cache/qrcode.png        登录二维码落这里
+├── releases/                   ← 代码快照，回滚用，自动保留最近 5 份
+├── backups/                    ← 数据备份，默认留 14 份
+├── docker-compose.yml
+├── update.sh                   更新 / 回滚
+└── backup.sh                   备份数据
+```
+
+`app/` 和 `data/` 是宿主机上的真实目录，容器重建不会丢东西。
+
+---
+
+## 二、前置检查（5 分钟，跳过会踩坑）
+
+SSH 上服务器，逐条跑：
+
+```bash
+# 1. 系统版本（Debian 系、RHEL 系都行，只是装包命令不同）
+cat /etc/os-release | head -3
+
+# 2. docker 在跑没有（1Panel 已装的话这步就过了）
+docker version --format '{{.Server.Version}}'
+systemctl is-active docker
+
+# 3. compose 插件（命令是 docker compose，中间有空格的 V2）
+docker compose version
+
+# 4. 磁盘（记忆库 200MB+，备份要留空间，至少 5G 空闲）
+df -h /opt
+```
+
+> **唯一可能卡住的是 compose 插件。** `docker compose version` 报
+> 「is not a docker command」就是缺它，按系统挑一条：
+>
+> | 系统 | 命令 |
+> |---|---|
+> | Alibaba Cloud Linux / Rocky / CentOS 8+ | `dnf install -y docker-compose-plugin` |
+> | CentOS 7 | `yum install -y docker-compose-plugin` |
+> | Ubuntu / Debian | `apt install -y docker-compose-v2` |
+>
+> 别去装老的 `docker-compose`（Python 版，已废弃，和 V2 的 compose 文件语法有出入）。
+>
+> **脚本不写死包管理器。** `update.sh` / `bootstrap.sh` 用 `pkg_install` 按存在
+> 的命令依次试 `apt-get → dnf → yum → microdnf → apk`，同一份脚本在两种系上都能跑。
+> 1.0.5 起才是这样；更早的版本写死 `apt-get`，在 RHEL 系机器上会直接报
+> `apt-get: command not found`（RHEL 系根本没有这个命令，不是脚本坏了）。
+>
+> Ubuntu 26.04 专属的一个坑：装 docker 时 `apt` 报 `Unsupported distribution`，
+> 因为 Docker 官方源里还没有 26.04 的代号。用系统自带的 `docker.io` 就够
+> （本项目只用 docker 的基础功能）：`apt install -y docker.io docker-compose-v2`。
+> **不要**为此去改系统代号。
+
+端口方面，这套东西**不需要在安全组/防火墙放行任何新端口**：
+
+| 端口 | 用途 | 暴露范围 |
+|---|---|---|
+| 6099 | NapCat WebUI | 只绑 `127.0.0.1`，走 SSH 隧道 |
+| 3000 | NapCat 的 HTTP API | 只在 docker 内网 |
+| 8080 | qqchat 收消息 | 只在 docker 内网，**没有** ports 映射 |
+
+---
+
+## 三、首次部署
+
+### 3.1 本地打包
+
+在 Windows 上，项目根目录（`memtk/`，里面有 `qq_chat.py` 那一层）：
+
+```bash
+python deploy/pack.py
+```
+
+会打印：
+
+```
+版本   1.0.0
+文件   ...\memtk\dist\memtk-1.0.0.tar.gz
+大小   168.3 KB / 26 个文件
+sha256 9f2c...
+```
+
+`dist/` 下会得到 `memtk-1.0.0.tar.gz` 和 `.sha256` 两个文件。
+
+> 包里只放 `.py` 和 `deploy/` 下的脚本，数据库不进包。`pack.py` 顺手做了两件
+> Windows 特有的事：把 `.sh` 的 CRLF 换成 LF（不然服务器上报
+> `bash\r: No such file`），给 `.sh` 补上 755 权限（Windows 没有可执行位）。
+
+### 3.2 传上去
+
+任选一种：
+
+```bash
+# A. 命令行（推荐，能看到进度）
+scp dist/memtk-1.0.0.tar.gz dist/memtk-1.0.0.tar.gz.sha256 root@<服务器>:/tmp/
+
+# B. 1Panel 网页：文件 → /tmp → 上传（两个文件一起传）
+```
+
+### 3.3 一条命令装完
+
+```bash
+ssh root@<服务器>
+# 先只解出 bootstrap.sh 再执行它（脚本本身也就能被后续版本替换）
+mkdir -p /tmp/memtk && tar xzf /tmp/memtk-1.0.0.tar.gz -C /tmp/memtk deploy/bootstrap.sh
+bash /tmp/memtk/deploy/bootstrap.sh /tmp/memtk-1.0.0.tar.gz \
+     --admin 778592609 --group 751244359
+```
+
+`--admin` 填你自己的 QQ 号（**不能填机器人号 2082207556**，那个号发的消息在入口就被
+当成自己过滤掉，命令永远收不到）；多个用逗号隔开：`--admin 111,222`。
+
+脚本会依次：检查 docker → 建目录 → 解包 → 装 `update.sh`/`backup.sh` 到
+`/opt/qqbot` → 写 compose → 生成 `bot_config.json` → 拉镜像 → 起容器 → 等健康检查
+→ 打印下一步。跑完最后是一段「下一步」，照着做。
+
+> **不想用脚本、想在 1Panel 面板里点？** 看第十节，两种方式只能选一种，
+> 不要两边都建——会变成两个 compose 文件抢同一个容器名。
+
+### 3.4 扫码登录
+
+1Panel → 文件 → `/opt/qqbot/napcat/cache/qrcode.png` → 下载到手机 → 手机 QQ 扫。
+
+二维码约 2 分钟过期，过期就重启 napcat 容器再等一张：
+
+```bash
+docker restart qq-napcat && sleep 20 && ls -l /opt/qqbot/napcat/cache/qrcode.png
+```
+
+扫码成功后日志里会有 `[Core] [Login] 登录成功` 之类的话。**登录态存在
+`/opt/qqbot/napcat/qq`**，以后重启不用再扫；这个目录删了就得重扫。
+
+### 3.5 配 OneBot 通路（最容易错的一步）
+
+两头都要配。
+
+```bash
+# 本机开隧道（另开一个终端，别关）
+ssh -L 6099:127.0.0.1:6099 root@<服务器>
+```
+
+浏览器开 `http://127.0.0.1:6099/webui`，token 在这里拿：
+
+```bash
+docker logs qq-napcat 2>&1 | grep -i "WebUi Token"
+```
+
+进「网络配置」，各建一个：
+
+| 类型 | 字段 | 值 | 为什么 |
+|---|---|---|---|
+| **HTTP 服务器** | Host | `0.0.0.0` | 填 `127.0.0.1` 的话 qqchat 容器连不进来 |
+| | Port | `3000` | 和 compose 里 `--napcat-api http://napcat:3000` 对应 |
+| | Token | 留空 | 只在 docker 内网通信，没暴露到宿主机 |
+| **HTTP 客户端** | URL | `http://qqchat:8080/` | 用 compose 的**服务名**，不要写 `127.0.0.1` |
+| | 消息格式 | `Array` | 代码按数组格式解析 |
+| | 启用 | 是 | |
+
+### 3.6 填 API key
+
+二选一（推荐第一种，改完立刻生效、文件权限自动收紧）：
+
+```text
+私聊机器人发：  #设置 key sk-xxxxxxxx
+```
+
+或者直接改 `/opt/qqbot/data/bot_config.json` 的 `llm.api_key`（改完 2 秒内自动生效，
+不用重启）。也可以顺手把 `llm.model` 填上，比如换第三方端点：
+
+```json
+"llm": {
+  "base_url": "https://api.deepseek.com/v1",
+  "model": "deepseek-flash",
+  "api_key": "sk-xxxxxxxx"
+}
+```
+
+三项留空 = 跟随环境变量 `MEMKIT_*`，环境变量也没有 = 代码内置默认
+（`deepseek` + `deepseek-flash`）。**优先级：配置文件 > 环境变量 > 内置默认。**
+
+### 3.7 验收
+
+```bash
+docker logs --tail 20 qq-chat
+```
+
+应该看到（顺序可能略有不同）：
+
+```
+[ver] memtk 1.0.0
+[tz] 记录时区 UTC+8｜本地时间 2026-11-25 12:00:00
+[ready] 记忆库 /data/qq_memory.db｜成员 482 个｜scope=group:bt
+[config] 群 751244359｜管理号 778592609｜记录 开（全部）
+[llm] 接口 https://api.deepseek.com/v1（配置文件）｜模型 deepseek-flash（配置文件）｜key sk-…abcd（配置文件）
+[live] 机器人身份 2082207556 → uid xxx（昵称）
+[listen] http://0.0.0.0:8080
+```
+
+三行必须对得上，不对就别往下走：
+
+| 行 | 要确认的 |
+|---|---|
+| `[ver]` | 和你打的包版本一致 |
+| `[config] 群/管理号` | 是你填的，不是占位值 `10000001` |
+| `[llm] key` | 不是空的，括号里是「配置文件」而不是「默认」 |
+
+然后群里 @机器人 说句话，能回就通了。
+
+---
+
+## 四、日常改配置（不重启、不动代码）
+
+三个入口，改哪个都行，效果一样——因为容器里只有一个配置对象，文件一变就热加载：
+
+| 入口 | 适合改 | 生效 |
+|---|---|---|
+| QQ 里发命令（`#帮助`） | 群、管理号、字数、温度、key、开关 | 立刻 |
+| 1Panel 文件编辑 `bot_config.json` | 一次改多项、改错了直接看原文 | 2 秒内 |
+| 命令行 `docker exec` | 不建议，没必要 | — |
+
+几条实操要点：
+
+- 改错了不用怕：`save()` 在写盘**之前**会留一个 `bot_config.json.bak`，正好是上一个正确版本，`cp` 回去就行。
+- `#设置 key` **只能在私聊**里发（群里发等于把 key 贴墙上）。
+- 管理号列表支持一行多个：`#管理 111 222 333`。
+- 删管理号删到最后一个会被拒绝——防的是「远程把自己锁在门外，只能上服务器改文件」。
+- 字数改了但回复还是被截断？那多半是 `max_tokens` 不够。`#设置 字数 150` 时如果
+  `字数×1.2 > max_tokens`，机器人会当场提醒你该改哪个。
+- **冒泡的免打扰时段**默认 `0-9` 点（`chatter.idle_quiet_from` / `idle_quiet_to`），
+  这个钟点群里本来没人，冒一句只会在别人锁屏上弹通知。改起止：
+  `#设置 静音起 23` / `#设置 静音止 7`；起 > 止表示跨零点；两项设成一样等于不设。
+  只作用于冒泡，不拦插话（插话是有人说的话引起的，那不算「无缘无故开口」）。
+  注意冒泡总开关 `#设置 冒泡 30` 不打开的话，免打扰无从谈起（默认就是关的）。
+
+---
+
+## 五、更新（以后 90% 的操作都是这一节）
+
+### 5.1 三步走
+
+> **先确认 `update.sh` 在不在。** 它是 `deploy/` 里的文件，`bootstrap.sh` 会替你装到
+> `/opt/qqbot/`；但**手动部署（附录 A）那套没跑 bootstrap，服务器上就没有这个脚本**，
+> 直接敲 `bash /opt/qqbot/update.sh` 只会得到 `No such file or directory`。
+>
+> ```bash
+> ls -l /opt/qqbot/update.sh          # 没有就往下走
+> mkdir -p /tmp/u && tar xzf /tmp/memtk-1.0.10.tar.gz -C /tmp/u deploy/update.sh deploy/backup.sh
+> install -m 755 /tmp/u/deploy/update.sh /opt/qqbot/update.sh
+> install -m 755 /tmp/u/deploy/backup.sh /opt/qqbot/backup.sh
+> ```
+>
+> 只装一次。1.0.4 起脚本会自动从运行中的 `qq-chat` 容器读出编排文件的实际位置
+> （1Panel 那份在 `/opt/1panel/docker/compose/qqbot/docker-compose.yml`），
+> 不用你改路径；探测不到时用 `QQBOT_COMPOSE=... bash /opt/qqbot/update.sh ...` 指定。
+
+```bash
+# ① 本地：改完代码，改版本号，打包
+#    只改小功能 → 1.0.1；加了一段逻辑 → 1.1.0
+echo 1.0.1 > VERSION          # Windows 下用编辑器改 VERSION 文件也行
+python deploy/pack.py
+
+# ② 传上去
+scp dist/memtk-1.0.1.tar.gz dist/memtk-1.0.1.tar.gz.sha256 root@<服务器>:/tmp/
+
+# ③ 服务器：一条命令
+bash /opt/qqbot/update.sh /tmp/memtk-1.0.1.tar.gz
+```
+
+成功时是这样：
+
+```
+[update] 校验 sha256
+[update] 当前代码快照 → releases/code-20261125-1215.tar.gz（版本 1.0.0）
+[update] 语法检查
+  9 个 .py 文件全部通过
+[update] 同步代码 1.0.0 → 1.0.1
+[update] 重建容器
+[ok] 更新完成：1.0.0 → 1.0.1
+```
+
+失败时会自己退回去，并且不会留下半新半旧的状态：
+
+```
+[warn] 启动自检失败，自动回滚
+    Traceback ...
+[ok] 已回滚并恢复正常，当前版本 1.0.0
+[fail] 本次更新已撤销，服务在 1.0.0 上继续跑。
+```
+
+### 5.2 它内部做了什么（为什么这样设计）
+
+| 步骤 | 做了什么 | 为什么 |
+|---|---|---|
+| 1 | 校验 `.sha256` | 传一半的包解开后是「少几个文件」，报错会指向莫名其妙的 ImportError |
+| 2 | 快照当前代码到 `releases/` | 回滚的原料。只快照代码，几百 KB，不用心疼 |
+| 3 | 解到 `releases/stage-*` 做 `ast` 语法检查 | 语法错误在**换文件之前**就拦住，服务器一个字节都没动 |
+| 4 | `rsync -a --delete` 同步进 `app/` | `--delete` 保证改名/删掉的文件不会残留（残留的 py 会被 import，是最阴的一类 bug） |
+| 5 | `up -d --force-recreate qqchat` | **必须重建**：代码目录是 bind mount，普通 `restart` 不会重新解析挂载源 |
+| 6 | 轮询 `127.0.0.1:8080` 40 秒 | 真正的「能干活」检查，比 `docker ps` 看着 Running 靠谱 |
+| 7 | 失败 → 从快照 rsync 回去 → 再重建 | 自动兜底，夜里更新不用守着 |
+
+几个刻意的选择：
+
+- **不用 `git pull`。** 这个项目带着配置和 200MB 记忆库，不适合推公开仓库；而且服务器上没装 git 的话又是一条新依赖。
+- **不删目录重解压。** 删掉 `app/` 再建，容器挂的还是旧 inode，必须连带重建容器，失败面比 rsync 大得多。
+- **不重启 napcat。** `--no-deps` 就是为了这个，否则每次更新都掉一次线、重连一次。
+- **`deploy/` 不进 `app/`。** 脚本和 compose 住 `/opt/qqbot`，`app/` 里只留能跑的代码，`rsync --delete` 才不会把脚本扫掉。
+
+### 5.3 版本号规则
+
+| 改动 | 版本号 | 例子 |
+|---|---|---|
+| 改提示词、改文案、修 bug | `1.0.1 → 1.0.2` | 第三位 +1 |
+| 加功能、改行为 | `1.0.2 → 1.1.0` | 第二位 +1 |
+| 改了 compose / 目录结构 / 依赖 | `1.1.0 → 2.0.0` | 第一位 +1，**并且要读 5.5** |
+
+版本号会打在日志第一行 `[ver] memtk x.y.z`，更新脚本也会核对
+「日志里的版本」和「包里的版本」是否一致——不一致说明挂载指错了地方。
+
+**1.0.8 起脚本自己找对目录。** 代码目录不再死认 `/opt/qqbot/app`，而是问 docker
+要 `qq-chat` 容器的 `/app` 挂载源，写进去的永远是容器真正读的那份。1Panel「编排」
+生成的 compose 常用相对路径（`./app:/app`），解析出来是
+`/opt/1panel/docker/compose/<项目>/app`——和 `/opt/qqbot/app` 是两个目录。之前脚本
+按后者更新，结果是「语法检查通过、容器重建成功、日志干净」，只有版本号不动，
+收尾打一句「更新完成 1.0.5 → 1.0.5」，很难看出根因。
+
+现在遇到这种情况会先警告：
+
+```
+[warn] 代码目录按容器实际挂载取：/opt/1panel/docker/compose/qqbot/app
+[warn] （/opt/qqbot/app 不是容器读的那份，写进去等于没更新）
+```
+
+想强制指到某处用 `QQBOT_APP=/path bash update.sh <包>`。确认容器实际挂载：
+
+```bash
+docker inspect -f '{{range .Mounts}}{{.Source}} => {{.Destination}}{{"\n"}}{{end}}' qq-chat
+```
+
+同样的坑在数据目录上也存在：`/data` 挂在哪，`bot_config.json` 就在哪。脚本会顺带
+打一行提示，改配置前先看那行，别改到一个容器不读的文件上。
+
+**「同步成功但版本号不动」的第二种原因（1.0.9 修）。** rsync 默认用「大小 + mtime」
+快速判断文件变没变。`pack.py` 早期把包里所有文件的 mtime 固定成 0，而 `VERSION`
+从 `1.0.5` 改成 `1.0.8` 字节数一模一样（都是 5 字节），于是 rsync 认定「没改」直接
+跳过：代码同步了、容器重建了、日志干净，只有版本号原地不动。现在两头都堵上了——
+`pack.py` 写构建时刻，`update.sh` 用 `rsync --checksum` 按内容比对。
+
+同一件事对 Python 也有影响：`.pyc` 的失效判断看「源文件 mtime + 大小」，恒定 mtime
+会让容器继续加载旧字节码，表现是「文件是新的、跑的是旧的」。所以脚本同步完会删掉
+`app/__pycache__` 让它重编。
+
+### 5.4 只想临时改一行（不走打包）
+
+代码是 bind mount，直接改文件就生效：
+
+```bash
+# 1Panel 文件管理 或 vim 改 /opt/qqbot/app/xxx.py
+vim /opt/qqbot/app/qq_chat.py
+docker restart qq-chat
+```
+
+**但记住：下次 `update.sh` 会把它覆盖掉。** 这个通道只适合「线上救火」，
+改完当天要把同样的改动回到本地项目里，否则下次更新就白改了。
+
+### 5.5 更新了 compose 怎么办（2.0.0 那类）
+
+compose 改动不能靠 `update.sh`（它只管 `app/`）。流程是多一步：
+
+```bash
+# 包里已经带了新的 deploy/docker-compose.yml
+bash /opt/qqbot/update.sh /tmp/memtk-2.0.0.tar.gz   # 先换代码
+diff /opt/qqbot/docker-compose.yml /tmp/memtk/deploy/docker-compose.yml   # 看清楚差什么
+cp /opt/qqbot/docker-compose.yml /opt/qqbot/docker-compose.yml.bak
+cp /tmp/memtk/deploy/docker-compose.yml /opt/qqbot/docker-compose.yml
+docker compose -f /opt/qqbot/docker-compose.yml up -d --force-recreate qqchat
+```
+
+> `cp` 之前一定要 `diff` 一眼。compose 里可能有你手改过的群号、路径，
+> 直接覆盖会把它们冲掉。
+
+---
+
+## 六、回滚
+
+```bash
+bash /opt/qqbot/update.sh --list        # 看有哪些快照
+bash /opt/qqbot/update.sh --rollback    # 退回最近一次更新之前
+bash /opt/qqbot/update.sh --rollback 20261125-1215   # 退回指定快照
+```
+
+`--list` 的输出：
+
+```
+时间戳                 版本       大小
+20261125-1215          1.0.0      176K
+20261124-0930          0.9.3      172K
+```
+
+回滚只换代码，**不动数据**。所以如果新版本改过数据库结构（目前没有，
+记忆库 schema 是稳定的），回滚后要留意日志有没有报错。
+
+如果连容器都起不来了、脚本也跑不动，最后手段是手动铺一遍：
+
+```bash
+tar xzf /opt/qqbot/releases/code-20261125-1215.tar.gz -C /opt/qqbot/app
+docker compose -f /opt/qqbot/docker-compose.yml up -d --force-recreate qqchat
+```
+
+---
+
+## 七、备份与恢复
+
+### 7.1 手动备份
+
+```bash
+bash /opt/qqbot/backup.sh
+```
+
+产物：`/opt/qqbot/backups/data-20261125-0300.tar.gz`，里面是
+
+```
+.bk-20261125-0300/qq_memory.db          在线一致性备份
+.bk-20261125-0300/qq_memory.db.members.db
+bot_config.json                         含 key，注意别乱传
+persona_state.json
+_meta/VERSION  _meta/README.txt
+```
+
+默认保留最近 14 份。
+
+> 为什么不是直接 `cp` 那个 `.db`：SQLite 在写事务中途被复制，可能拿到半个
+> 事务。脚本是在容器里用 `sqlite3` 的在线备份 API 读的，拷出来的库能直接打开。
+
+### 7.2 挂到 1Panel 计划任务
+
+1Panel → 计划任务 → 创建：
+
+| 项 | 填 |
+|---|---|
+| 任务类型 | 脚本任务 |
+| 名称 | memtk 数据备份 |
+| 执行周期 | 每天 03:00 |
+| 脚本内容 | `bash /opt/qqbot/backup.sh` |
+
+（建议顺手把备份目录同步到对象存储/另一块盘。1Panel 的「备份账号」能做这个。）
+
+### 7.3 恢复
+
+```bash
+# 1. 停机器人（只停 qqchat，napcat 可以留着）
+docker stop qq-chat
+
+# 2. 解开备份
+cd /opt/qqbot/backups
+tar xzf data-20261125-0300.tar.gz
+mv data/qq_memory.db /opt/qqbot/data/qq_memory.db.bad    # 先改名，别删
+mv data/qq_memory.db.members.db /opt/qqbot/data/qq_memory.db.members.db.bad
+cp .bk-20261125-0300/*.db /opt/qqbot/data/
+cp .bk-20261125-0300/bot_config.json /opt/qqbot/data/     # key 丢了才需要这个
+cp .bk-20261125-0300/persona_state.json /opt/qqbot/data/  # 白饭余额回到那时候
+chown -R root:root /opt/qqbot/data
+
+# 3. 起回来
+docker start qq-chat
+docker logs --tail 20 qq-chat
+```
+
+`bot_config.json` 里 `admins` 填错了导致没人能管，也是这条路径——把正确版本的
+`bot_config.json` 拷贝回去，2 秒内热加载生效，连重启都不用。
+
+---
+
+## 八、1Panel 里的几个注意点
+
+**1. 编排只用一个来源。** 你有两条路：
+
+| 方式 | 操作 | 适合 |
+|---|---|---|
+| **A. 命令行（推荐）** | `bootstrap.sh` 建好，面板只用来**看**容器和日志 | 更新全靠脚本，路径固定，最省心 |
+| **B. 面板编排** | 面板「容器 → 编排 → 创建」，粘贴 `deploy/docker-compose.yml` | 想在网页里点 |
+
+选 B 的话：面板会把它复制到 1Panel 自己的 compose 目录
+（`/opt/1panel/docker/compose/<项目>/docker-compose.yml`）。**更新仍然用命令行
+`update.sh`**，1.0.4 起它会从容器标签里读出这份文件的真实路径，并把项目名
+（`-p`）一并锁死——项目名一变网络名就从 `qqbot_qqbot` 变成别的，napcat 立刻
+解析不到 qqchat，表现是「容器都活着但消息进不来」。
+唯一要保证的是两处 compose 内容一致；最省事的仍是选 A，然后面板那边什么都别建，
+容器列表里照样能看到这两个容器（1Panel 列的是 docker 里的容器，不管是谁创建的）。
+
+**2. 日志看哪里。** 面板「容器 → qq-chat → 日志」和 `docker logs -f qq-chat` 是同一份。
+compose 里已经限制成 `10m × 3` 个文件，不会撑爆磁盘。
+
+**3. 不要用面板的「重建」按钮代替更新。** 它只重建容器，不会换代码。反过来，
+`update.sh` 已经包含重建，也不用你手动点。
+
+**4. 面板自身升级不影响这套东西。** 两个容器是 `restart: unless-stopped`，docker
+守护进程重启后自己就起来了。升级 1Panel 前不用停机器人。
+
+**5. 系统大版本升级前先备份。** `bash /opt/qqbot/backup.sh`，
+然后把 `/opt/qqbot` 整个目录（不含 `backups`）复制一份到别的地方，
+尤其是 `data/`（记忆库重建不了）和 `napcat/qq`（登录态，丢了要重扫码）。
+
+---
+
+## 九、排错速查
+
+| 现象 | 大概率原因 | 怎么办 |
+|---|---|---|
+| `update.sh` 报 `apt-get: command not found` | 机器是 RHEL 系（Alibaba Cloud Linux / CentOS / Rocky），没有 apt | 1.0.5 起脚本会自己认包管理器；旧脚本先手动 `dnf install -y rsync`（CentOS 7 用 `yum`）再重跑 |
+| `update.sh` 报「找不到编排文件」 | compose 在 1Panel 自己的目录，且容器没在跑（探测不到） | `QQBOT_COMPOSE=/opt/1panel/docker/compose/qqbot/docker-compose.yml bash /opt/qqbot/update.sh ...` |
+| `update.sh: No such file or directory` | 手动部署路线没跑 bootstrap，运维脚本没装上 | 从包里取：见 5.1 开头 |
+| 容器起来又退出 | 代码语法错误（`update.sh` 会拦住，手改文件则不会） | `docker logs qq-chat` 第一段 Traceback |
+| 日志停在 `[llm] 没有可用的 key` | key 没配 | 私聊 `#设置 key sk-xxx` |
+| 日志 `[config] 没设生效的群` | `groups` 空 | `#群 加 群号` |
+| 日志 `[config] 管理号里有机器人自己的号` | admins 填成了 2082207556 | 换成你自己的号 |
+| 发命令没反应 | 私聊发的是「#帮助」但管理号没设；或群里没 @ | 先确认 `[config]` 那行 |
+| 群里有消息但机器人不回 | NapCat 的 HTTP 客户端没配 / URL 写成 127.0.0.1 | 改成 `http://qqchat:8080/` |
+| 能收消息但发不出去 | NapCat 的 HTTP 服务器 Host 不是 `0.0.0.0` | 改 |
+| WebUI 打不开 | 没开隧道，或 6099 端口被占 | `ssh -L 6099:127.0.0.1:6099 ...` |
+| `bash\r: No such file or directory` | 脚本被 Windows 编辑器存成 CRLF | `sed -i 's/\r$//' /opt/qqbot/*.sh` |
+| 回复被截成半句 | `max_tokens` 不够，或被 thinking 抢了 | `#设置 字数 150`，并确认 `MEMKIT_THINKING=disabled` |
+| 更新后版本号没变 | ① 挂载指到了别的目录（1Panel 编排常用 `./app:/app`）② rsync 按「大小+mtime」跳过了同长度文件 | ① 1.0.8 起脚本自动以容器的 `/app` 挂载源为准 ② 1.0.9 起 `pack.py` 写真实 mtime + `rsync --checksum`。旧脚本手动 `rsync -ac` 或 `cp` 覆盖 |
+| 日志 `[ver]` 和包里的版本一致，但新功能没生效 | 改了 `.py` 但没 `--force-recreate`（`restart` 不重解析 bind mount） | `update.sh` 会强制重建；手动的要 `docker compose up -d --no-deps --force-recreate qqchat` |
+| `update.sh` 报 sha256 对不上 | 传输中断 | 重传，两个文件一起传 |
+| 记忆库起不来，日志提 FTS5 | 用了 alpine 镜像 | 镜像必须是 `python:3.11-slim-bookworm` |
+
+---
+
+## 十、命令卡片
+
+```bash
+# ── 更新 ──────────────────────────────────────────
+bash /opt/qqbot/update.sh /tmp/memtk-1.0.1.tar.gz   # 更新
+bash /opt/qqbot/update.sh --list                    # 历史快照
+bash /opt/qqbot/update.sh --rollback                # 退回上一版
+
+# ── 数据 ──────────────────────────────────────────
+bash /opt/qqbot/backup.sh                           # 备份一次
+du -sh /opt/qqbot/data /opt/qqbot/backups           # 看占用
+
+# ── 日常 ──────────────────────────────────────────
+docker logs -f --tail 50 qq-chat                    # 跟日志
+docker restart qq-chat                              # 重启机器人（不动 napcat）
+docker compose -f /opt/qqbot/docker-compose.yml ps   # 看两个容器状态
+cat /opt/qqbot/data/bot_config.json                 # 看当前配置
+cat /opt/qqbot/app/VERSION                          # 看代码版本
+
+# ── 登录 ──────────────────────────────────────────
+ls -l /opt/qqbot/napcat/cache/qrcode.png            # 二维码
+docker logs qq-napcat 2>&1 | grep -i "WebUi Token"  # WebUI token
+
+# ── 打包（本地 Windows）───────────────────────────
+python deploy/pack.py
+python deploy/pack.py --version 1.0.1 --note "改白饭衰减"
+```
+
+---
+
+## 附录 A：全手动部署（1Panel 容器管理，不用任何脚本）
+
+适合「就想在面板里点，代码自己拖上去」的用法。和前面脚本方式是**等价**的，
+区别只是文件谁放、容器谁建。两条路别混用（混用会出现两份 compose 抢容器名）。
+
+### A.1 先建目录（终端一条命令更快，文件管理里点太碎）
+
+```bash
+mkdir -p /opt/qqbot/{app,data,napcat/qq,napcat/config,napcat/cache}
+chmod 755 /opt/qqbot /opt/qqbot/app /opt/qqbot/data /opt/qqbot/napcat
+```
+
+### A.2 文件放哪（对着这张表拖）
+
+本地项目根目录就是有 `qq_chat.py` 的那一层。
+
+| 本地文件 | 服务器路径 | 必需 | 说明 |
+|---|---|---|---|
+| `qq_chat.py` | `/opt/qqbot/app/` | ✅ | 主程序 |
+| `memory.py` | `/opt/qqbot/app/` | ✅ | 记忆库读写 |
+| `persona.py` | `/opt/qqbot/app/` | ✅ | 白饭 / 情绪 / 上下文 |
+| `bot_config.py` | `/opt/qqbot/app/` | ✅ | 配置层 |
+| `bot_admin.py` | `/opt/qqbot/app/` | ✅ | 命令层 |
+| `qq_live.py` | `/opt/qqbot/app/` | ✅ | 新消息回写 |
+| `qq_import.py` | `/opt/qqbot/app/` | ✅ | `qq_live` 依赖它，**不能省** |
+| `qq_analyze.py` | `/opt/qqbot/app/` | ✅ | `qq_import` 依赖它，**不能省** |
+| `VERSION` | `/opt/qqbot/app/VERSION` | ✅ | 日志第一行 `[ver]`，用来确认版本 |
+| `qce_import.py` | `/opt/qqbot/app/` | ⭕ | QCE 历史导入工具，跑着不用它 |
+| `deploy/docker-compose.yml` | 不用上传，内容**粘贴进面板编排**（见 A.5） | ✅ | 想以后用脚本方式，才需要放到 `/opt/qqbot/docker-compose.yml` |
+| `deploy/bot_config.example.json` | `/opt/qqbot/data/bot_config.json` | ✅ | **要改名**，再去改 admins/groups/llm |
+| `qq_memory.db` | `/opt/qqbot/data/qq_memory.db` | ✅ | 217MB，建议压缩后传 |
+| `qq_memory.db.members.db` | `/opt/qqbot/data/qq_memory.db.members.db` | ✅ | 文件名必须一字不差 |
+| `qq_memory.db.bak_qce`、`*.members.db.bak_qce` | — | ❌ | 本地备份，传上去白占 180MB |
+| `persona_state.json` | — | ❌ | 首次启动自动生成 |
+| `deploy/pack.py`、`update.sh`、`backup.sh`、`README.md` | — | ❌ | 走脚本方式才需要 |
+| `dist/`、`__pycache__/` | — | ❌ | 打包产物 |
+
+> 记忆库上传：217MB 直接拖会很慢，文本型 db 压缩率很高。
+> ```bash
+> # 本地
+> tar czf db.tar.gz qq_memory.db qq_memory.db.members.db
+> # 传上去之后
+> cd /opt/qqbot/data && tar xzf /tmp/db.tar.gz && rm /tmp/db.tar.gz
+> ```
+> **如果服务器上已经有一份能用的库，就别覆盖它**——旧库里有近期的新消息。
+
+传完设一下权限（`bot_config.json` 里有 API key）：
+
+```bash
+chown -R root:root /opt/qqbot
+chmod 600 /opt/qqbot/data/bot_config.json
+```
+
+### A.3 改配置（传完第一件事）
+
+编辑 `/opt/qqbot/data/bot_config.json`，三处必改：
+
+```json
+{
+  "admins": ["你自己的QQ号"],        // 不能填机器人号 2082207556
+  "groups": ["751244359"],           // 会说话：回复 + 记录
+  "listen_only": [],                 // 只听群：只记录，绝不发言
+  "llm": {
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "deepseek-flash",
+    "api_key": "sk-xxxxxxxx"        // 先填好，省得起来之后再去私聊设置
+  }
+}
+```
+
+**两类群的区别**：`groups` 里的群会回复、会主动接话、能发管理命令；`listen_only`
+里的群**只往记忆库里记消息，一个字都不说**——不回复、不插话、不认命令，连投喂
+也不生效。适合「想攒语料但不想让它在里头发言」的工作群、大群。同一个群两处都写时
+按 `groups` 算（会被自动从 `listen_only` 里剔掉）。
+
+加群不用改文件，群里发命令就行：`#群 加 群号`（会说话）、`#群 听 加 群号`（只听）、
+`#群` 看两类清单。
+
+`llm` 三项也可以留空，起来后在私聊发 `#设置 key sk-xxx`（会写回这个文件，权限自动 600）。
+
+### A.4 先解决 napcat 镜像（2026-11 上游删库）
+
+**原来的 `mlikiowa/napcat-docker` 已经不存在了**，`docker pull` 会 404 / 422，
+换任何加速源都一样——加速源拉的是 Docker Hub 上同一个已被删除的仓库。
+
+时间线（可复核）：
+
+| 时间 | 发生了什么 |
+|---|---|
+| 2026-11-12 | GitHub `NapNeko/NapCatQQ` 删掉全部 release 与代码，仓库只剩一行 `Ending`；文档站 `napneko.github.io` 一并 404 |
+| 2026-11-16 | Docker Hub 上 `mlikiowa/napcat-docker`、`napcat-framework-docker`、`napcat-appimage`、`napcat-node` 四个仓库接口返回 404，用户还在但仓库列表清空 |
+
+社区留档仓库 `XingYunStar/NapCatQQ` 保留了 v4.15.0 – v4.18.42 的源码、release，
+以及**可以直接 `docker load` 的镜像 tar**。当前做法：
+
+```bash
+cd /opt/qqbot
+# 1. 按架构选文件（x86 服务器用 amd64，ARM 用 arm64）
+uname -m     # x86_64 → amd64；aarch64 → arm64
+
+# 2. 下载 tar 和官方给的校验文件
+curl -fLO https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/napcat-docker-v4.18.42-amd64.tar
+curl -fLO https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/napcat-docker-v4.18.42-amd64.tar.sha256
+
+# 3. 校验（这个仓库谁都能改文件，不校验就别 load）
+sha256sum -c napcat-docker-v4.18.42-amd64.tar.sha256
+
+# 4. 导入
+docker load -i napcat-docker-v4.18.42-amd64.tar
+
+# 5. 看导入后的实际名字，compose 里的 image 要跟它一字不差
+docker images | grep -i napcat
+```
+
+第 5 步输出形如（导出时一般保留原仓库名）：
+
+```
+mlikiowa/napcat-docker   v4.18.42   xxxxx   2 分钟前   210MB
+```
+
+如果显示的是 `<none>`（没有 tag），给它补一个名字再往下走：
+
+```bash
+docker tag <IMAGE_ID> napcat-docker:v4.18.42     # 然后 compose 里就填这个名字
+```
+
+> 也可以走面板：容器 → 镜像 → 导入，选那个 tar 上传。200MB 的包走网页容易超时，
+> 超时了就用上面的命令行 `docker load`。
+
+**compose 里必须同时做两件事**：`image` 填上面这个 `REPOSITORY:TAG`（标签是
+`v4.18.42`，不是 `latest`），并加 `pull_policy: never`——不然 compose 还会去
+Docker Hub 拉这个已删除的仓库，然后失败，哪怕本地明明有镜像。
+
+> 几个风险，动手前知道一下：
+>
+> 1. 这是**社区留档**，不归官方管，任何人都能替换文件，所以第 3 步的校验别省。
+> 2. 上游已停止维护。
+> 3. 替代方案现状（2026-11-25 核实）：
+>    - **SnowCat（雪猫）**：Windows 专用。靠 `winmm.dll` 注入官方 Windows QQ 9.9.37 主进程，
+>      工具链全是 PowerShell（`snowcat-qq-unpack.ps1`、`snowcat-run.ps1`）+ `QQ_9.9.37_x64.exe`。
+>      **没有 Linux 支持、没有 Docker 镜像、没有服务器部署方案**——Ubuntu 上用不了。
+>      它的优势（V8 通道不吃二进制偏移、抗 QQ 升级）只对「Windows 本机跑 QQ」有意义。
+>    - **Lagrange**：Linux/Docker 可用，但提供 OneBot 11 的那一支 `Lagrange.OneBot`
+>      已于 2025-10-10 归档、停止积极维护；主线转成 `Lagrange.Milky`（Milky 协议，
+>      不是 OneBot 11）。想用它得改 `qq_chat.py` 的对接层（事件结构、动作名全不一样），
+>      还要额外配签名服务（`SignServerUrl`）。
+>    - 结论：**留档 NapCat 是当前唯一「Linux Docker + OneBot 11 + 业务代码零改动」的组合**，
+>      不是退而求其次。
+>
+> 4. 一个反直觉的好处：NapCat-Docker 镜像在**构建时**就把 Linux QQ 装进容器（Dockerfile 里
+>    下载安装），容器不会自己升级 QQ。所以「QQ 自动升级打穿兼容层」这个风险主要落在
+>    **Windows 用官方 QQ** 的方案上；容器方案的 QQ 版本是冻结的，反而更稳。
+>    剩下的风险变成「QQ 服务端风控 / 强制新版」，不可控，但不是日常事件。
+>
+> **什么时候必须换协议端**：扫码或登录反复失败，且换 v4.18.19 / v4.15.0 的镜像也不行。
+> 到那时再评估 Lagrange Milky（要改对接层），或者把协议端挪到一台 Windows 机器上跑 SnowCat。
+> `qq_chat.py` 只依赖 OneBot v11 的 HTTP 上报和 `send_group_msg`，对接层是唯一要改的地方。
+
+### A.5 在 1Panel 里建容器
+
+> **这一步不需要「构建镜像」。** 两个镜像都是拿来即用的：napcat 用上面 `docker load`
+> 进来的那个，`python:3.11-slim-bookworm` 负责跑代码。本项目没有 Dockerfile、
+> 没有 pip 依赖、只用标准库——代码是**挂载**进容器的（`/opt/qqbot/app:/app`），
+> 所以改完 `.py` 只要重启容器，没有任何构建步骤。
+> 面板里的「构建镜像」按钮留着别点，点了只会得到一个空镜像。
+
+**推荐：用「编排」一次建两个。** 打开 容器 → 编排 → 创建编排，
+名称填 `qqbot`，把下面这段整体粘进去（这是 `deploy/docker-compose.yml` 去掉注释的精简版）：
+
+```yaml
+services:
+  napcat:
+    image: mlikiowa/napcat-docker:v4.18.42
+    pull_policy: never
+    container_name: qq-napcat
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      NAPCAT_UID: "0"
+      NAPCAT_GID: "0"
+    volumes:
+      - /opt/qqbot/napcat/qq:/app/.config/QQ
+      - /opt/qqbot/napcat/config:/app/napcat/config
+      - /opt/qqbot/napcat/cache:/app/napcat/cache
+    ports:
+      - "127.0.0.1:6099:6099"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks: [qqbot]
+
+  qqchat:
+    image: python:3.11-slim-bookworm
+    container_name: qq-chat
+    restart: unless-stopped
+    depends_on: [napcat]
+    working_dir: /app
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: "1"
+      QQ_TZ_OFFSET: "8"
+      MEMKIT_THINKING: "disabled"
+    volumes:
+      - /opt/qqbot/app:/app
+      - /opt/qqbot/data:/data
+    command: ["python", "qq_chat.py",
+              "--db", "/data/qq_memory.db",
+              "--scope", "group:bt",
+              "--config", "/data/bot_config.json",
+              "--group", "751244359",
+              "--host", "0.0.0.0",
+              "--napcat-api", "http://napcat:3000"]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/',timeout=3)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks: [qqbot]
+
+networks:
+  qqbot:
+    driver: bridge
+```
+
+要点：
+
+- 镜像是 `python:3.11-slim-bookworm`，**不要改成 alpine**——那套镜像的 SQLite 常缺
+  FTS5，记忆库会直接起不来（代码里有自检，会打印明确原因）。
+- `--host 0.0.0.0` 必须，且**不要**给 qqchat 加端口映射：它只需要在 docker 内网
+  被 napcat 访问。写了 `0.0.0.0` 又映射端口等于把它挂到公网。
+- `--group` 只在「配置文件还不存在」时用来生成初始设置。文件已经有了，它就无效——
+  以后改群改 `/data/bot_config.json` 或 QQ 里发命令。
+- 如果面板提示 `qq-chat` / `qq-napcat` 已存在：说明之前有一份旧部署，先在容器列表里
+  把旧的删掉再启动（**只删容器，不删 `/opt/qqbot/data`**，数据不受影响）。
+
+**备选：逐个「创建容器」。** 面板点得动，但有两个坑必须先处理：
+
+1. **先建网络**：容器 → 网络 → 创建，名称 `qqbot`，驱动 `bridge`。
+   两个容器都要加入它。**不能用默认的 bridge 网络**——默认 bridge 不提供容器名解析，
+   `http://qqchat:8080` 会解析失败，而 `http://napcat:3000` 也连不上。
+2. **qqchat 的启动命令**要整行填（面板里「命令」一栏，空格分隔）：
+   ```
+   python qq_chat.py --db /data/qq_memory.db --scope group:bt --config /data/bot_config.json --group 751244359 --host 0.0.0.0 --napcat-api http://napcat:3000
+   ```
+
+逐个建时各字段对应：
+
+| | napcat | qqchat |
+|---|---|---|
+| 镜像 | `mlikiowa/napcat-docker:v4.18.42`（`docker load` 进来的那个，**不是** `latest`） | `python:3.11-slim-bookworm` |
+| 容器名 | `qq-napcat` | `qq-chat` |
+| 网络 | `qqbot` | `qqbot` |
+| 工作目录 | — | `/app` |
+| 挂载 | `/opt/qqbot/napcat/qq` → `/app/.config/QQ`<br>`/opt/qqbot/napcat/config` → `/app/napcat/config`<br>`/opt/qqbot/napcat/cache` → `/app/napcat/cache` | `/opt/qqbot/app` → `/app`<br>`/opt/qqbot/data` → `/data` |
+| 端口 | `127.0.0.1:6099` → `6099` | **不映射** |
+| 环境变量 | `TZ=Asia/Shanghai`<br>`NAPCAT_UID=0`<br>`NAPCAT_GID=0` | `TZ=Asia/Shanghai`<br>`PYTHONUNBUFFERED=1`<br>`QQ_TZ_OFFSET=8`<br>`MEMKIT_THINKING=disabled` |
+| 重启策略 | unless-stopped | unless-stopped |
+
+起来之后接着做 3.4 扫码、3.5 配 OneBot、3.7 验收。
+
+### A.6 手动方式怎么更新
+
+只需覆盖文件，不用动容器配置：
+
+```bash
+# 本地改完 → 1Panel 文件管理把改过的 .py 覆盖到 /opt/qqbot/app/
+# 版本号也一起改：/opt/qqbot/app/VERSION
+```
+
+然后在面板容器列表里对 `qq-chat` 点**重启**即可。手动覆盖不涉及目录替换，
+`restart` 就够了（不需要「重建」）。
+
+几条纪律：
+
+- **改过哪些 `.py` 就传哪些**，别整个目录删了重传——`rsync`/重建容器那套兜底逻辑
+  手动做不来，删错一个文件就是起不来。
+- 只改 `data/` 里的东西（配置、白饭状态）**不用重启**，2 秒内自动热加载。
+- 想确认新代码真的生效：看 `qq-chat` 日志第一行 `[ver] memtk x.y.z` 和
+  `/opt/qqbot/app/VERSION` 是否一致。
+- 手动方式没有自动回滚。改动前留个后手：
+  ```bash
+  cp -a /opt/qqbot/app /opt/qqbot/app.$(date +%m%d-%H%M)
+  ```
+
+**想改成脚本方式（推荐）：** 不用重装，只需把 `update.sh` / `backup.sh` 放进
+`/opt/qqbot/`，之后就按第五节走，换来 sha256 校验、代码快照、语法检查、失败自动
+回滚。装法见 5.1 开头那几行（从包里取）。1.0.4 起的脚本会自动适配 1Panel 的
+编排路径和项目名，不需要手改。

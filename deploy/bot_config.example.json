@@ -1,0 +1,52 @@
+{
+  "_readme": "部署前把 admins 改成你自己的 QQ 号（可填多个，不能是机器人号），groups 改成机器人生效的群（也可多个）。listen_only 是「只听群」：消息照记进记忆库，但绝不在那里发言（不回复、不接话、不认命令）。传到服务器 /opt/qqbot/data/bot_config.json。改完在 QQ 里发 #重载 就生效，也可以直接用管理命令改，改完会自动写回这里。llm 三项留空表示跟随环境变量 MEMKIT_*，填了就以这里为准；这个文件里有 key，别提交到公开仓库。persona 管白饭（token）和情绪，chatter 管主动接话的频率。",
+  "version": 5,
+  "admins": [
+    "10000001"
+  ],
+  "groups": [
+    "751244359"
+  ],
+  "listen_only": [],
+  "prefix": "#",
+  "llm": {
+    "base_url": "",
+    "model": "",
+    "api_key": ""
+  },
+  "persona": {
+    "bowl_start": 10,
+    "bowl_max": 20,
+    "weak_below": 3,
+    "decay_hours": 3,
+    "per_reply": 1,
+    "feed_command": 5,
+    "feed_text": 1,
+    "feed_gap_s": 60
+  },
+  "chatter": {
+    "enabled": true,
+    "chance": 0.08,
+    "judge": true,
+    "min_len": 6,
+    "min_gap_min": 10,
+    "max_per_hour": 4,
+    "context_n": 20,
+    "idle_minutes": 0,
+    "idle_quiet_from": 0,
+    "idle_quiet_to": 9
+  },
+  "record": {
+    "enabled": true,
+    "all": true
+  },
+  "reply": {
+    "k": 8,
+    "budget": 300,
+    "min_score": 0.0,
+    "cooldown": 8.0,
+    "max_chars": 150,
+    "max_tokens": 800,
+    "temperature": 0.7
+  }
+}

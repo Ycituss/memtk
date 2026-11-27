@@ -1,0 +1,27 @@
+# 运行时数据：记忆库 208MB、状态文件、配置。都不进版本库。
+*.db
+*.db-*
+*.db.bak*
+data/
+bot_config.json
+persona_state.json
+.env
+
+# 构建产物与离线镜像（584MB，绝不能进仓库）
+dist/
+releases/
+backups/
+*.tar
+*.tar.gz
+*.sha256
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store

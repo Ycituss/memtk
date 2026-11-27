@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""bot_config.py — 机器人运行时设置（JSON，零第三方依赖）
+
+配置文件是唯一真源：
+  · 启动时读它；缺字段用默认值补齐，所以老文件加新字段不用手工改
+  · QQ 里的管理命令改完立即回写（临时文件 + 原子替换，写一半断电不会毁文件）
+  · 命令行参数只在「文件不存在」时用来生成初始文件，之后一律以文件为准。
+    两套配置同时生效，是「我明明改了为什么不生效」最常见的来源。
+
+为什么不用 YAML：整套代码零第三方依赖，PyYAML 会破坏这个前提；而配置只有两层，
+JSON 完全够用，还自带语法错误定位。
+
+字段语义（容易搞错的三个）：
+  admins 为空     → 管理命令全部静默，谁都用不了（安全的默认值）
+  groups 为空     → 机器人不响应任何群，也不记录任何消息（同样偏安全：
+                    空列表绝不能被理解成「所有群」，那等于被拉进哪个群就乱说话）
+  listen_only     → 只听群：消息照记进记忆库，但一个字都不说。不回复、不接话、
+                    不认命令、投喂也不生效。适合「想攒语料但不想让它在里头发言」
+                    的群（比如工作群、大群）。同一个群同时出现在两处时以 groups 为准。
+
+admins 是数组，可以和 groups 一样有多个（2026-11-24 从单个 admin_qq 升级）：
+老配置里的 admin_qq 在读取时自动并入 admins 并删掉这个键，只剩一个真源。
+
+llm 段（接口地址 / 模型 / key）也在这里，2026-11-24 从环境变量搬进来：
+三项留空都表示「跟随 MEMKIT_BASE_URL / MEMKIT_MODEL / MEMKIT_API_KEY」，所以
+老部署只在 compose 里配了环境变量的，升级后行为不变；一旦在 QQ 里设了值，
+就以文件为准，不再看环境变量。
+"""
+
+import copy
+import json
+import os
+import re
+import shutil
+import tempfile
+
+CONFIG_VERSION = 5
+
+QQ_RE = re.compile(r"^\d{5,12}$")
+
+# llm 三项都用「空 = 跟随环境变量」的写法，而不是把默认值写死进文件。
+# 原因：文件里的值一定盖过环境变量，若默认值写死成 deepseek 的地址，用户改了
+# compose 里的 MEMKIT_BASE_URL（比如换成火山方舟）会静默失效——这种「改了没反应」
+# 最难查。留空则优先级清晰：文件 > 环境变量 > 内置默认。
+LLM_DEFAULT_BASE = "https://api.deepseek.com/v1"
+LLM_DEFAULT_MODEL = "deepseek-flash"
+
+DEFAULTS = {
+    "version": CONFIG_VERSION,
+    # 有权限改设置的人，一个或多个。空 = 谁都不能改（偏安全的默认值）
+    "admins": [],
+    # 机器人应答并记录消息的群，一个或多个
+    "groups": [],
+    # 只听群：消息照记，但绝不发言（不回复、不接话、不认命令、投喂无效）
+    "listen_only": [],
+    # 命令前缀。管理动词本身也有中文别名，但带前缀更好认
+    "prefix": "#",
+    # 模型接口。放这里是为了能在 QQ 里改：换 key、换端点不用上服务器重启。
+    # 三项留空 = 跟随环境变量 MEMKIT_*，再空则用内置默认，见 llm()
+    "llm": {
+        "base_url": "",
+        "model": "",
+        "api_key": "",
+    },
+    "record": {
+        "enabled": True,     # 是否把群聊写进记忆库
+        "all": True,         # True=记全部群聊，False=只记 @ 机器人的
+    },
+    # 角色状态：白饭（token 的实体化）、情绪、主动发言
+    "persona": {
+        "bowl_start": 10,    # 首次见到这个群时给几碗
+        "bowl_max": 20,      # 上限，投喂不会无限涨
+        "weak_below": 3,     # 低于这个数就蔫了（不再真正拦回复，只影响语气）
+        "decay_hours": 3,    # 每几小时自然掉一碗。0 = 关闭自然消耗
+        "per_reply": 1,      # 每说一句扣几碗
+        "feed_command": 5,   # #投喂 加几碗
+        "feed_text": 1,      # 聊天里顺口提到投喂，加几碗
+        "feed_gap_s": 60,    # 同一人投喂的最小间隔秒，防连点刷饭
+    },
+    "chatter": {
+        "enabled": True,     # 要不要主动接话
+        "chance": 0.08,      # 本地初筛通过后的抽中概率
+        "judge": True,       # 抽中后是否再让模型定夺（多一次很小的调用）
+        "min_len": 6,        # 短于这个字数的消息不接（"嗯""哈哈"没得接）
+        "min_gap_min": 10,   # 两次主动发言至少隔几分钟
+        "max_per_hour": 4,   # 每小时最多主动几次，防刷屏
+        "context_n": 20,     # 每次调用带几条最近群聊
+        "idle_minutes": 0,   # 群里静默这么多分钟后冒一句，0 = 关
+        # 冒泡是唯一「没人叫也说话」的路径，所以最该受钟点约束：凌晨冒一句
+        # 只会在别人锁屏上弹通知。只作用于冒泡，不拦插话（那是有话在聊）。
+        # 起止相同时视为不设免打扰；起 > 止表示跨零点（如 22 到 6）。
+        "idle_quiet_from": 0,   # 免打扰起始小时（含）
+        "idle_quiet_to": 9,     # 免打扰结束小时（不含）
+    },
+    "reply": {
+        "k": 8,              # 检索条数
+        "budget": 300,       # 注入块的 token 预算（角色说话短，不需要塞太多）
+        "min_score": 0.0,    # 低于此分的命中丢掉
+        "cooldown": 8.0,     # 同一人在同群的响应间隔（秒）
+        "max_chars": 150,    # 回复字数上限（提示词里的字数要求按它的 0.8 倍生成）
+        "max_tokens": 800,   # 模型生成上限。角色话短，留足余量不会被截
+        "temperature": 0.7,  # 角色要有点随机性，0.3 会说话太板正
+    },
+}
+
+# 数值项白名单：(类型, 下限, 上限, 中文名)。校验和 #设置 命令共用这一份，
+# 免得两处范围不一致——那种 bug 表现是「命令说改了但启动就报错」。
+NUM_RULES = {
+    "reply.k": (int, 1, 30, "检索条数"),
+    "reply.budget": (int, 100, 4000, "注入 token 预算"),
+    "reply.min_score": (float, 0.0, 1.0, "最低分"),
+    "reply.cooldown": (float, 0.0, 3600.0, "冷却秒数"),
+    "reply.max_chars": (int, 20, 2000, "回复字数上限"),
+    "reply.max_tokens": (int, 50, 4000, "生成 token 上限"),
+    "reply.temperature": (float, 0.0, 2.0, "温度"),
+    "persona.bowl_start": (int, 0, 999, "初始白饭碗数"),
+    "persona.bowl_max": (int, 1, 999, "白饭上限"),
+    "persona.weak_below": (float, 0.0, 99.0, "虚弱阈值"),
+    "persona.decay_hours": (float, 0.0, 720.0, "自然掉饭间隔小时"),
+    "persona.per_reply": (int, 0, 20, "每句话扣饭"),
+    "persona.feed_command": (int, 0, 99, "命令投喂加饭"),
+    "persona.feed_text": (int, 0, 99, "随口投喂加饭"),
+    "persona.feed_gap_s": (int, 0, 3600, "同一人投喂间隔秒"),
+    "chatter.chance": (float, 0.0, 1.0, "主动接话概率"),
+    "chatter.min_len": (int, 0, 200, "接话的最短消息字数"),
+    "chatter.min_gap_min": (int, 0, 1440, "两次主动间隔分钟"),
+    "chatter.max_per_hour": (int, 0, 60, "每小时最多主动次数"),
+    "chatter.context_n": (int, 0, 40, "带几条最近消息"),
+    "chatter.idle_minutes": (int, 0, 1440, "静默多少分钟后冒一句"),
+    "chatter.idle_quiet_from": (int, 0, 23, "冒泡免打扰起始小时"),
+    "chatter.idle_quiet_to": (int, 0, 23, "冒泡免打扰结束小时"),
+}
+
+BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge")
+
+READ_ME = (
+    "qq_chat 的运行时设置。改完在 QQ 里发 #重载 就生效，"
+    "也可以直接用管理命令改，改完会自动写回这里。"
+    "admins 是能改设置的 QQ 号列表（可多个，空则全部静默）；"
+    "groups 是机器人应答的群，留空等于全部关掉。"
+    "llm 里的 base_url / model / api_key 留空表示跟随环境变量 MEMKIT_*，"
+    "填了就以这里为准；这个文件里有 key，别提交到公开仓库。"
+    "persona 管白饭（token）和情绪，chatter 管主动接话的频率。"
+)
+
+
+def mask_key(k: str) -> str:
+    """脱敏显示 key。群消息里发命令时，#状态 和管理号的回复都走这里。
+
+    只留前 3 位和后 4 位：够自己核对「是不是这把 key」，又不至于
+    把 key 整条打在群里让所有人看见。
+    """
+    k = (k or "").strip()
+    if not k:
+        return "（未设置）"
+    if len(k) <= 10:
+        return "****"
+    return f"{k[:3]}****{k[-4:]}"
+
+
+class ConfigError(RuntimeError):
+    """配置不合法。消息会直接显示给用户，所以措辞要具体到哪一项错在哪。"""
+
+
+def _merge(base: dict, over: dict) -> None:
+    """把 over 合并进 base：两边都是对象就递归，否则覆盖。
+
+    base 一定是 DEFAULTS 的深拷贝，所以这里同时完成了「补默认值」和「读用户值」，
+    老配置文件缺新字段也不会被当成空值。
+    """
+    for k, v in over.items():
+        if isinstance(base.get(k), dict) and isinstance(v, dict):
+            _merge(base[k], v)
+        else:
+            base[k] = v
+
+
+class Config:
+    # ── 载入 / 保存 ──────────────────────────────────────
+    def __init__(self, path: str, data: dict, created: bool = False):
+        self.path = path
+        self.data = data
+        self.created = created
+        # 上次「自己读/写」时磁盘文件的样子，用来发现别人在外面改了它。
+        # 用 mtime_ns + size 而不是只比 mtime：同一秒内改两次、且长度没变时
+        # mtime 的秒级精度看不出来，热更新会漏掉。
+        self.stamp = self.disk_stamp()
+
+    @classmethod
+    def load(cls, path: str, bootstrap: dict | None = None) -> "Config":
+        """读配置。文件不存在就用 bootstrap 生成一份并写盘。
+
+        JSON 语法错直接抛 ConfigError，不拿默认值兜底——兜底会让机器人在
+        「用户以为改过的配置」下运行，比启动失败更难查。
+        """
+        if not os.path.exists(path):
+            data = copy.deepcopy(DEFAULTS)
+            if bootstrap:
+                _merge(data, bootstrap)
+            cfg = cls(path, data, created=True)
+            cfg.validate()
+            cfg.save()
+            return cfg
+
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except json.JSONDecodeError as e:
+            raise ConfigError(
+                f"{path} 不是合法 JSON（第 {e.lineno} 行第 {e.colno} 列）：{e.msg}"
+            ) from e
+        except OSError as e:
+            raise ConfigError(f"读不了 {path}：{e}") from e
+        if not isinstance(raw, dict):
+            raise ConfigError(f"{path} 顶层必须是一个 JSON 对象")
+
+        raw.pop("_readme", None)
+        data = copy.deepcopy(DEFAULTS)
+        _merge(data, raw)
+        cfg = cls(path, data)
+        cfg.validate()
+        return cfg
+
+    def save(self) -> None:
+        """原子写：同目录建临时文件 → fsync → os.replace。
+
+        容器里 /data 是挂载卷，配置和库放一起，重启不丢。直接 open(path,"w")
+        会在写到一半断电时留下一个空文件，那台机器人就再也起不来了。
+        """
+        self.validate()
+        out = {"_readme": READ_ME}
+        for k, v in self.data.items():
+            if k != "_readme":
+                out[k] = v
+
+        d = os.path.dirname(os.path.abspath(self.path)) or "."
+        os.makedirs(d, exist_ok=True)
+        # 写回前把上一版留成 .bak：管理号改错时群里已经没人有权限了，服务器上
+        # 有一份上一版能直接对照着改回来。只留一份，够回退一步。
+        if os.path.exists(self.path):
+            try:
+                shutil.copy2(self.path, self.path + ".bak")
+            except OSError as e:
+                print(f"[config] 备份上一版失败（不影响本次保存）：{e}")
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".bot_config.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(out, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            self.stamp = self.disk_stamp()   # 自己写的，别让热更新再触发一次
+            self._tighten()
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _tighten(self) -> None:
+        """把配置文件权限收到 600。
+
+        里面有 api_key，./data 目录默认 755 的话，同机其他用户能直接读到。
+        mkstemp 建出来的临时文件本来就是 600，os.replace 会保留它，所以正常路径
+        已经是 600；这一手是给「用户自己用编辑器改过、权限变成 644」的情况兜底。
+        Windows 上 chmod 基本无效，失败不能影响保存。
+        """
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+
+    # ── 外部改动（热更新）────────────────────────────────
+    def disk_stamp(self):
+        """磁盘文件当前的样子 (mtime_ns, size)。文件不在就 None。"""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def changed_on_disk(self) -> bool:
+        """文件被外面改过没有。
+
+        这是「管理号改错了」的救命通道：在服务器上直接改 bot_config.json，
+        机器人下一轮循环就自己读回去，不用重启容器（重启会丢正在写的会话段）。
+        """
+        cur = self.disk_stamp()
+        if cur is None:
+            return False        # 文件被删了，保持内存里的设置
+        return cur != self.stamp
+
+    def mark_seen(self) -> None:
+        """把当前磁盘状态记下来，但不动内存。
+
+        文件被改成语法错误时用：不记的话每轮循环都会重读同一个坏文件、
+        刷同一条错误日志。
+        """
+        self.stamp = self.disk_stamp()
+
+    def adopt(self, other: "Config") -> None:
+        """把另一份（刚从磁盘读的）配置接管过来，连带它的 stamp。"""
+        self.data = other.data
+        self.stamp = other.stamp
+
+    # ── 校验（顺带把可归一化的东西就地修正）────────────────
+    def validate(self) -> None:
+        d = self.data
+        errs: list[str] = []
+
+        # version 由代码说了算，不接受文件里的旧值：老文件写着 1，读进来合并
+        # 之后结构已经是新版了，版本号还停在 1 会让人以为没升级。
+        d["version"] = CONFIG_VERSION
+
+        # 老版本只有一个 admin_qq（字符串）。就地升级成 admins 数组并删掉旧键，
+        # 否则「admins 是空的」和「admin_qq 有值」两条真源会互相打架。
+        # 放在 validate 里而不是 load 里：save() 也会调它，用户手改文件写回
+        # admin_qq 时同样能被收编。
+        legacy = d.pop("admin_qq", None)
+        if legacy not in (None, ""):
+            cur_ad = d.get("admins")
+            if not isinstance(cur_ad, list):
+                cur_ad = []
+            d["admins"] = cur_ad + [str(legacy).strip()]
+
+        ad = d.get("admins")
+        if not isinstance(ad, list):
+            errs.append('admins 必须是数组，例如 ["10000001"]')
+        else:
+            seen_a: set[str] = set()
+            out_a: list[str] = []
+            for i, q in enumerate(ad):
+                s = str(q).strip()
+                if not QQ_RE.match(s):
+                    errs.append(f"admins[{i}]={s!r} 不是合法 QQ 号（5-12 位数字）")
+                    continue
+                if s not in seen_a:    # 去重，跟 groups 一致
+                    seen_a.add(s)
+                    out_a.append(s)
+            d["admins"] = out_a
+
+        gs = d.get("groups")
+        if not isinstance(gs, list):
+            errs.append('groups 必须是数组，例如 ["751244359"]')
+        else:
+            seen: set[str] = set()
+            out: list[str] = []
+            for i, g in enumerate(gs):
+                s = str(g).strip()
+                if not QQ_RE.match(s):
+                    errs.append(f"groups[{i}]={s!r} 不是合法群号（5-12 位数字）")
+                    continue
+                if s not in seen:      # 去重：重复的群不会重复应答，但列表会难看
+                    seen.add(s)
+                    out.append(s)
+            d["groups"] = out
+
+        # 只听群用同一套校验。跟 groups 重叠的从 listen_only 里剔掉：
+        # 「应答」比「只听」权限大，同时出现时按应答算，否则两处都写着、
+        # 实际行为看代码顺序，属于最难解释的那种状态。
+        lo = d.get("listen_only")
+        if not isinstance(lo, list):
+            errs.append('listen_only 必须是数组，例如 ["751244359"]')
+        else:
+            seen_l: set[str] = set()
+            out_l: list[str] = []
+            answer_set = set(d.get("groups") or [])
+            for i, g in enumerate(lo):
+                s = str(g).strip()
+                if not QQ_RE.match(s):
+                    errs.append(f"listen_only[{i}]={s!r} 不是合法群号（5-12 位数字）")
+                    continue
+                if s in answer_set or s in seen_l:
+                    continue
+                seen_l.add(s)
+                out_l.append(s)
+            d["listen_only"] = out_l
+
+        p = d.get("prefix")
+        if not isinstance(p, str) or len(p) != 1:
+            errs.append(f"prefix 必须是单个字符，现在是 {p!r}")
+
+        # llm 三项都允许留空（跟随环境变量），但填了就得像样。
+        lm = d.get("llm")
+        if not isinstance(lm, dict):
+            errs.append('llm 必须是对象，例如 {"base_url": "", "model": "", "api_key": ""}')
+        else:
+            for k in ("base_url", "model", "api_key"):
+                v = lm.get(k)
+                if v is None:
+                    lm[k] = ""
+                elif not isinstance(v, str):
+                    errs.append(f"llm.{k} 要填字符串，现在是 {v!r}")
+                    lm[k] = str(v).strip()
+                else:
+                    lm[k] = v.strip()
+            bu = lm.get("base_url") or ""
+            if bu and not re.match(r"^https?://", bu):
+                errs.append(f"llm.base_url 要以 http:// 或 https:// 开头，现在是 {bu!r}")
+            md = lm.get("model") or ""
+            if md and any(c.isspace() for c in md):
+                errs.append(f"llm.model 里不能有空格，现在是 {md!r}")
+            d["llm"] = lm
+
+        for path in BOOL_PATHS:
+            v = self.get(path)
+            if not isinstance(v, bool):
+                errs.append(f"{path} 要填 true 或 false，现在是 {v!r}")
+
+        for path, (kind, lo, hi, label) in NUM_RULES.items():
+            cur = d
+            for k in path.split(".")[:-1]:
+                cur = cur.get(k) if isinstance(cur, dict) else None
+                if cur is None:
+                    break
+            if not isinstance(cur, dict):
+                errs.append(f"{path} 缺失（{path.split('.')[0]} 应该是个对象）")
+                continue
+            leaf = path.split(".")[-1]
+            v = cur.get(leaf)
+            try:
+                nv = int(v) if kind is int else float(v)
+            except (TypeError, ValueError):
+                errs.append(f"{label}（{path}）要填数字，现在是 {v!r}")
+                continue
+            if not (lo <= nv <= hi):
+                errs.append(f"{label}（{path}）要在 {lo}~{hi} 之间，现在是 {nv}")
+                continue
+            cur[leaf] = nv
+
+        if errs:
+            raise ConfigError("；".join(errs))
+
+    # ── 取值 / 赋值（点路径）────────────────────────────
+    def get(self, path: str, default=None):
+        cur = self.data
+        for part in path.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return default
+            cur = cur[part]
+        return cur
+
+    def put(self, path: str, value) -> None:
+        parts = path.split(".")
+        cur = self.data
+        for p in parts[:-1]:
+            if not isinstance(cur.get(p), dict):
+                cur[p] = {}
+            cur = cur[p]
+        cur[parts[-1]] = value
+
+    # ── 常用判断 ────────────────────────────────────────
+    def groups(self) -> list[str]:
+        g = self.get("groups")
+        return list(g) if isinstance(g, list) else []
+
+    def listen_only(self) -> list[str]:
+        """只听群的副本：记消息，但不发言。
+
+        与 groups() 一样返回副本——调用方要改就 put 回去，直接 append 改的
+        是副本，save() 会把旧列表写回文件。这里再剔一次重叠的号，防止有人
+        手改配置文件绕过 validate。
+        """
+        g = self.get("listen_only")
+        if not isinstance(g, list):
+            return []
+        answer = set(self.groups())
+        return [str(x) for x in g if str(x) not in answer]
+
+    def admins(self) -> list[str]:
+        """管理号列表的副本。和 groups() 一样返回副本——调用方要改就 put 回去，
+        直接 append() 改的是副本，save() 会把旧数据写回文件。"""
+        a = self.get("admins")
+        return list(a) if isinstance(a, list) else []
+
+    def in_group(self, gid: str) -> bool:
+        """这个群要不要应答（说话）。
+
+        没在列表里的群一律不响应，也不记录它的消息。
+        groups 为空时这里恒为 False —— 机器人保持完全静默，这是刻意的：
+        空列表若被当成「所有群」，被谁拉进一个群就会把陌生群聊灌进记忆库。
+        """
+        return str(gid) in self.groups()
+
+    def watches(self, gid: str) -> bool:
+        """这个群要不要处理（应答群 + 只听群）。
+
+        「记录」看这个，「发言」看 in_group。两者分开是为了让只听群既能把
+        聊天攒进记忆库，又绝不出声。
+        """
+        return self.in_group(gid) or str(gid) in self.listen_only()
+
+    def is_admin(self, qq: str) -> bool:
+        """admins 为空时恒 False，所有管理命令静默。"""
+        return str(qq).strip() in self.admins()
+
+    def llm(self) -> dict:
+        """解析出实际要用的接口参数：文件 > 环境变量 > 内置默认。
+
+        返回的 source 记着每一项来自哪里，`#状态` 和启动日志会打出来。
+        没有它的话，「为什么我改了 compose 没反应」只能靠猜——通常是配置文件
+        里有个非空值盖住了环境变量。
+
+        key 为空也照样返回，让调用方抛「缺少 key」——不在这里静默兜底一个假值，
+        否则错误会延后到发请求时才炸，报错还指向网络上。
+        """
+        src: dict[str, str] = {}
+
+        def pick(path: str, env: str, default: str) -> str:
+            v = str(self.get(path) or "").strip()
+            if v:
+                src[path.split(".")[-1]] = "配置文件"
+                return v
+            e = (os.environ.get(env) or "").strip()
+            if e:
+                src[path.split(".")[-1]] = env
+                return e
+            src[path.split(".")[-1]] = "默认"
+            return default
+
+        return {
+            "base_url": pick("llm.base_url", "MEMKIT_BASE_URL",
+                             LLM_DEFAULT_BASE).rstrip("/"),
+            "api_key": pick("llm.api_key", "MEMKIT_API_KEY", ""),
+            "model": pick("llm.model", "MEMKIT_MODEL", LLM_DEFAULT_MODEL),
+            "source": src,
+        }
+
+    def summary(self) -> str:
+        gs = self.groups()
+        ad = self.admins()
+        lo = self.listen_only()
+        s = (
+            f"群 {'、'.join(gs) if gs else '（空，不响应任何群）'}"
+            f"｜管理号 {'、'.join(ad) if ad else '（未设置）'}"
+            f"｜记录 {'开' if self.get('record.enabled') else '关'}"
+            f"（{'全部' if self.get('record.all') else '仅@我'}）"
+        )
+        # 只听群只在有配置时才出现，免得日志里多一个恒为空的字段
+        if lo:
+            s += f"｜只听 {'、'.join(lo)}"
+        # 接话频率写进热更新那行日志：改完文件想确认「到底读到 4 没有」，
+        # 原先只能回群里发 #状态，而那条日志正是他改完立刻会看的地方
+        if self.get("chatter.enabled"):
+            s += f"｜接话 {self.get('chatter.max_per_hour')}/时"
+        else:
+            s += "｜接话关"
+        return s
+
+    def snapshot(self) -> str:
+        return json.dumps(self.data, ensure_ascii=False, indent=2)

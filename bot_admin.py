@@ -1,0 +1,699 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""bot_admin.py — QQ 聊天界面里的管理命令（纯代码，不接模型）
+
+设计约束（用户明确要求）：
+  · 只有配置文件里的 admins 能动设置（可以多个，跟 groups 一样是数组）
+  · 无权限时**完全静默**：不回复、不提示「你没权限」、不留任何痕迹
+    （连「命令格式错了」这种提示都不能给——那等于告诉对方这里有机器人）
+  · 交互全部在 QQ 聊天界面里完成，不需要 SSH 或改文件
+
+两条容易被忽略的规则：
+  1. 只认白名单动词。群里有人打「#今天的天气」不会因为带 # 就被当命令吞掉，
+     它照常走记忆检索。命令识别在回写之前，所以命令消息不会进记忆库——
+     否则以后搜「群」会命中一堆配置命令。
+  2. 改完立刻写回文件，写失败就回滚内存。配置是唯一真源，内存和磁盘不一致
+     会让「QQ 里显示已改、重启后变回去」这种问题极难查。
+"""
+
+import copy
+import re
+import sys
+
+from bot_config import BOOL_PATHS, NUM_RULES, Config, ConfigError, mask_key
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+
+# 动词表：中文为主，英文别名方便脚本化
+VERBS = {
+    "帮助": "help", "help": "help", "?": "help", "？": "help", "菜单": "help",
+    "状态": "status", "status": "status",
+    "群": "group", "group": "group", "群组": "group",
+    "记录": "record", "record": "record",
+    "设置": "set", "set": "set",
+    "管理": "admin", "admin": "admin",
+    "重载": "reload", "reload": "reload", "重读": "reload",
+}
+
+SUB_ADD = {"加", "添加", "add", "+", "新增"}
+SUB_DEL = {"删", "删除", "移除", "del", "rm", "remove", "-", "退"}
+SUB_LIST = {"", "列表", "list", "ls"}
+ON = {"开", "开启", "on", "1", "是", "true"}
+OFF = {"关", "关闭", "off", "0", "否", "false"}
+REC_ALL = {"全部", "所有", "all"}
+REC_AT = {"仅at", "at", "只at", "atonly", "仅@"}
+
+# #设置 的键别名 → 配置点路径
+SET_KEYS = {
+    "k": "reply.k", "条数": "reply.k", "检索条数": "reply.k",
+    "budget": "reply.budget", "预算": "reply.budget",
+    "min_score": "reply.min_score", "分数": "reply.min_score",
+    "cooldown": "reply.cooldown", "冷却": "reply.cooldown",
+    "max_chars": "reply.max_chars", "字数": "reply.max_chars",
+    "max_tokens": "reply.max_tokens", "长度": "reply.max_tokens",
+    "生成上限": "reply.max_tokens",
+    "temperature": "reply.temperature", "温度": "reply.temperature",
+    "prefix": "prefix", "前缀": "prefix",
+    # 角色相关
+    "白饭": "persona.bowl_max", "饭量": "persona.bowl_max",
+    "掉饭": "persona.decay_hours", "饿": "persona.weak_below",
+    "投喂量": "persona.feed_command",
+    "概率": "chatter.chance", "接话": "chatter.chance",
+    "上下文": "chatter.context_n", "冒泡": "chatter.idle_minutes",
+    "主动": "chatter.enabled", "插话": "chatter.enabled",
+    "判断": "chatter.judge",
+    # 限流三项原先只能改配置文件，等于「想调频率就得上服务器」，补上别名
+    "每小时": "chatter.max_per_hour", "上限": "chatter.max_per_hour",
+    "刷屏": "chatter.max_per_hour", "频率": "chatter.max_per_hour",
+    "间隔": "chatter.min_gap_min", "冷场": "chatter.min_gap_min",
+    # 冒泡的免打扰时段。起止成对设，起 > 止表示跨零点（如 22 到 6）
+    "静音起": "chatter.idle_quiet_from", "免打扰起": "chatter.idle_quiet_from",
+    "静音止": "chatter.idle_quiet_to", "免打扰止": "chatter.idle_quiet_to",
+    "最短": "chatter.min_len", "长度门槛": "chatter.min_len",
+    # 接口三项是字符串，走单独的 STR_KEYS 分支（数字规则管不到）
+    "key": "llm.api_key", "密钥": "llm.api_key", "apikey": "llm.api_key",
+    "url": "llm.base_url", "接口": "llm.base_url", "地址": "llm.base_url",
+    "模型": "llm.model", "model": "llm.model",
+}
+
+# 字符串项：字段 → (中文名, 是否敏感)
+STR_KEYS = {
+    "llm.api_key": ("模型 key", True),
+    "llm.base_url": ("接口地址", False),
+    "llm.model": ("模型名", False),
+}
+
+# 「清空」的几种说法：清掉后回落到环境变量 / 内置默认
+CLEAR_WORDS = {"空", "清空", "默认", "-", "none", "null", '""', "''"}
+
+HELP = """设置命令（只有管理号能用，其他人发这些不会有任何回应）
+
+例外：#投喂 谁都能发，那是玩法，不算设置
+
+#状态        看当前设置、库规模、肥鱼的白饭和心情（私聊发会列出每个群）
+#群          列出两类群
+#群 加 123456   添加一个群（会说话）
+#群 删 123456   移除一个群
+#群 听 加 123456  添加「只听群」：消息照记进库，但绝不在那个群发言
+#群 听 删 123456  移除只听群
+#群 听        列出只听群
+#管理          列出管理号
+#管理 123456    换成只留这一个（旧的立刻失效）
+#管理 加 123456  再加一个（旧的继续有效）
+#管理 删 123456  移掉一个
+#记录 开 / 关     是否把群聊写进记忆库
+#记录 全部 / 仅at  记全部消息，还是只记 @ 我的
+#设置 k 10    改检索条数（budget/冷却/字数/长度/温度 同理）
+#设置 max_chars 150   回复字数上限
+#设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
+#设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
+#设置 key sk-xxx   换模型 key（只能私聊发，回复只显示前后几位）
+#设置 url https://...  换接口地址
+#设置 模型 deepseek-flash
+以上三项发「#设置 key 清空」可恢复成跟随环境变量
+#重载         立刻重读配置文件（改文件本来就会自动生效，这个用于马上看结果）
+#帮助         这张表"""
+
+
+class Admin:
+    """命令解析与执行。所有方法都在 Store 所属的那个工作线程里被调用。"""
+
+    def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
+                 dry_run: bool = False, self_id: str = "", on_llm=None,
+                 persona=None):
+        self.cfg = cfg
+        self.path = path
+        self.stats = stats              # () -> dict，取运行时规模
+        self.on_record = on_record      # (bool) -> None，同步 live.enabled
+        # () -> None：接口三项改完要重算 Bot.llm_args。不通知的话会出现
+        # 「命令回你改好了、下一条提问还在用旧 key」，而且日志里毫无痕迹。
+        self.on_llm = on_llm
+        # (gid) -> str：取某个群的白饭/情绪状态，给 #状态 用
+        self.persona = persona
+        self.dry_run = dry_run
+        # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
+        # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
+        self.self_id = str(self_id or "")
+
+    # ── 识别 ─────────────────────────────────────────────
+    def _strip_prefix(self, text: str) -> tuple[str, bool]:
+        """去掉命令前缀，返回 (剩下的话, 是否带了前缀)。
+
+        match() 和 run() 共用这一份：run() 平时收到的是 match() 已经剥过前缀的
+        结果，但直接传原始「#帮助」进来也得认——两处各写一遍迟早会不一致。
+        """
+        t = (text or "").strip()
+        p = str(self.cfg.get("prefix") or "#")
+        for cand in (p, "/", "／"):
+            if cand and t.startswith(cand):
+                return t[len(cand):].strip(), True
+        return t, False
+
+    def match(self, text: str) -> str | None:
+        """是不是管理命令？返回去掉前缀后的命令串，不是则 None。
+
+        不带前缀也认，但要求整句就是一个动词（「@机器人 状态」这种短句）。
+        「状态怎么样」长度超限、也不在动词表里，会正常走记忆检索。
+        """
+        if not text:
+            return None
+        t, had_prefix = self._strip_prefix(text)
+        if not t:
+            return None
+
+        if not had_prefix:
+            # 无前缀：必须极短且整句命中动词，避免把正常聊天当命令
+            return t if (len(t) <= 6 and t.lower() in VERBS) else None
+
+        head = t.split()[0].lower()
+        return t if head in VERBS else None
+
+    # ── 执行 ─────────────────────────────────────────────
+    def run(self, qq: str, line: str, private: bool = False,
+            gid: str = "") -> str | None:
+        """执行命令，返回要回的话；None 表示静默。
+
+        无权限时返回 None 而不是「你没权限」：静默是明确要求，而且回一句
+        「你没权限」等于告诉对方这里有机器人在监听。
+
+        private 用来区分命令来自私聊还是群。只有 key 这一项在乎：群消息所有
+        成员都能看见，让它只在私聊里设。
+        """
+        if not self.cfg.is_admin(qq):
+            print(f"  [admin] 忽略 {qq} 的命令（非管理号，静默）")
+            return None
+
+        t, _ = self._strip_prefix(line)   # 带不带 # 都认
+        parts = t.replace("\u3000", " ").split()
+        if not parts:
+            return None
+        verb = VERBS.get(parts[0].lower())
+        if verb is None:
+            return None
+        args = parts[1:]
+
+        if verb == "help":
+            return HELP
+        if verb == "status":
+            return self._status(gid)
+        if verb == "group":
+            return self._group(args)
+        if verb == "record":
+            return self._record(args)
+        if verb == "set":
+            return self._set(args, private)
+        if verb == "admin":
+            return self._admin(qq, args)
+        if verb == "reload":
+            return self._reload()
+        return None
+
+    # ── 状态 ─────────────────────────────────────────────
+    def _status(self, gid: str = "") -> str:
+        gs = self.cfg.groups()
+        ad = self.cfg.admins()
+        r = self.cfg.get("reply") or {}
+        s = {}
+        if self.stats:
+            try:
+                s = self.stats() or {}
+            except Exception as e:
+                print(f"  [admin] 取运行状态失败: {e}")
+
+        lines = [
+            "状态",
+            f"群：{'、'.join(gs) if gs else '（空，现在不响应任何群）'}",
+            f"管理号：{'、'.join(ad) if ad else '（未设置，命令全静默）'}",
+            f"记录：{'开' if self.cfg.get('record.enabled') else '关'}"
+            f"（{'全部消息' if self.cfg.get('record.all') else '仅 @ 我的'}）",
+            f"检索：{r.get('k')} 条 / 注入 {r.get('budget')} token / 冷却 {r.get('cooldown')}s",
+            f"回复：{r.get('max_chars')} 字以内 / 生成上限 {r.get('max_tokens')} token",
+        ]
+        # 主动接话的频率原先不显示，改了配置也没处核对，只能上服务器 grep
+        c = self.cfg.get("chatter") or {}
+        if not c.get("enabled"):
+            lines.append("接话：关")
+        else:
+            idle = int(c.get("idle_minutes") or 0)
+            if idle <= 0:
+                idle_txt = "关"
+            else:
+                idle_txt = f"{idle} 分钟"
+                qf = int(c.get("idle_quiet_from") or 0)
+                qt = int(c.get("idle_quiet_to") or 0)
+                if qf != qt:      # 起止相同表示不设免打扰，不占版面
+                    idle_txt += f"（{qf}-{qt} 点不冒）"
+            lines.append(
+                f"接话：抽中 {float(c.get('chance') or 0):.0%}"
+                f" / 每群每小时 ≤ {c.get('max_per_hour')} 次"
+                f" / 间隔 ≥ {c.get('min_gap_min')} 分钟"
+                f" / 判断{'开' if c.get('judge') else '关'}"
+                f" / 冒泡 {idle_txt}"
+            )
+        lo = self.cfg.listen_only()
+        if lo:
+            lines.insert(2, f"只听群：{'、'.join(lo)}（只记录，不发言）")
+        # 白饭/情绪是按群存的：群里发只报这个群，私聊发就把每个应答群各列一行。
+        # 管理命令绝大多数是在私聊发的，原来这里 gid 为空就整段跳过，
+        # 帮助里写着「看肥鱼的白饭和心情」却永远看不到——文档承诺了就得给。
+        if self.persona:
+            if gid:
+                try:
+                    lines.append(f"肥鱼：{self.persona(gid)}")
+                except Exception as e:
+                    print(f"  [admin] 取角色状态失败: {e}")
+            else:
+                for g in gs:
+                    try:
+                        txt = self.persona(g)
+                    except Exception as e:
+                        # 一个群取失败不该把整条状态拖没，其余群照常显示
+                        print(f"  [admin] 取角色状态失败 {g}: {e}")
+                        continue
+                    if not txt:
+                        continue
+                    # 只有一个群时不带群号，省得看着像需要额外理解的东西
+                    lines.append(f"肥鱼：{txt}" if len(gs) == 1
+                                 else f"肥鱼（{g}）：{txt}")
+        lm = self.cfg.llm()
+        src = lm.get("source") or {}
+        lines.append(f"模型：{lm['model']}（{src.get('model', '?')}）")
+        # key 只显示前后几位。#状态 常在群里发，整条打出来等于自己泄密。
+        key_src = src.get("api_key", "?")
+        lines.append(f"Key：{mask_key(lm['api_key'])}（{key_src}）"
+                     f"｜接口 {lm['base_url']}（{src.get('base_url', '?')}）")
+        mem = s.get("mem")
+        if mem is not None:
+            lines.append(f"库：{mem:,} 条记忆 · {s.get('members') or 0} 成员")
+        if s.get("live") is not None:
+            lines.append(f"回写：{s['live']} 条 · {s.get('live_seg') or 0} 段"
+                         f"（{'记录中' if s.get('live_on') else '已停'}）")
+        if s.get("tz") is not None:
+            lines.append(f"配置：{self.path}（UTC{s['tz']:+.0f}）")
+        else:
+            lines.append(f"配置：{self.path}")
+        return "\n".join(lines)
+
+    # ── 群 ───────────────────────────────────────────────
+    # 两类群：
+    #   groups       应答群（说话 + 记录）
+    #   listen_only  只听群（只记录，一个字都不说：不回复、不接话、不认命令）
+    SUB_SILENT = {"听", "只听", "仅听", "监听", "只读", "只看",
+                  "silent", "listen", "readonly"}
+
+    def _group(self, args: list[str]) -> str:
+        if args and args[0].lower() in self.SUB_SILENT:
+            return self._group_edit(args[1:], "listen_only")
+        if not args or args[0].lower() in SUB_LIST:
+            gs = self.cfg.groups()
+            lo = self.cfg.listen_only()
+            if gs:
+                head = "生效的群（会说话）：\n" + "\n".join(f"  {g}" for g in gs)
+            else:
+                head = ("现在没有生效的群，机器人不会在任何群说话。\n"
+                        "用「#群 加 群号」加一个。")
+            if lo:
+                head += "\n只听群（消息记进库，但绝不发言）：\n" + \
+                        "\n".join(f"  {g}" for g in lo)
+            return head
+        return self._group_edit(args, "groups")
+
+    def _group_edit(self, args: list[str], key: str) -> str:
+        """改某一类群。key 是配置里的键名，两类的规则完全一样。"""
+        silent = key == "listen_only"
+        label = "只听群" if silent else "生效的群"
+        usage = ("#群 听 加 群号  /  #群 听 删 群号  /  #群 听（看列表）"
+                 if silent else
+                 "#群 加 群号  /  #群 删 群号  /  #群（看列表）")
+
+        def cur() -> list[str]:
+            return self.cfg.listen_only() if silent else self.cfg.groups()
+
+        if not args or args[0].lower() in SUB_LIST:
+            c = cur()
+            if not c:
+                return f"现在没有{label}。" + (
+                    "\n用「#群 听 加 群号」加一个：消息照记进库里，但它不会在"
+                    "那个群说任何话。" if silent else
+                    "\n用「#群 加 群号」加一个。")
+            return f"{label}：\n" + "\n".join(f"  {g}" for g in c)
+
+        sub = args[0].lower()
+        gid = self._pick_num(args[1:])
+
+        if sub in SUB_ADD:
+            if not gid:
+                eg = "#群 听 加 751244359" if silent else "#群 加 751244359"
+                return f"格式：{eg}"
+            if gid in cur():
+                return f"{gid} 已经在{label}里了。"
+
+            def fn():
+                c = cur()
+                c.append(gid)
+                self.cfg.put(key, c)
+                moved = ""
+                # 另一个列表要取 key 的「对面」，别取反了——取反会把只听列表
+                # 整个写进 groups，两边的语义当场串台。
+                other = "groups" if silent else "listen_only"
+                oc = (self.cfg.groups() if silent else self.cfg.listen_only())
+                if gid in oc:
+                    # 同一个群不能两处都写：listen_only 里的会被 groups 盖掉，
+                    # 说不清到底哪条生效。加进来就顺手从另一类移走。
+                    oc = [x for x in oc if x != gid]
+                    self.cfg.put(other, oc)
+                    moved = ("\n（它原来在" +
+                             ("生效群" if silent else "只听群") +
+                             "里，已经移过来，不会两处都留着）")
+                return f"{gid} 已加进{label}。现在：{'、'.join(c)}{moved}"
+
+            return self._apply(fn)
+
+        if sub in SUB_DEL:
+            if not gid:
+                eg = "#群 听 删 751244359" if silent else "#群 删 751244359"
+                return f"格式：{eg}"
+            if gid not in cur():
+                return f"{gid} 本来就不在{label}里。"
+
+            def fn():
+                c = cur()
+                c.remove(gid)
+                self.cfg.put(key, c)
+                left = "、".join(c) if c else "（空）"
+                tail = ""
+                if not silent and not c:
+                    tail = "\n注意：现在一个应答群都不剩了，机器人会完全静默。"
+                return f"{gid} 已移出{label}。剩下：{left}{tail}"
+
+            return self._apply(fn)
+
+        return f"用法：{usage}"
+
+    @staticmethod
+    def _pick_num(args: list[str]) -> str:
+        """从剩余参数里抽一个 5-12 位数字（群号 / QQ 号共用）。
+
+        允许直接粘「群号751244359」这种带字的，省得手动删。
+        """
+        m = re.search(r"\d{5,12}", " ".join(args))
+        return m.group(0) if m else ""
+
+    # ── 记录开关 ─────────────────────────────────────────
+    def _record(self, args: list[str]) -> str:
+        if not args:
+            return (f"记录现在是{'开' if self.cfg.get('record.enabled') else '关'}"
+                    f"（{'全部消息' if self.cfg.get('record.all') else '仅 @ 我的'}）")
+
+        w = args[0].lower()
+        if w in ON or w in OFF:
+            on = w in ON
+
+            def fn():
+                self.cfg.put("record.enabled", on)
+                return ("记录已开启，之后群里的聊天会写进记忆库。"
+                        if on else
+                        "记录已关闭，之后只读历史，新聊天不入库。")
+
+            return self._apply(fn, after=lambda: self._sync_record(on))
+
+        if w in REC_ALL or w in REC_AT:
+            allmsg = w in REC_ALL
+
+            def fn():
+                self.cfg.put("record.all", allmsg)
+                return ("改成记录全部群聊。" if allmsg else
+                        "改成只记录 @ 我的消息，其他聊天不入库。")
+
+            return self._apply(fn)
+
+        return "用法：#记录 开 / 关 / 全部 / 仅at"
+
+    def _sync_record(self, on: bool):
+        if self.on_record:
+            try:
+                self.on_record(on)
+            except Exception as e:
+                print(f"  [admin] 同步回写开关失败: {e}")
+
+    def _sync_llm(self):
+        if self.on_llm:
+            try:
+                self.on_llm()
+            except Exception as e:
+                print(f"  [admin] 同步接口参数失败: {e}")
+
+    # ── 参数 ─────────────────────────────────────────────
+    def _set(self, args: list[str], private: bool = False) -> str:
+        if len(args) < 2:
+            num = "、".join(path.split(".")[-1] for path in NUM_RULES)
+            return (f"可改（数值）：{num}\n"
+                    f"可改（开/关）：主动（插话总开关）、判断（要不要问模型）\n"
+                    f"可改（文本）：key、url、模型\n"
+                    f"接话限流有中文名：频率/上限（每小时几次）、间隔（几分钟）、冒泡（静默几分钟）\n"
+                    f"免打扰：静音起 / 静音止（钟点 0-23，默认 0 到 9 不冒）\n"
+                    f"例：#设置 字数 150 / #设置 主动 关 / #设置 概率 0.03 / #设置 频率 4")
+
+        key = args[0].lower()
+        path = SET_KEYS.get(key)
+        if not path:
+            num = "、".join(path.split(".")[-1] for path in NUM_RULES)
+            return f"没有「{key}」这一项。\n可改（数值）：{num}\n可改（文本）：key、url、模型"
+
+        raw = args[1]
+
+        if path in STR_KEYS:
+            # 用剩余全部参数而不是 args[1]：多打一个词时，取第一个词会把后半截
+            # 静默吞掉（#设置 模型 doubao seed 变成 doubao）。拼起来再校验才对。
+            return self._set_str(path, " ".join(args[1:]), private)
+
+        if path in BOOL_PATHS:
+            v = raw.strip().lower()
+            if v in ON:
+                val_b = True
+            elif v in OFF:
+                val_b = False
+            else:
+                return f"{path} 要填 开 或 关，你给的是「{raw}」"
+            old_b = bool(self.cfg.get(path))
+
+            def fn_b():
+                self.cfg.put(path, val_b)
+                # 走 #设置 改 record.* 也要让回写器跟上，否则配置说关了、
+                # 实际还在往库里写——两边不一致最难查。正常入口是 #记录。
+                if path.startswith("record."):
+                    self._sync_record(bool(self.cfg.get("record.enabled")))
+                return f"{path}：{'开' if old_b else '关'} → {'开' if val_b else '关'}"
+
+            return self._apply(fn_b)
+
+        if path == "prefix":
+            if len(raw) != 1:
+                return "前缀只能是单个字符，例如 # 或 !"
+
+            def fn_p():
+                self.cfg.put("prefix", raw)
+                return f"命令前缀改成「{raw}」，之后发 {raw}帮助 试试。"
+
+            return self._apply(fn_p)
+
+        rule = NUM_RULES.get(path)
+        if not rule:
+            return f"{key} 暂时不支持在线修改。"
+        kind, lo, hi, label = rule
+        try:
+            val = int(float(raw)) if kind is int else float(raw)
+        except (TypeError, ValueError):
+            return f"{label}要填数字，你给的是「{raw}」"
+        if not (lo <= val <= hi):
+            return f"{label}要在 {lo}~{hi} 之间，你给的是 {val}"
+
+        old = self.cfg.get(path)
+
+        def fn_s():
+            self.cfg.put(path, val)
+            msg = f"{label}：{old} → {val}"
+            # 字数和生成上限是一对：中文 1 字≈1 token，字数 ×1.2 超过 max_tokens
+            # 就会被模型截在半句话上。不偷偷替用户改另一项（那更让人意外），
+            # 但必须当场说清，因为表现是「回复突然莫名断掉」，极难自查。
+            if path == "reply.max_chars":
+                mt = int(self.cfg.get("reply.max_tokens") or 0)
+                if int(val * 1.2) > mt:
+                    msg += (f"\n注意：写满 {val} 字约需 {int(val * 1.2)} token，"
+                            f"现在生成上限是 {mt}，会被截断。"
+                            f"建议同时发 #设置 max_tokens {int(val * 1.2)}")
+            elif path == "reply.max_tokens":
+                mc = int(self.cfg.get("reply.max_chars") or 0)
+                if int(mc * 1.2) > val:
+                    msg += (f"\n注意：字数上限 {mc} 字约需 {int(mc * 1.2)} token，"
+                            f"这个上限可能不够，回复会被截断。")
+            return msg
+
+        return self._apply(fn_s)
+
+    def _set_str(self, path: str, raw: str, private: bool) -> str:
+        """接口地址 / 模型名 / key 这三项。
+
+        key 只许私聊设：群里发的消息所有成员都看得见，等于当众公布密钥，
+        而且那条消息已经发出去了，撤回也未必来得及。
+        """
+        label, secret = STR_KEYS[path]
+        val = (raw or "").strip()
+
+        if secret and not private:
+            return ("模型 key 只接受私聊设置：群里发的消息所有成员都能看见，"
+                    "等于把密钥当众发出来。\n私聊我发「#设置 key sk-xxx」就行。")
+
+        if val.lower() in CLEAR_WORDS:
+            val = ""
+        elif path == "llm.base_url" and not re.match(r"^https?://", val):
+            return f"接口地址要以 http:// 或 https:// 开头，你给的是「{val}」"
+        elif path == "llm.model" and any(c.isspace() for c in val):
+            return f"模型名里不能有空格，你给的是「{val}」"
+        elif path == "llm.api_key" and any(c.isspace() for c in val):
+            # key 里有空白多半是复制时带了换行，发出去只会得到 401
+            return "key 里不能有空白字符，检查一下是不是复制时带了换行"
+
+        old = str(self.cfg.get(path) or "").strip()
+
+        def show(v: str) -> str:
+            if not v:
+                return "（空，跟随环境变量）"
+            return mask_key(v) if secret else v
+
+        def fn():
+            self.cfg.put(path, val)
+            msg = f"{label}：{show(old)} → {show(val)}"
+            if not val:
+                msg += ("\n已清空，现在回落到环境变量；环境变量也没设就用内置默认。")
+            elif secret:
+                msg += "\n下一条提问就用新 key，不用重启。"
+            return msg
+
+        # after 里重算 llm_args：写盘成功才同步，写失败已经回滚了
+        return self._apply(fn, after=self._sync_llm)
+
+    # ── 管理号 ───────────────────────────────────────────
+    # 形状跟 #群 完全一样：不带参数=列出，加/删=增删，另外「直接给号」= 整体替换。
+    # 整体替换是老行为（换人，旧号立刻失效），保留它是因为换人比增删更常用。
+    def _admin(self, qq: str, args: list[str]) -> str:
+        cur = self.cfg.admins()
+
+        if not args or args[0].lower() in SUB_LIST:
+            if not cur:
+                return "现在没有管理号，所有设置命令都是静默的。\n用「#管理 加 QQ号」设一个。"
+            # 一行放完：QQ 里多一行就多占一屏，几个管理号没必要竖着排
+            n = f"（{len(cur)} 个）" if len(cur) > 1 else ""
+            return f"管理号{n}：{'、'.join(cur)}"
+
+        sub = args[0].lower()
+
+        if sub in SUB_ADD:
+            qid = self._pick_num(args[1:])
+            if not qid:
+                return "格式：#管理 加 QQ号"
+            if self._is_self(qid):
+                return self._self_warn(qid)
+            if qid in cur:
+                return f"{qid} 已经是管理号了。"
+            after = cur + [qid]
+
+            def fn_add():
+                # 必须 put 回去：admins() 返回副本，只 append 副本的话 save()
+                # 会把旧列表写回文件——跟 groups 踩过的是同一个坑
+                self.cfg.put("admins", after)
+                return f"加上 {qid}。现在管理号：{'、'.join(after)}"
+
+            return self._apply(fn_add)
+
+        if sub in SUB_DEL:
+            qid = self._pick_num(args[1:])
+            if not qid:
+                return "格式：#管理 删 QQ号"
+            if qid not in cur:
+                return f"{qid} 本来就不是管理号。"
+            left = [q for q in cur if q != qid]
+            if not left:
+                # 删到一个不剩就再没人能发命令，只能上服务器改文件，必须先讲清
+                return (f"不删：{qid} 是最后一个管理号，删掉之后谁也改不了设置，"
+                        f"只能去服务器改 {self.path}。\n"
+                        f"要换人请用「#管理 新QQ号」（整体替换）。")
+
+            def fn_del():
+                self.cfg.put("admins", left)
+                tail = ("\n你现在也失去权限了，这条是最后一次回复。"
+                        if qid == str(qq).strip() else "")
+                return f"移掉 {qid}。剩下：{'、'.join(left)}{tail}"
+
+            return self._apply(fn_del)
+
+        # 不带子命令、直接给号 = 整体替换，旧号立刻失效
+        qid = self._pick_num(args)
+        if not qid:
+            return "格式：#管理 QQ号（整体替换）/ #管理 加 QQ号 / #管理 删 QQ号"
+        if self._is_self(qid):
+            return self._self_warn(qid)
+        if cur == [qid]:
+            return f"现在只有 {qid} 一个管理号，没变。"
+        old = "、".join(cur) if cur else "（空）"
+
+        def fn_set():
+            self.cfg.put("admins", [qid])
+            tail = "" if qid == str(qq).strip() else "\n你自己也立刻失去权限了。"
+            return (f"管理号 {old} → {qid}，旧号立刻失效。{tail}"
+                    f"\n改错了就去服务器改 {self.path}，机器人会自动读到，不用重启。")
+
+        return self._apply(fn_set)
+
+    def _is_self(self, qid: str) -> bool:
+        return bool(self.self_id) and str(qid).strip() == self.self_id
+
+    @staticmethod
+    def _self_warn(qid: str) -> str:
+        return (f"{qid} 是机器人自己的号，它发的消息在入口就被当成机器人"
+                f"过滤掉了，设成管理号会永远收不到命令。换一个号。")
+
+    # ── 重载 ─────────────────────────────────────────────
+    def _reload(self) -> str:
+        """手动重读。平时不用发——文件被改过机器人自己会发现（热更新），
+        这里留着是为了「想立刻生效、不想等下一条消息」和排查用。"""
+        if self.dry_run:
+            return "（dry-run，没有真读文件）"
+        try:
+            fresh = Config.load(self.path)
+        except ConfigError as e:
+            return f"配置文件读不进来，保持当前设置：{e}"
+        old_rec = self.cfg.get("record.enabled")
+        self.cfg.adopt(fresh)          # 连带 stamp 一起接管，避免热更新再触发一次
+        if old_rec != fresh.get("record.enabled"):
+            self._sync_record(bool(fresh.get("record.enabled")))
+        self._sync_llm()               # 接口三项可能被手改过
+        return f"配置已重新读取。\n{fresh.summary()}"
+
+    # ── 落盘（失败回滚）──────────────────────────────────
+    def _apply(self, fn, after=None) -> str:
+        """改内存 → 校验 → 写盘 → 跑 after。
+
+        写盘失败就整体回滚：内存里改了而文件没改，是最难发现的一类问题
+        （QQ 里显示改好了，重启后全变回去，且没有任何报错痕迹）。
+        """
+        old = copy.deepcopy(self.cfg.data)
+        try:
+            msg = fn()
+            if self.dry_run:
+                self.cfg.validate()          # 校验但不落盘
+                return msg + "（dry-run，未写入文件）"
+            self.cfg.save()
+            if after:
+                after()
+            return msg
+        except ConfigError as e:
+            self.cfg.data = old
+            return f"没改成：{e}"
+        except Exception as e:
+            self.cfg.data = old
+            return f"没改成：{type(e).__name__}: {e}"
