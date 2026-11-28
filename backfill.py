@@ -210,6 +210,109 @@ def _pick_gid(scope: str, cfg, override: str = "") -> str:
 
 
 
+def _all_nicks(members_db: str) -> set[str]:
+    """成员库里出现过的**全部**昵称，含历史。
+
+    为什么不能只用 nick_last：实测 66.9% 的号换过名字，最多的换过 69 个。
+    2022 年的聊天记录里 @ 的是当年的名字，拿今天的昵称表去剥，一个都剥不掉。
+    nick_history 里恰好留着每个号用过的所有名字，正好拿来当剥离词典。
+    """
+    out: set[str] = set()
+    if not members_db or not os.path.exists(members_db):
+        return out
+    try:
+        conn = sqlite3.connect(f"file:{members_db}?mode=ro", uri=True)
+        for r in conn.execute("SELECT DISTINCT nick FROM nick_history"):
+            n = str(r[0] or "").strip()
+            # 一个字以内的「昵称」没有辨识度，拿它剥会把正文里的同字一起删掉
+            if len(n) >= 2:
+                out.add(n)
+        conn.close()
+    except Exception as e:
+        print(f"  历史昵称读不了（不影响计数）：{type(e).__name__}: {e}")
+    return out
+
+
+# 引用块被切开以后会产生的碎片。它们本身不是人话，是 [回复 张三] 的残骸。
+_SCRUB_WORDS = {"回复", "回复消息", "回复内容", "图片", "表情", "语音", "视频", "文件"}
+
+
+def _scrub(pf, nicks: set[str], dry_run: bool = False, show: int = 12) -> int:
+    """清掉词表里已经混进去的昵称和引用块残渣。
+
+    为什么要单独一个命令：清洗规则改了，存量数据不会自己变干净。四十万条
+    回填跑完，group_terms 里有几万个词，其中一部分就是群昵称——「群里常这么说：
+    小王 / 老李 / 阿晴」不是说话方式，是把花名册抄了一遍。重跑一遍回填要一个
+    多小时，删几万行只要几秒。
+
+    判定条件宁可宽一点：昵称、昵称的任意片段、带 @ 或方括号的残渣、引用块
+    碎片。误删一条真口头禅的代价只是少一个词，留着一条昵称的代价是每次回复
+    都在喊人名字。
+    """
+    from portrait import nick_hit
+
+    if not pf.conn:
+        print("画像库没打开，没法清洗")
+        return 1
+
+    def bad(t: str) -> bool:
+        if not t:
+            return True
+        if "@" in t or "＠" in t or "CQ:" in t or "[" in t or "]" in t:
+            return True
+        if t in _SCRUB_WORDS or t.lstrip().startswith("回复"):
+            return True
+        return nick_hit(t, nicks)
+
+    report = []
+    for tbl in ("group_terms", "member_terms"):
+        try:
+            terms = [r[0] for r in pf.conn.execute(f"SELECT DISTINCT term FROM {tbl}")]
+        except Exception as e:
+            print(f"  {tbl} 读不了：{e}")
+            continue
+        hit = [t for t in terms if bad(t)]
+        rows = 0
+        for t in hit:
+            if dry_run:
+                rows += int(pf.conn.execute(
+                    f"SELECT COUNT(*) FROM {tbl} WHERE term=?", (t,)).fetchone()[0])
+            else:
+                rows += pf.conn.execute(f"DELETE FROM {tbl} WHERE term=?", (t,)).rowcount
+        report.append((tbl, len(terms), len(hit), rows))
+        if hit and show:
+            print(f"\n  {tbl} 前 {min(show, len(hit))} 个可疑词："
+                  + "、".join(sorted(hit)[:show]))
+
+    # 学出来的「表达」也可能整句带昵称（「@张三 你又说这个」），一并清掉：
+    # 留着的话每次注入都会教模型喊一个具体的人。
+    exp_hit = 0
+    try:
+        rows = pf.conn.execute("SELECT id, text FROM expressions").fetchall()
+        for r in rows:
+            body = str(r["text"] or "")
+            if any(n and len(n) >= 2 and n in body for n in nicks) or "@" in body:
+                exp_hit += 1
+                if not dry_run:
+                    pf.conn.execute("DELETE FROM expressions WHERE id=?", (r["id"],))
+    except Exception:
+        pass          # 老库没有 expressions 表，正常
+
+    if not dry_run:
+        pf.conn.commit()
+
+    print("\n清洗结果：")
+    for tbl, total, n_hit, rows in report:
+        print(f"  {tbl:14s} {total:>7} 个词 → 命中 {n_hit:>5} 个，删除 {rows:>7} 行")
+    if exp_hit:
+        print(f"  {'expressions':14s} 命中 {exp_hit} 条" + ("（未删）" if dry_run else "，已删"))
+    if dry_run:
+        print("\n--dry-run：什么都没删，去掉这个参数才会真删")
+    else:
+        print("\n接着可以跑 #说法 / #人物 看效果，不用重跑回填。")
+    return 0
+
+
 def _regid(pf, old: str, new: str) -> int:
     """把画像库里 old 这个 gid 的全部数据改成 new。
 
@@ -280,6 +383,8 @@ def main(argv=None):
                     help="按 meta 里的原始时间重写 created_at（老库导入时全写成了导入时刻）")
     ap.add_argument("--rebuild", action="store_true",
                     help="先删掉这个群的画像再重算（配合 --fix-time，让「认识多久」变对）")
+    ap.add_argument("--scrub", action="store_true",
+                    help="清掉词表里混进去的群昵称、@ 和引用块残渣（不重跑回填）")
     ap.add_argument("--embed", action="store_true", help="顺带给记忆生成向量")
     ap.add_argument("--embed-only", action="store_true",
                     help="只补向量，不碰画像（补向量时用这个，别用 --embed）")
@@ -317,6 +422,12 @@ def main(argv=None):
     print(f"成员库 {members}（{len(uid2qq)} 个成员）")
     if not uid2qq:
         print("警告：成员库是空的，历史消息里的 A/B/C 反查不到 QQ 号，回填会几乎没有效果")
+    # 学词前要按昵称表把 @昵称 剥干净，否则被 @ 的人名会顶掉真口癖。
+    # 一次算好传下去：四十万条消息逐条查库查不动。frozenset 是为了让
+    # strip_noise 直接拿它当缓存键，不必每条消息重建一遍。
+    all_nicks = frozenset(_all_nicks(members))
+    if all_nicks:
+        print(f"历史昵称 {len(all_nicks)} 个（含曾用名，用来剥 @）")
 
     since = 0.0
     if a.since:
@@ -363,6 +474,21 @@ def main(argv=None):
     if a.regid:
         old, _, new = a.regid.partition(":")
         rc = _regid(pf, old, new)
+        pf.close()
+        src.close()
+        return rc
+
+    # 清洗只需要画像库 + 成员库，不读记忆库。放在回填之前：先洗干净，
+    # 后面无论是补词还是重算，起点都是干净的。
+    if a.scrub:
+        nicks = _all_nicks(members)
+        try:
+            nicks |= {r[0] for r in pf.conn.execute(
+                "SELECT DISTINCT nick FROM members_profile WHERE nick<>''")}
+        except Exception:
+            pass
+        print(f"用 {len(nicks)} 个昵称（含历史曾用名）比对词表…")
+        rc = _scrub(pf, nicks, a.dry_run)
         pf.close()
         src.close()
         return rc
@@ -448,8 +574,10 @@ def main(argv=None):
                 use_terms = True
                 terms_n += 1
             if not a.dry_run:
+                # ats 已经从原文的 @昵称 反查出来了（关系要用），body 交给
+                # observe 时会按 all_nicks 剥掉 @ 和引用块，两件事互不干扰。
                 pf.observe(gid, qq, uid2nick.get(uid, ""), body, ts,
-                           at_list=ats, to_qq="", terms=use_terms)
+                           at_list=ats, to_qq="", terms=use_terms, nicks=all_nicks)
             kept += 1
             if a.batch and n % a.batch == 0:
                 # 水位跟着进度走：中途 Ctrl-C 或者断网，下次不用从头上重来。

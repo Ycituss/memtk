@@ -53,10 +53,10 @@ SCENES = ("日常", "调侃", "抱怨", "关心", "附和", "惊讶")
 # 一条都匹配不上——每批样本都带着 "A:" 喂进提示词，模型会把它当成
 # 「这个群的人喜欢用字母开头」。
 UID_RE = re.compile(r"^\s*[A-Z]{1,3}\s*[:：]\s*")
-# 学的是「怎么说话」，不是「跟谁说话」。样本里的 @昵称 和 [回复消息]
-# 会原样进提示词，模型很容易照着写「@某某 你好」这种带人名的句式。
-AT_RE = re.compile(r"@[^\s@，,。！？!?]{1,16}")
-BRACKET_RE = re.compile(r"\[[^\]]{1,20}\]")
+# 剥 @昵称、[回复 …]、CQ 码统一走 portrait.strip_noise。这里原来自己写了一份
+# `@[^\s…]{1,16}` + `\[[^\]]{1,20}\]`，和画像那边各演进各的：画像的方括号
+# 规则只认 1~6 字，这个认 1~20 字，同一个引用块在两个模块里剥出两种结果。
+# 学「怎么说话」的地方多一条脏样本就多学错一句，所以只留一份规则。
 
 LEARN_PROMPT = """你在研究一个 QQ 群说话的味道。下面是这个群里的一些原话（已去掉昵称和 QQ 号）：
 
@@ -355,7 +355,7 @@ def _pick_gid(scope: str, cfg, override: str = "") -> str:
         return str(override or "").strip() or scope.split(":", 1)[-1]
 
 
-def _samples(conn, scope: str, n: int) -> list[str]:
+def _samples(conn, scope: str, n: int, nicks=None) -> list[str]:
     """从记忆库里抽 n 条「像人话」的样本。
 
     一条记忆是一个 chunk：同一个人连着说的几句话，用 " / " 拼起来。
@@ -364,12 +364,22 @@ def _samples(conn, scope: str, n: int) -> list[str]:
     提示学不出任何语气。
 
     多取几倍再筛：库里三成是十来个字的系统提示，按 n 条直接取会不够用。
+
+    nicks 是群里的昵称表。@ 昵称剥不干净时，学出来的「表达」会变成一句句
+    「@某某 你怎么看」——语气没学到，人名学会了。清洗统一走 portrait 的
+    strip_noise，不要在这里另写一份正则：这个文件原来就有一套自己的 AT_RE，
+    两边规则一改就不同步，同一个坑得踩两遍。
     """
     try:
         from qq_analyze import is_noise
     except Exception:
         def is_noise(t, prev_text=None):
             return not (t or "").strip()
+    try:
+        from portrait import strip_noise
+    except Exception:
+        def strip_noise(t, nicks=None):
+            return (t or "").strip()
 
     rows = conn.execute(
         "SELECT text FROM memories WHERE scope=? AND kind='note'"
@@ -379,7 +389,7 @@ def _samples(conn, scope: str, n: int) -> list[str]:
     for r in rows:
         body = UID_RE.sub("", r["text"] or "")
         for seg in body.split(" / "):
-            seg = AT_RE.sub("", BRACKET_RE.sub("", seg)).strip()
+            seg = strip_noise(seg, nicks).strip()
             if not (6 <= len(seg) <= 70) or seg.startswith("#"):
                 continue
             if is_noise(seg):
@@ -419,6 +429,19 @@ def _scope_for(conn, cfg, gid: str, override: str = "") -> str:
     return ""
 
 
+def _nicks_for(conn, gid: str) -> set[str]:
+    """这个群出现过的昵称，给 _samples 剥 @ 用。
+
+    conn 要传 profiles.db 的连接（画像库），不是记忆库——昵称在画像库里。
+    取不到就返回空集：宁可剥不干净，也不能因为一句 SQL 让「#表达 学」整个失败。
+    """
+    try:
+        return {r["nick"] for r in conn.execute(
+            "SELECT nick FROM members_profile WHERE gid=? AND nick<>''", (str(gid),))}
+    except Exception:
+        return set()
+
+
 def teach(exp, conn, cfg, gid: str, chat_fn, llm_args,
           samples: int = 120, batch: int = 60, dry_run: bool = False) -> dict:
     """采样 + 学，命令行和聊天命令共用这一份。
@@ -433,7 +456,7 @@ def teach(exp, conn, cfg, gid: str, chat_fn, llm_args,
     if not scope:
         return {"error": f"记忆库里找不到属于 {gid} 的语料"
                          f"（scope 没对上？先用 #设置 归属群 指定主群）"}
-    got = _samples(conn, scope, int(samples))
+    got = _samples(conn, scope, int(samples), _nicks_for(exp.conn, gid))
     if not got:
         return {"error": f"scope {scope} 里没采到像人话的样本"
                          f"（都是短句或系统提示）"}
@@ -515,7 +538,7 @@ def main(argv=None):
 
     for scope in scopes:
         gid = _pick_gid(scope, cfg, a.gid)
-        samples = _samples(store.conn, scope, a.samples)
+        samples = _samples(store.conn, scope, a.samples, _nicks_for(exp.conn, gid))
         print(f"\n── {scope} → gid {gid}：采样 {len(samples)} 条，batch={a.batch}")
         if not samples:
             print("  这个 scope 没有可用样本（记忆库是空的？）")

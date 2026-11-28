@@ -129,9 +129,96 @@ MIGRATIONS = (
 # 逗号之间那几个字（「搞不定」「含水率超标」），不需要分词器。
 PHRASE_SPLIT = re.compile(r"[，。！？、；：\s,.!?;:~…/\[\]（）()\"'“”‘’【】《》<>]+")
 
-# 切分前先剥掉的噪音。不剥的话，[表情] 会贡献一个「表情」、「@水意」会贡献
-# 「水意」和「@水」——真实数据里这两类能占到群说法的一半以上，全是垃圾。
-NOISE_RE = re.compile(r"\[CQ:[^\]]*\]|\[[^\[\]]{1,6}\]|@[^\s@，,。！？!?]{1,16}")
+# ── 切分前先剥掉的噪音 ─────────────────────────────────────
+# 分层剥，每层只解决一类，别揉成一个正则：
+#   · CQ 码（[CQ:at,qq=…]）：实时消息里的 @ 是它
+#   · 引用块（[回复 张三]）：导入的历史记录里，引用回复长这样
+#   · @昵称：字符串形态的 @，或者客户端把 at 段拼进正文
+#
+# 原来是一整条 `@[^\s…]{1,16}`，实测漏得很厉害：
+#   「@厦门-阿随 你看」→ 昵称里带 `-` 能剥，但带空格的「@阿随 老板」只剥掉前半截，
+#                        残留的「老板」成了高频词；
+#   「[回复 厦门-阿随]」→ 旧的方括号规则只认 1~6 字，这条 8 个字，整块留下，
+#                        被 PHRASE_SPLIT 按 [] 和空格切开，「回复」「厦门-阿随」
+#                        双双进词表——用户看到的「口头禅是一串群昵称」就是这么来的。
+CQ_RE = re.compile(r"\[CQ:[^\]]*\]")
+REPLY_REF_RE = re.compile(r"\[回复[^\]]{0,40}\]")
+# 兜底：@ 后面跟 QQ 号，或者跟一段没有空格/标点的字符。只在昵称表没命中时生效，
+# 所以宁可保守（遇到空格、标点就停），剥不干净也比把正文一起吃掉强。
+AT_BARE_RE = re.compile(r"[@＠](?:\d{5,12}|[^\s@＠，,。！？!?、；;:：]{1,16})")
+SHORT_BRACKET_RE = re.compile(r"\[[^\[\]]{1,6}\]")
+
+# 昵称表的正则缓存。昵称集合在一轮回填里是固定的，每 40 万条消息重编译一次
+# 正则太浪费；键用 frozenset，换个昵称集合自动失效。
+_NICK_PAT_CACHE: dict[frozenset, re.Pattern | None] = {}
+_NICK_PAT_MAX = 400          # 昵称再多也只取最长的这些，正则不会膨胀到拖慢每条消息
+
+
+def _nick_at_pat(nicks) -> re.Pattern | None:
+    """把「@昵称」编译成一条正则，长昵称优先匹配。
+
+    为什么非得用昵称表：`@阿随 老板` 里的昵称含空格，`@李四你看这个` 里昵称
+    和正文连着，纯正则两头都会错——要么剥不干净，要么把正文前半句一起吃掉。
+    知道群里有哪些昵称，就能精确到字。
+    """
+    # 回填会把昵称集以 frozenset 传进来，直接拿它当键，避免每条消息都重建
+    # 一次（四十万条 × 几百个昵称的哈希，白白多花好几秒）
+    key = nicks if isinstance(nicks, frozenset) else frozenset(n for n in nicks or () if n)
+    if key in _NICK_PAT_CACHE:
+        return _NICK_PAT_CACHE[key]
+    items = sorted(key, key=len, reverse=True)[:_NICK_PAT_MAX]
+    pat = None
+    if items:
+        # 长的排前面：alternation 是「先匹配先用」，@阿随的猫 不该被 阿随 抢走
+        alt = "|".join(re.escape(n) for n in items)
+        try:
+            pat = re.compile(r"[@＠](?:" + alt + r")")
+        except re.error:
+            pat = None
+    _NICK_PAT_CACHE[key] = pat
+    return pat
+
+
+def strip_noise(text: str, nicks=None) -> str:
+    """剥掉 CQ 码、引用块、@昵称，只留人说的话。
+
+    nicks 给的是「这个群里所有出现过的昵称」，给了才能精确剥；不给就只走兜底
+    正则，能剥掉大部分，但含空格、和正文连写的昵称会留残渣。
+    """
+    t = CQ_RE.sub(" ", text or "")
+    t = REPLY_REF_RE.sub(" ", t)
+    pat = _nick_at_pat(nicks)
+    if pat is not None:
+        t = pat.sub(" ", t)
+    head = t
+    t = AT_BARE_RE.sub(" ", t)
+    # 兜底正则是贪婪的，昵称表没命中时会把「@李四你看这个」整句吃掉。
+    # 吃正文比留昵称严重得多——一个人说的话被清空，画像会直接失真。
+    # 所以剥完几乎什么都不剩时，退一步只删 @ 符号，把句子还回去。
+    if len(head.strip()) >= 4 and len(t.strip()) < 2:
+        t = re.sub(r"[@＠]", " ", head)
+    t = SHORT_BRACKET_RE.sub(" ", t)
+    return t
+
+
+def nick_hit(term: str, nicks) -> bool:
+    """这个词是不是（或包含）某人的昵称。
+
+    精确相等远远不够：全局过滤时昵称被切成 2~3 字滑窗，「厦门-阿随」会漏出
+    「厦门」「阿随」；名字只写一半也会漏。所以按「互相包含」判——词是昵称的
+    片段、昵称是词的片段，都算命中。代价是有人昵称恰好叫「搞不定」时，这个
+    真口癖会被误挡：极罕见，且误挡只是少一条词，不会说错话。
+    """
+    if not term or not nicks:
+        return False
+    if term in nicks:
+        return True
+    if len(term) < 2:
+        return False
+    for n in nicks:
+        if len(n) >= 2 and (term in n or n in term):
+            return True
+    return False
 
 # 只由这些字组成的片段没有信息量（「我也」「就是」「不是」）。用「全部字都是
 # 功能字」判，比维护一张短语黑名单稳：中文的虚词组合是穷举不完的。
@@ -179,10 +266,15 @@ COMMON_WORDS = {
 }
 
 
-def phrases(text: str, lo: int = 2, hi: int = 10) -> list[str]:
-    """切出候选短语。太短的没信息量，太长的塞不进预算。"""
+def phrases(text: str, nicks=None, lo: int = 2, hi: int = 10) -> list[str]:
+    """切出候选短语。太短的没信息量，太长的塞不进预算。
+
+    nicks 传了就先按昵称表剥 @，再切；没传也能切，只是漏网概率高一些。
+    nicks 放在第二个位置：写 `phrases(t, nicks)` 是自解释的，
+    塞在 lo/hi 后面很容易像测试里那样把昵称集当成最小长度传进去。
+    """
     out = []
-    for seg in PHRASE_SPLIT.split(NOISE_RE.sub(" ", text or "")):
+    for seg in PHRASE_SPLIT.split(strip_noise(text, nicks)):
         seg = seg.strip()
         if not (lo <= len(seg) <= hi):
             continue
@@ -381,6 +473,12 @@ class Portrait:
         self._pending = 0
         self._batch = 20          # 攒 20 次改动提交一次，别每条消息都 fsync
         self.conn = None
+        # 昵称缓存：每条消息都要用它剥 @，不能每条都查一次库。60 秒过期——
+        # 新成员进群后最多一分钟内 @ 他剥不干净，这点延迟没有任何影响。
+        self._nick_cache: dict[str, tuple[float, set[str]]] = {}
+        # 外部补进来的历史昵称（导入库里一个号换过几十个名字，全都在）。
+        # 正常运行时为空：live 消息里的 @ 早就被 parse_rich 换成 at_list 了。
+        self.nick_extra: set[str] = set()
         self._open_failed = False  # 开库失败过就别反复重试，每次报同样的错很吵
         # 构造时就明确关掉的话，连库都不建——不落一个空文件让人以为它在工作。
         # 但「关着启动、之后 #设置 画像 开」必须能生效，所以真正建库的逻辑
@@ -446,7 +544,7 @@ class Portrait:
     # ── 采集 ─────────────────────────────────────────────
     def observe(self, gid: str, qq: str, nick: str, text: str, ts: float,
                 at_list: list[str] | None = None, to_qq: str = "",
-                terms: bool = True) -> None:
+                terms: bool = True, nicks=None) -> None:
         """每条群消息调一次。纯 SQL，不调模型，正常耗时在 1 毫秒以内。
 
         at_list  这条消息 @ 了谁（关系的最强信号）
@@ -454,11 +552,13 @@ class Portrait:
         terms    要不要同时更新词表。历史回填时传 False：四十万条消息生成的
                  滑窗碎片能把 member_terms 灌到上千万行，而其中 99% 只会出现
                  一次——那是纯噪音，事后还得清理。
+        nicks    该群所有出现过的昵称，用来精确剥 @。回填时由调用方一次算好
+                 传进来（导入库里有全部历史昵称）；不传就按本库的当前昵称兜底。
         """
         if not self.enabled or not self.conn or not qq:
             return
         try:
-            self._observe(gid, qq, nick, text, ts, at_list or [], to_qq, terms)
+            self._observe(gid, qq, nick, text, ts, at_list or [], to_qq, terms, nicks)
             self._pending += 1
             if self._pending >= self._batch:
                 self.conn.commit()
@@ -467,9 +567,14 @@ class Portrait:
             # 画像是附加价值，出错只打一行，绝不打断回复
             print(f"  [portrait] 记录失败（不影响回复）: {type(e).__name__}: {e}")
 
-    def _observe(self, gid, qq, nick, text, ts, at_list, to_qq, terms=True):
+    def _observe(self, gid, qq, nick, text, ts, at_list, to_qq, terms=True, nicks=None):
         gid, qq = str(gid), str(qq)
         text = (text or "").strip()
+        # 学词和字数都只认「人说的话」：@昵称、引用块、CQ 码剥掉以后再统计。
+        # 不剥的话，被 @ 的昵称频次天然比任何口癖都高，字数也会被引用块撑虚。
+        if nicks is None:
+            nicks = self._nicks(gid)
+        clean = strip_noise(text, nicks)
         c = self.conn
         bit = _hour_bit(ts)
         # 近 30 天窗口：超过一个窗口没说话，就把「近期活跃时段」清零重算。
@@ -494,13 +599,14 @@ class Portrait:
             "                   ELSE recent_hours|excluded.recent_hours END,"
             "  recent_at=CASE WHEN ?=1 THEN excluded.recent_at"
             "                ELSE MAX(recent_at, excluded.recent_at) END",
-            (gid, qq, nick or "", len(text), ts, ts, bit, bit, ts,
-             len(text), bit, 1 if reset else 0, 1 if reset else 0))
+            (gid, qq, nick or "", len(clean), ts, ts, bit, bit, ts,
+             len(clean), bit, 1 if reset else 0, 1 if reset else 0))
 
         if terms:
             # 这个人的口头禅：整段短语 + 2~3 字滑窗，前者抓「含水率超标」，后者抓
             # 「搞不定」这种嵌在句子里的短词。两者都进同一张表，展示时再去重。
-            ps = phrases(text)
+            # 传 clean 而不是原文：@ 昵称在上一行已经按昵称表剥掉了。
+            ps = phrases(clean)
             cands = set(ps)
             for p in ps:
                 cands.update(subphrases(p))
@@ -771,7 +877,7 @@ class Portrait:
         scored = sorted(
             ((r["term"], self._weight(r["n"], r["last_at"], now)) for r in rows
              if r["term"] and r["term"][0] not in STOP_HEADS
-             and r["term"] not in nicks
+             and not nick_hit(r["term"], nicks)
              and r["term"] not in COMMON_WORDS and r["term"] not in STOP_PHRASES
              and self._weight(r["n"], r["last_at"], now) >= 1.0),
             key=lambda x: x[1], reverse=True)
@@ -846,7 +952,7 @@ class Portrait:
         # 只靠排序不够——一个人最近不说话时，三年前的口癖会独占前几名。
         nicks = self._nicks(gid)
         scored = [(t, w) for t, w in scored
-                  if w >= 1.0 and t not in nicks
+                  if w >= 1.0 and not nick_hit(t, nicks)
                   and t not in COMMON_WORDS and t not in STOP_PHRASES]
         return _dedupe_terms([{"term": t, "n": w} for t, w in scored], int(limit))
 
@@ -1009,18 +1115,43 @@ class Portrait:
             scored.sort(key=lambda x: x[1], reverse=True)
             nicks = self._nicks(gid)
             picked = _dedupe_terms(
-                [{"term": t, "n": w} for t, w in scored if t not in nicks],
+                # 用 nick_hit 而不是 `t not in nicks`：昵称被滑窗切成碎片以后
+                # （「厦门-阿随」→「厦门」「阿随」）永远不可能与昵称全等，
+                # 精确匹配挡不住历史脏词，这条兜底是给存量数据留的。
+                [{"term": t, "n": w} for t, w in scored if not nick_hit(t, nicks)],
                 int(limit) * 2)
             return picked[:int(limit)]
         except Exception:
             return []
 
-    def _nicks(self, gid: str) -> set[str]:
+    def _nicks(self, gid: str, fresh: bool = False) -> set[str]:
+        """这个群出现过的昵称。剥 @ 和过滤群说法都靠它。
+
+        缓存 60 秒：live 每条消息都要调一次，哪怕一次只查 2 毫秒，一分钟几十条
+        也是白烧；而昵称本身变化极慢，晚一分钟认出新名字毫无影响。
+        """
+        now = time.time()
+        g = str(gid)
+        hit = self._nick_cache.get(g)
+        if hit and not fresh and now < hit[0]:
+            return hit[1]
+        s = set(self.nick_extra)
         try:
-            return {r["nick"] for r in self.conn.execute(
-                "SELECT nick FROM members_profile WHERE gid=? AND nick<>''", (str(gid),))}
+            for r in self.conn.execute(
+                    "SELECT nick FROM members_profile WHERE gid=? AND nick<>''", (g,)):
+                if r["nick"]:
+                    s.add(r["nick"])
         except Exception:
-            return set()
+            pass
+        self._nick_cache[g] = (now + 60, s)
+        return s
+
+    def add_nicks(self, names) -> None:
+        """补一批外部昵称（回填时注入导入库的历史昵称）。"""
+        add = {str(n) for n in names or () if n}
+        if add:
+            self.nick_extra |= add
+            self._nick_cache.clear()
 
     def inject(self, gid: str, qq: str,
                now: float | None = None, budget: int | None = None) -> str:
