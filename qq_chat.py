@@ -636,16 +636,29 @@ class Bot:
             return None
 
     def reply(self, gid: str, text: str, msg_id: str | None = None) -> str:
-        """发群消息，返回 NapCat 给的 message_id（用作回写的幂等键）。"""
+        """发群消息，返回 NapCat 给的 message_id（用作回写的幂等键）。
+
+        返回空串 = **没发出去**。这个区分原来没有：不管成功失败都打印
+        「[reply] 正文」，日志上看着发了，群里其实一条没有。排查「@ 了不回」
+        时这种日志比没有日志更误导——它会让人去查模型和限流，而问题在网络或
+        群禁言。现在失败打 [reply ✗] 并把 NapCat 的原始响应带出来。
+        """
         segs = []
         if msg_id:
             segs.append({"type": "reply", "data": {"id": str(msg_id)}})
         segs.append({"type": "text", "data": {"text": text}})
         resp = self.api_call("send_group_msg", group_id=int(gid), message=segs)
+        if self.a.dry_run:
+            return ""
+        # 用 message_id 是否存在判断成败：status 字段各家实现不一，但发成功了
+        # 一定带 id。这是唯一能和「被风控拦下」区分开的信号。
+        mid = str(((resp or {}).get("data") or {}).get("message_id") or "") \
+            if isinstance(resp, dict) else ""
+        if not mid:
+            print(f"  [reply ✗] 没发出去（{resp}）：{text[:60]}")
+            return ""
         print(f"  [reply] {text[:80]}")
-        if isinstance(resp, dict):
-            return str(((resp.get("data") or {}).get("message_id")) or "")
-        return ""
+        return mid
 
     def send_private(self, qq: str, text: str, msg_id: str | None = None) -> str:
         """私聊发消息。私聊只用于回设置命令，不参与记忆问答。
@@ -778,6 +791,13 @@ class Bot:
         if self.is_dup(mid):
             return
 
+        # 单工作线程：一条消息慢下来（检索 + 模型常见 3~10 秒），后面的全在
+        # 队列里等。等到 20 秒以上，人早就认定「@ 了不理我」了——日志里这条
+        # 是唯一能把「没回」和「晚回」分开的证据，否则只能靠猜。
+        t_ev = float(ev.get("time") or 0)
+        if t_ev and time.time() - t_ev > 20:
+            print(f"  [delay] 这条排队 {time.time() - t_ev:.0f}s 才轮到")
+
         at_me, text, at_list, reply_id = parse_rich(ev.get("message"), self_id)
         # 命令先认出来，不管有没有 @：
         #   · 只在动词白名单里才算命令，所以「#今天的天气」照常走检索，不会被吞
@@ -880,16 +900,20 @@ class Bot:
             mode = "chatter"
 
         # 冷却只约束「被人叫」。投喂是开心时刻不该被挡，主动接话有自己的限流。
+        cd_key = (gid, qq)
         if mode == "reply":
             now = time.time()
-            key = (gid, qq)
             cooldown = float(self.cfg.get("reply.cooldown", 8.0) or 0.0)
-            if now - self.last_reply.get(key, 0.0) < cooldown:
-                print(f"  [skip] {qq} 冷却中")
+            gap = now - self.last_reply.get(cd_key, 0.0)
+            if gap < cooldown:
+                print(f"  [skip] {qq} 冷却中（{gap:.1f}s < {cooldown:g}s）")
                 return
-            self.last_reply[key] = now
 
-        self.answer(gid, qq, nick_now, text, mid, mode, fed, wrote_mid)
+        if self.answer(gid, qq, nick_now, text, mid, mode, fed, wrote_mid):
+            # 只在真发出去之后才记冷却。原来写在 answer() 之前，于是发送失败
+            # （风控、超时、群禁言）也照样占掉 8 秒——用户连着叫两次，两次都
+            # 被挡，现场就是彻底的「@ 了不理人」，而日志里两条都是「发了」。
+            self.last_reply[cd_key] = time.time()
 
     # ── 情绪识别（只认最明显的两类）─────────────────────
     def detect_mood(self, gid: str, text: str, now: float) -> None:
@@ -1066,11 +1090,14 @@ class Bot:
     # ── 生成并发送（三种来源共用）─────────────────────────
     def answer(self, gid: str, qq: str, nick_now: str, text: str,
                mid: str = "", mode: str = "reply", fed: float = 0.0,
-               wrote_mid: str | None = None):
+               wrote_mid: str | None = None) -> bool:
         """被叫 / 被投喂 / 自己插话 走同一条生成路径。
 
         投喂和主动都不检索四年历史：投喂那句「#投喂」本身没有检索价值；自己
         插话靠的是【刚才在聊什么】，那在短期上下文里，不在旧档案里。
+
+        返回「这次到底有没有真的发出去」。调用方拿它决定要不要记发言冷却——
+        返回 False 的几种情况（模型空回、发消息失败、dry-run）都不该占冷却。
         """
         who = self.idx.resolve(qq) if qq else None
         uid = "" if (not qq or qq == str(self.a.self_id)) else ((who or {}).get("uid") or "")
@@ -1081,8 +1108,7 @@ class Bot:
         print(f"\n[ask:{label}] {tag}: {(text or '')[:40]}")
 
         if mode == "reply" and not text:
-            self.reply(gid, "干嘛呀…", mid or None)
-            return
+            return bool(self.reply(gid, "干嘛呀…", mid or None))
 
         memory = ""
         if mode == "reply" and text:
@@ -1159,7 +1185,7 @@ class Bot:
         if self.a.dry_run:
             print("  [dry-run] system ↓\n" + sys_p
                   + "\n  [dry-run] user ↓\n" + user + "\n  [dry-run] 未调用模型")
-            return
+            return False
 
         try:
             ans = M.chat(
@@ -1172,14 +1198,20 @@ class Bot:
         except Exception as e:
             print(f"  [llm] 调用失败: {type(e).__name__}: {e}")
             if mode == "reply":
-                self.reply(gid, "脑子卡住了…等下再说。", mid or None)
-            return
+                return bool(self.reply(gid, "脑子卡住了…等下再说。", mid or None))
+            return False
 
         ans_text = clean_reply(ans, max_chars)
         if not ans_text:
+            # 模型回了空串（多数是内容审核拦了）。不发，也不占冷却——
+            # 否则这句被拦之后 8 秒内再叫一次，会连兜底话都说不上。
             print("  [llm] 返回空文本，这次不发")
-            return
+            return False
         rid = self.reply(gid, ans_text, mid or None)
+        if not rid:
+            # 没发出去：不记「回过他」、不扣饭、不写进上下文。否则画像里会多出
+            # 一批「我回过他 N 次」，而群里根本没这句——统计和记忆同时失真。
+            return False
         # 「我回过他几次」是判断亲近度的另一半：只说「喊过我几次」会把单方面
         # 叨叨的人算成熟人，加上往返次数才准。
         if self.profile:
@@ -1194,6 +1226,7 @@ class Bot:
                             time.time(), rid or f"bot-{mid}", "bot"):
             print("  [live] 这条回答也入库了")
         self.persona.save()
+        return True
 
     def charge_bowl(self, gid: str, fed: float = 0.0) -> float:
         """回完话结算白饭，返回结算后的余额。
