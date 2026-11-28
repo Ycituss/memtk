@@ -150,7 +150,7 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #设置 模型 deepseek-flash
 以上三项发「#设置 key 清空」可恢复成跟随环境变量
 #人物         看说话最多的人（私聊里默认看主群；要看别的群把群号写在最前面）
-#人物 123456   看某个人的画像，也可以 #人物 昵称
+#人物 123456   看某个人的详细画像（也可以 #人物 昵称；末尾加「简」只看一句话）
 #人物 张三 李四  看两个人熟不熟（谁主动找谁、来往对不对等）
 #说法         看这个群反复出现的说法，这些词会拼进提示词
 #画像         画像采集规模、注入预算、自我认知开关
@@ -361,25 +361,43 @@ class Admin:
             for r in rows:
                 card = p.member_card(gid, r["qq"]) or "（还没什么可说的）"
                 lines.append(f"· {r['nick'] or r['qq']}：{card}")
-            lines.append("要看某个人发 #人物 QQ号 或 #人物 昵称")
+            lines.append("要看某个人发 #人物 QQ号 或 #人物 昵称（默认给详细卡片）")
             return "\n".join(lines)
 
-        kw = " ".join(args).strip()
+        # 详略开关：默认详细——发这条命令就是想了解一个人，「一句话」留作备选。
+        # 放在最前面剥掉，否则「#人物 123456 简」会被当成「123456 和 简熟不熟」。
+        words = list(args)
+        verbose = True
+        tail = words[-1].lower() if words else ""
+        if tail in ("简", "简版", "一句", "brief", "short"):
+            verbose = False
+            words.pop()
+        elif tail in ("详", "详细", "全", "detail", "full"):
+            words.pop()
+        if not words:
+            return "看谁？发 #人物 QQ号（详细）或 #人物 QQ号 简"
+
+        kw = " ".join(words).strip()
 
         # 两个人名当参数时，查的是「这俩人熟不熟」。昵称里可能有空格，
         # 所以先试着在第一个空格处切开——两边都能找到人才按两人处理。
-        if len(args) >= 2:
-            a_hit = p.find_member(gid, args[0])
-            b_hit = p.find_member(gid, " ".join(args[1:])) if a_hit else None
+        if len(words) >= 2:
+            a_hit = p.find_member(gid, words[0])
+            b_hit = p.find_member(gid, " ".join(words[1:])) if a_hit else None
             if a_hit and b_hit and a_hit["qq"] != b_hit["qq"]:
                 return self._two(p, gid, a_hit, b_hit)
 
         hit = p.find_member(gid, kw)
         if not hit:
             return f"没找到「{kw}」的记录。可能他没说过话，或者昵称不一样"
+        head = f"{hit['nick'] or hit['qq']}（{hit['qq']}）"
+        if verbose:
+            detail = p.member_detail(gid, hit["qq"])
+            if detail:
+                return f"{head}\n{detail}"
         # 关系不用另外拼：member_card 里已经带「常主动找谁」了，再加一遍会重复
         card = p.member_card(gid, hit["qq"]) or "（数据太少，说不上什么）"
-        return f"{hit['nick'] or hit['qq']}（{hit['qq']}）\n{card}"
+        return f"{head}\n{card}"
 
     def _two(self, p, gid: str, a: dict, b: dict) -> str:
         """两个人的关系。原先 relationship() 写好了却没接进来，

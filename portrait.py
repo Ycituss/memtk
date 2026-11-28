@@ -290,6 +290,59 @@ def _active_hours(mask: int) -> str:
     return f"常在{best}" if best_n > 0 else ""
 
 
+def _hour_ranges(mask: int, limit: int = 3) -> str:
+    """24 位掩码 → 「20-23 点、12-13 点」。
+
+    _active_hours 只回答「上午还是晚上」，够提示词用；人看详细卡片时想知道
+    具体钟点——「他 8 点在线还是 11 点在线」直接决定现在发消息会不会有人回。
+
+    只列最长的三段：掩码里常混着零散的单点，全列出来是一串乱码。
+    """
+    if not mask:
+        return ""
+    hours = [h for h in range(24) if mask & (1 << h)]
+    segs: list[tuple[int, int]] = []
+    lo = hi = hours[0]
+    for h in hours[1:]:
+        if h == hi + 1:
+            hi = h
+            continue
+        segs.append((lo, hi))
+        lo = hi = h
+    segs.append((lo, hi))
+    segs.sort(key=lambda s: (-(s[1] - s[0]), s[0]))
+    picked = sorted(segs[:int(limit)])
+    return "、".join(f"{a} 点" if a == b else f"{a}-{b} 点" for a, b in picked)
+
+
+def _ymd(ts: float) -> str:
+    """时间戳 → 2022-02-19 21:03（北京时间）。"""
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(float(ts) + 8 * 3600))
+
+
+def _md(ts: float) -> str:
+    """时间戳 → 11-20，用在「最近 11-20」这种短标记上。"""
+    return time.strftime("%m-%d", time.gmtime(float(ts) + 8 * 3600))
+
+
+def _ago(ts: float, now: float) -> str:
+    """「多久以前」说成人话。"""
+    if not ts:
+        return "没记录"
+    d = (now - float(ts)) / 86400
+    if d < 1 / 24:
+        return "刚刚"
+    if d < 1:
+        return f"{max(1, int((now - float(ts)) / 3600))} 小时前"
+    if d < 2:
+        return "昨天"
+    if d < 40:
+        return f"{int(d)} 天前"
+    if d < 720:
+        return f"{int(d // 30)} 个月前"
+    return f"{int(d // 365)} 年前"
+
+
 def _dedupe_terms(rows, limit: int) -> list[str]:
     """按次数排序后压掉互为子串的碎片。
 
@@ -617,6 +670,137 @@ class Portrait:
         except Exception as e:
             print(f"  [portrait] 取画像失败: {e}")
             return ""
+
+    def member_detail(self, gid: str, qq: str, now: float | None = None,
+                      terms: int = 6, rels: int = 5) -> str:
+        """某个人的详细卡片（#人物 QQ 用）。全部本地统计，不调模型。
+
+        和 member_card 的分工：那个要塞进提示词，只有一句话、100 token 内的预算；
+        这个是给人看的，可以铺开——但每一行都必须是库里真有的数，没有的项直接
+        不写，绝不补一句「大概是个挺活跃的人」这种模型味的废话。
+
+        顺序是按「查一个人时想先知道什么」排的：说了多少话 → 什么时候在 →
+        他爱说什么 → 跟我和群里谁近。
+        """
+        if not self.enabled or not self.conn or not qq:
+            return ""
+        now = time.time() if now is None else now
+        try:
+            r = self.conn.execute(
+                "SELECT * FROM members_profile WHERE gid=? AND qq=?",
+                (str(gid), str(qq))).fetchone()
+            if not r:
+                return ""
+            msg_n = int(r["msg_n"] or 0)
+            char_n = int(r["char_n"] or 0)
+            first_at = float(r["first_at"] or 0)
+            last_at = float(r["last_at"] or 0)
+            lines: list[str] = []
+
+            bits = [f"说话：{msg_n} 条"]
+            if char_n:
+                avg = f"（平均 {char_n // msg_n} 字/条）" if msg_n else ""
+                bits.append(f"合计 {char_n:,} 字{avg}")
+            lines.append("｜".join(bits))
+            if first_at:
+                lines.append(f"第一次：{_ymd(first_at)}")
+                lines.append(f"最后一次：{_ymd(last_at)}（{_ago(last_at, now)}）")
+                span = _span_text(first_at, last_at, now)
+                if span:
+                    lines.append(f"跨度：{span}")
+
+            hist = _hour_ranges(int(r["hours"] or 0))
+            if hist:
+                lines.append(f"作息（全部）：{hist}")
+            # 近 30 天单独一行：「以前晚上在线、现在改成凌晨」这种人换班、
+            # 换时区的情况很常见，只看历史掩码会一直给旧答案。
+            if int(_val(r, "recent_hours") or 0):
+                lines.append(f"作息（近 30 天）：{_hour_ranges(int(r['recent_hours']))}")
+
+            ts = self._term_details(gid, qq, limit=int(terms))
+            if ts:
+                lines.append("口头禅：")
+                for term, n, last in ts:
+                    lines.append(f"  · {term} ×{n}，最近 {_md(last)}")
+
+            feed_n = int(r["feed_n"] or 0)
+            atb = int(r["at_bot_n"] or 0)
+            got = int(r["got_n"] or 0)
+            bits = []
+            if feed_n:
+                bits.append(f"喂过你 {feed_n} 碗饭")
+            if atb:
+                bits.append(f"喊过你 {atb} 次")
+            if got:
+                bits.append(f"你回过他 {got} 次")
+            if bits:
+                lines.append("跟你的往来：" + "，".join(bits))
+
+            rel = self._top_relations(gid, qq, now=now, limit=int(rels))
+            if rel:
+                lines.append("群里最常来往：")
+                for b, out, inn, last in rel:
+                    nm = self._nick(gid, b) or b
+                    # 方向和 member_card 里同一套逻辑：一头热和互相搭话是两种人
+                    if out > inn * 2:
+                        way = "主要他主动"
+                    elif inn > out * 2:
+                        way = "主要对方主动"
+                    else:
+                        way = "有来有回"
+                    lines.append(f"  · {nm}：约 {int(round(out + inn))} 次（{way}），最近 {_md(last)}")
+
+            return "\n".join(lines)
+        except Exception as e:
+            print(f"  [portrait] 取详细画像失败: {type(e).__name__}: {e}")
+            return ""
+
+    def _term_details(self, gid: str, qq: str, limit: int = 6) -> list[tuple[str, int, float]]:
+        """口头禅的明细版：返回 (词, 原始次数, 最后一次)。
+
+        排序仍按半衰期加权（理由见 _weight），但显示给原始次数——「搞不定 ×42」
+        是事实，「加权 12.7」只有我自己看得懂。
+        """
+        min_n = int(self.cfg.get("portrait.member_term_min", 3))
+        now = time.time()
+        rows = self.conn.execute(
+            "SELECT term, n, last_at FROM member_terms WHERE gid=? AND qq=? AND n>=?"
+            " AND length(term)<=6 ORDER BY n DESC, length(term) DESC LIMIT 48",
+            (str(gid), str(qq), min_n)).fetchall()
+        nicks = self._nicks(gid)
+        scored = sorted(
+            ((r["term"], self._weight(r["n"], r["last_at"], now)) for r in rows
+             if r["term"] and r["term"][0] not in STOP_HEADS
+             and r["term"] not in nicks
+             and r["term"] not in COMMON_WORDS and r["term"] not in STOP_PHRASES
+             and self._weight(r["n"], r["last_at"], now) >= 1.0),
+            key=lambda x: x[1], reverse=True)
+        raw = {r["term"]: (int(r["n"]), float(r["last_at"])) for r in rows}
+        picked = _dedupe_terms([{"term": t, "n": w} for t, w in scored], int(limit))
+        return [(t, raw[t][0], raw[t][1]) for t in picked if t in raw]
+
+    def _top_relations(self, gid: str, qq: str, now: float | None = None,
+                       limit: int = 5) -> list[tuple[str, float, float, float]]:
+        """他跟谁来往最多：返回 (对方 QQ, 他主动的加权次数, 对方主动的, 最后时间)。
+
+        门槛和 relations_text 一致（加权 3 次），免得命令里显示的名单
+        和提示词里说的「常找谁」对不上——两处口径不同最难解释。
+        """
+        now = time.time() if now is None else now
+        try:
+            rows = self.conn.execute(
+                "SELECT b, n_out, n_in, last_at FROM relations WHERE gid=? AND a=?"
+                " ORDER BY n DESC LIMIT 40", (str(gid), str(qq))).fetchall()
+        except Exception:
+            return []
+        scored = []
+        for r in rows:
+            out = self._weight(r["n_out"], r["last_at"], now)
+            inn = self._weight(r["n_in"], r["last_at"], now)
+            if out + inn * 0.5 >= 3:
+                scored.append((r["b"], out, inn, float(r["last_at"] or 0)))
+        scored.sort(key=lambda x: -(x[1] + x[2]))
+        return scored[:int(limit)]
 
     def _half_life(self) -> float:
         """词表与关系的半衰期（天）。0 或负数 = 不衰减，退回纯次数排序。"""
