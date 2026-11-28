@@ -566,7 +566,7 @@ class Portrait:
     # ── 采集 ─────────────────────────────────────────────
     def observe(self, gid: str, qq: str, nick: str, text: str, ts: float,
                 at_list: list[str] | None = None, to_qq: str = "",
-                terms: bool = True, nicks=None) -> None:
+                terms: bool = True, nicks=None, n_msg: int = 1) -> None:
         """每条群消息调一次。纯 SQL，不调模型，正常耗时在 1 毫秒以内。
 
         at_list  这条消息 @ 了谁（关系的最强信号）
@@ -576,11 +576,16 @@ class Portrait:
                  一次——那是纯噪音，事后还得清理。
         nicks    该群所有出现过的昵称，用来精确剥 @。回填时由调用方一次算好
                  传进来（导入库里有全部历史昵称）；不传就按本库的当前昵称兜底。
+        n_msg    这段 text 里装了几条消息。实时路径永远 1；回填必须传真实条数，
+                 因为一条记忆是一个 chunk（同一个人连着说的几句用 " / " 拼的）。
+                 不传就会把「连说 5 句」记成「说了 1 句」——#人物 里的「说话 N 条」
+                 因此长期偏低两成以上，实测 341 块 = 424 条。
         """
         if not self.enabled or not self.conn or not qq:
             return
         try:
-            self._observe(gid, qq, nick, text, ts, at_list or [], to_qq, terms, nicks)
+            self._observe(gid, qq, nick, text, ts, at_list or [], to_qq, terms,
+                          nicks, max(1, int(n_msg)))
             self._pending += 1
             if self._pending >= self._batch:
                 self.conn.commit()
@@ -589,7 +594,8 @@ class Portrait:
             # 画像是附加价值，出错只打一行，绝不打断回复
             print(f"  [portrait] 记录失败（不影响回复）: {type(e).__name__}: {e}")
 
-    def _observe(self, gid, qq, nick, text, ts, at_list, to_qq, terms=True, nicks=None):
+    def _observe(self, gid, qq, nick, text, ts, at_list, to_qq, terms=True, nicks=None,
+                 n_msg=1):
         gid, qq = str(gid), str(qq)
         text = (text or "").strip()
         # 学词和字数都只认「人说的话」：@昵称、引用块、CQ 码剥掉以后再统计。
@@ -610,10 +616,10 @@ class Portrait:
         c.execute(
             "INSERT INTO members_profile(gid,qq,nick,msg_n,char_n,first_at,last_at,"
             " hours,recent_hours,recent_at)"
-            " VALUES(?,?,?,1,?,?,?,?,?,?)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(gid,qq) DO UPDATE SET"
             "  nick=CASE WHEN excluded.nick<>'' THEN excluded.nick ELSE members_profile.nick END,"
-            "  msg_n=msg_n+1, char_n=char_n+?,"
+            "  msg_n=msg_n+?, char_n=char_n+?,"
             "  first_at=CASE WHEN first_at=0 THEN excluded.first_at ELSE first_at END,"
             "  last_at=MAX(last_at, excluded.last_at),"
             "  hours=hours|?,"
@@ -621,8 +627,8 @@ class Portrait:
             "                   ELSE recent_hours|excluded.recent_hours END,"
             "  recent_at=CASE WHEN ?=1 THEN excluded.recent_at"
             "                ELSE MAX(recent_at, excluded.recent_at) END",
-            (gid, qq, nick or "", len(clean), ts, ts, bit, bit, ts,
-             len(clean), bit, 1 if reset else 0, 1 if reset else 0))
+            (gid, qq, nick or "", n_msg, len(clean), ts, ts, bit, bit, ts,
+             n_msg, len(clean), bit, 1 if reset else 0, 1 if reset else 0))
 
         if terms:
             # 这个人的口头禅：整段短语 + 2~3 字滑窗，前者抓「含水率超标」，后者抓

@@ -313,6 +313,76 @@ def _scrub(pf, nicks: set[str], dry_run: bool = False, show: int = 12) -> int:
     return 0
 
 
+def _fix_count(pf, src, uid2qq, scopes, cfg, override="", dry_run=False) -> int:
+    """把「说话 N 条」从记忆块数改成真实消息条数。
+
+    一条记忆是一个 chunk：同一个人连着说的几句被 " / " 拼在一起（见
+    qq_import.build_chunk_text）——检索单元要比单条消息长一点才有上下文。
+    回填最初每块只 +1，于是 msg_n 数的是「记忆块」而不是「发言」：实测某人
+    341 块对应 424 条，少两成。#人物 读到 360 就觉得「我不可能只说这么点」。
+
+    块内分隔符是固定的 " / "，数它就能还原条数。正文本身偶尔带 " / "
+    （路径、日期）会让结果偏高一点点，但比系统性少两成好得多。
+    """
+    if not pf.conn:
+        print("画像库没打开，没法修正")
+        return 1
+
+    from collections import defaultdict
+    n_msg: dict[tuple[str, str], int] = defaultdict(int)
+    n_block: dict[tuple[str, str], int] = defaultdict(int)
+    skipped = 0
+    for scope in scopes:
+        gid = _pick_gid(scope, cfg, override)
+        for r in src.execute(
+                "SELECT text FROM memories WHERE scope=? AND kind='note'", (scope,)):
+            m = UID_RE.match(r["text"] or "")
+            if not m:
+                skipped += 1
+                continue
+            qq = uid2qq.get(m.group(1), "")
+            if not qq:
+                skipped += 1
+                continue
+            n_msg[(gid, qq)] += m.group(2).count(" / ") + 1
+            n_block[(gid, qq)] += 1
+
+    if not n_msg:
+        print("记忆库里没有可统计的块")
+        return 1
+
+    before: dict[tuple[str, str], int] = {}
+    for k in n_msg:
+        row = pf.conn.execute(
+            "SELECT msg_n FROM members_profile WHERE gid=? AND qq=?", (k[0], k[1])).fetchone()
+        before[k] = int(row["msg_n"] or 0) if row else 0
+
+    if not dry_run:
+        for (gid, qq), n in n_msg.items():
+            pf.conn.execute(
+                "UPDATE members_profile SET msg_n=? WHERE gid=? AND qq=?", (n, gid, qq))
+        pf.conn.commit()
+
+    tot_b, tot_a = sum(before.values()), sum(n_msg.values())
+    print(f"\n修正结果（{'未写入' if dry_run else '已写入'}）：")
+    print(f"  {sum(n_block.values()):,} 个记忆块 → 还原成 {tot_a:,} 条消息")
+    if tot_b:
+        print(f"  msg_n 合计 {tot_b:,} → {tot_a:,}（+{(tot_a - tot_b) / tot_b * 100:.1f}%）")
+    if skipped:
+        print(f"  跳过 {skipped:,} 条（解析不出 uid，或反查不到 QQ）")
+
+    print("\n  差得最多的几个人：")
+    for b, a, (gid, qq) in sorted(((before[k], n_msg[k], k) for k in n_msg),
+                                 key=lambda x: x[1] - x[0], reverse=True)[:8]:
+        row = pf.conn.execute(
+            "SELECT nick FROM members_profile WHERE gid=? AND qq=?", (gid, qq)).fetchone()
+        nm = (row["nick"] if row and row["nick"] else qq)[:14]
+        print(f"    {nm:16s} {b:>6} → {a:>6} 条")
+    if dry_run:
+        print("\n--dry-run：什么都没写，去掉这个参数才会真改")
+    return 0
+
+
 def _regid(pf, old: str, new: str) -> int:
     """把画像库里 old 这个 gid 的全部数据改成 new。
 
@@ -385,6 +455,8 @@ def main(argv=None):
                     help="先删掉这个群的画像再重算（配合 --fix-time，让「认识多久」变对）")
     ap.add_argument("--scrub", action="store_true",
                     help="清掉词表里混进去的群昵称、@ 和引用块残渣（不重跑回填）")
+    ap.add_argument("--fix-count", action="store_true",
+                    help="把「说话 N 条」从记忆块数改成真实消息条数（不重跑回填）")
     ap.add_argument("--embed", action="store_true", help="顺带给记忆生成向量")
     ap.add_argument("--embed-only", action="store_true",
                     help="只补向量，不碰画像（补向量时用这个，别用 --embed）")
@@ -509,6 +581,13 @@ def main(argv=None):
         src.close()
         return 1
 
+    # 只改计数口径（块 → 条），不重跑回填：重跑要一个多小时，而这个几秒钟。
+    if a.fix_count:
+        rc = _fix_count(pf, src, uid2qq, scopes, cfg, a.gid, a.dry_run)
+        pf.close()
+        src.close()
+        return rc
+
     terms_cut = 0.0
     if a.terms_all:
         terms_cut = 0.0
@@ -576,8 +655,11 @@ def main(argv=None):
             if not a.dry_run:
                 # ats 已经从原文的 @昵称 反查出来了（关系要用），body 交给
                 # observe 时会按 all_nicks 剥掉 @ 和引用块，两件事互不干扰。
+                # n_msg 传块内真实句数：一条记忆是「这个人连着说的几句」拼的，
+                # 不传的话「说话 N 条」永远只是块数，比真实发言少两成。
                 pf.observe(gid, qq, uid2nick.get(uid, ""), body, ts,
-                           at_list=ats, to_qq="", terms=use_terms, nicks=all_nicks)
+                           at_list=ats, to_qq="", terms=use_terms, nicks=all_nicks,
+                           n_msg=body.count(" / ") + 1)
             kept += 1
             if a.batch and n % a.batch == 0:
                 # 水位跟着进度走：中途 Ctrl-C 或者断网，下次不用从头上重来。

@@ -479,6 +479,31 @@ docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_
 60 天，所以群说法会从三十多万个降到几千个——这才是「这个群现在的调调」。
 想要全历史的说法就加 `--terms-all`（85 分钟）。
 
+**「说话 N 条」数的是记忆块，不是发言条数。** 一条记忆是一个 chunk：同一个人
+连着说的几句被 `" / "` 拼在一起（检索单元要比单条消息长一点才有上下文）。回填
+最早每块只 `+1`，于是 `#人物` 读到的是块数——实测某人 341 块对应 424 条，少两成。
+1.3.3 起回填按块内句数累加，老数据用一条命令校正（几秒，不用重跑回填）：
+
+```bash
+# 先看差多少
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --fix-count --dry-run'
+# 确认后真写
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --fix-count'
+```
+
+别拿成员库的 `msg_count` 当基准：重复导入同一段记录时 `memories` 靠 salt 幂等
+不涨，`uid_for` 却每条都 `+1`，那个数会虚高（本地副本实测高 37%）。
+
+**词表里的群昵称要清一次。** 清洗规则改了，存量数据不会自己变干净。1.3.1 起：
+
+```bash
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --scrub --dry-run'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --scrub'
+```
+
+`--scrub` 只删词表里含昵称/`@`/`[回复 …]` 的条目和带人名的表达，几秒钟，
+不重跑回填，也不动 `msg_n`。
+
 **画像记在哪个群号上，必须和运行时一致。** 记忆库是单 scope 的，而 scope 是
 人起的名字（默认 `group:bt`，见 `qq_chat.py` 的 `--scope`），里面没有「这是
 哪个群」的信息。回填只能靠下面四步决定 gid，从可信到不可信：
