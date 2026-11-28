@@ -1,6 +1,6 @@
 {
   "_readme": "部署前把 admins 改成你自己的 QQ 号（可填多个，不能是机器人号），groups 改成机器人生效的群（也可多个）。listen_only 是「只听群」：消息照记进记忆库，但绝不在那里发言（不回复、不接话、不认命令）。传到服务器 /opt/qqbot/data/bot_config.json。改完在 QQ 里发 #重载 就生效，也可以直接用管理命令改，改完会自动写回这里。llm 三项留空表示跟随环境变量 MEMKIT_*，填了就以这里为准；这个文件里有 key，别提交到公开仓库。persona 管白饭（token）和情绪，chatter 管主动接话的频率，portrait 管画像（谁是谁、谁跟谁熟、群里怎么说），画像全是本地统计不花 token。",
-  "version": 9,
+  "version": 10,
   "admins": [
     "10000001"
   ],
@@ -61,6 +61,11 @@
     "cooldown": 8.0,
     "max_chars": 150,
     "max_tokens": 800,
-    "temperature": 0.7
+    "temperature": 0.7,
+    "quote_as_at": true
+  },
+  "log": {
+    "recv": false,
+    "at_probe": true
   }
 }

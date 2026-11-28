@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 9
+CONFIG_VERSION = 10
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -155,6 +155,17 @@ DEFAULTS = {
         # 且库里得先有向量（跑 backfill.py --embed-only）。每次回复多一次
         # embeddings 调用，约 100ms；嫌慢就把这项关掉。
         "embed": True,
+        # 引用回复我发过的消息，算不算「在叫我」。QQ 里长按消息选「回复」
+        # 并不会自动带上 @，所以只认 @ 的话，「明明在回我却不理人」会一直
+        # 发生，而且日志里一点痕迹都没有。默认算（这是明确的对话意图）；
+        # 嫌吵就关掉，关了以后引用回复只在日志里留一行 [at?]。
+        "quote_as_at": True,
+    },
+    # 排查用的日志开关。默认全关：正常运行时每行日志都该有信息量。
+    # 唯一的作用是在「@ 了不理人」这类问题上把黑盒打开几分钟。
+    "log": {
+        "recv": False,       # 每条群消息打一行（谁说的、有没有 @ 我、多少字）
+        "at_probe": True,    # 有 @ 但没认出是我时打一行 [at?]（条件极窄，默认开）
     },
     # 表达：离线学「这个群怎么说话」，运行时零模型调用地挑几条当调子。
     # 学是显式动作（python expression.py learn），不会在聊天里偷偷跑。
@@ -214,7 +225,9 @@ NUM_RULES = {
 BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
               "chatter.echo_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
-              "reply.embed", "expression.enabled", "expression.inject")
+              "reply.embed", "reply.quote_as_at",
+              "log.recv", "log.at_probe",
+              "expression.enabled", "expression.inject")
 
 READ_ME = (
     "qq_chat 的运行时设置。改完在 QQ 里发 #重载 就生效，"

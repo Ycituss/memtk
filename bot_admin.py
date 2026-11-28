@@ -88,6 +88,11 @@ SET_KEYS = {
     "复读开关": "chatter.echo_enabled", "跟队形": "chatter.echo_enabled",
     "复读间隔": "chatter.echo_gap_min", "复读长度": "chatter.echo_max_len",
     "最短": "chatter.min_len", "长度门槛": "chatter.min_len",
+    # 「引用回复我」算不算在叫我。默认算；关了以后引用回复只在日志里留一行
+    "引用算@": "reply.quote_as_at", "引用算at": "reply.quote_as_at",
+    "引用回复": "reply.quote_as_at",
+    # 排查用：把每条群消息打一行（谁、有没有 @ 我、多少字），查完记得关
+    "收信日志": "log.recv", "收信": "log.recv",
     # 画像三项。注意「画像」在这里是配置键（#设置 画像 关），
     # 单独发 #画像 走的是查看统计的动词分支，两者不冲突。
     "画像": "portrait.enabled", "注入": "portrait.inject",
@@ -915,6 +920,7 @@ class Admin:
                     f"接话限流有中文名：频率/上限（每小时几次）、间隔（几分钟）、冒泡（静默几分钟）\n"
                     f"复读（+1）：复读（连刷几次）、复读开关、复读间隔（分钟）、复读长度\n"
                     f"免打扰：静音起 / 静音止（钟点 0-23，默认 0 到 9 不冒）\n"
+                    f"认人：引用算@（引用回复我算不算在叫我，默认开）、收信日志（每条群消息打一行，默认关）\n"
                     f"例：#设置 字数 150 / #设置 主动 关 / #设置 概率 0.03 / #设置 频率 4")
 
         key = args[0].lower()

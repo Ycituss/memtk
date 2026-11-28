@@ -188,6 +188,43 @@ def parse_message(message, self_id: str) -> tuple[bool, str]:
     return at_me, text
 
 
+_FULL2HALF = str.maketrans("０１２３４５６７８９", "0123456789")
+
+
+def raw_at_qqs(message) -> list[str]:
+    """消息里所有被 @ 的号，不做任何过滤。
+
+    parse_rich 会把「@ 了我」的那个号从 at_list 里剔掉（关系模块只关心别人），
+    所以想知道「他到底 @ 了谁」只能用这个。排查「@ 了不理人」时它是最直接的
+    证据：一个号都没有，说明他其实没 @ 机器人。
+    """
+    if isinstance(message, str):
+        return AT_CQ.findall(message)
+    out = []
+    for seg in message or []:
+        if isinstance(seg, dict) and seg.get("type") == "at":
+            q = str((seg.get("data") or {}).get("qq") or "")
+            if q:
+                out.append(q)
+    return out
+
+
+def near_self_id(self_id: str, qs: list[str]) -> str:
+    """at 名单里有个号「像 self_id 但不完全相等」，返回那个号。
+
+    真踩过的坑：全角数字、前后空格、前导零。用 `==` 比时它们一个都不认，
+    而人眼看日志只会觉得「明明 @ 的就是它」。
+    """
+    def norm(s: str) -> str:
+        return str(s).strip().translate(_FULL2HALF).lstrip("0")
+
+    want = norm(self_id)
+    for q in qs or ():
+        if q != self_id and want and norm(q) == want:
+            return q
+    return ""
+
+
 def parse_rich(message, self_id: str) -> tuple[bool, str, list[str], str]:
     """在 parse_message 之上多给两样东西：@ 了谁、在回复哪条消息。
 
@@ -260,6 +297,10 @@ class Bot:
         # 只留最近 400 条，够覆盖群里的正常引用范围，又不至于常驻几万条。
         self.mid_owner: dict[str, str] = {}
         self._mid_order: deque = deque()
+        # 自己发出去的消息 id → 时间。用来认「引用回复我」：QQ 里长按消息选
+        # 「回复」并不会自动带上 @，只认 @ 的话「明明在回我却不理人」会一直
+        # 发生，而且日志里一点痕迹都没有。
+        self.my_mids: dict[str, float] = {}
         self._reflect_count: dict[str, int] = {}   # 群号 → 距上次自我总结过了几条消息
         self.group_names: dict[str, str] = {}   # 群号 → 群名，懒加载
         self._last_idle_check = 0.0
@@ -658,7 +699,24 @@ class Bot:
             print(f"  [reply ✗] 没发出去（{resp}）：{text[:60]}")
             return ""
         print(f"  [reply] {text[:80]}")
+        self.note_my_mid(mid)
         return mid
+
+    def note_my_mid(self, mid: str) -> None:
+        """记下自己刚发出去的消息 id，只留最近 200 条、一小时内。
+
+        引用回复基本都是即时的；留太多旧 id 会把「他回复我三小时前那句话」
+        也算成在叫我——那已经不是对话，是考古。
+        """
+        if not mid:
+            return
+        now = time.time()
+        self.my_mids[mid] = now
+        if len(self.my_mids) > 200:
+            for k in [k for k, v in self.my_mids.items() if now - v > 3600]:
+                self.my_mids.pop(k, None)
+            while len(self.my_mids) > 200:
+                self.my_mids.pop(next(iter(self.my_mids)), None)
 
     def send_private(self, qq: str, text: str, msg_id: str | None = None) -> str:
         """私聊发消息。私聊只用于回设置命令，不参与记忆问答。
@@ -815,6 +873,28 @@ class Bot:
         if not self.cfg.watches(gid):
             return
 
+        # ── 「@ 了我」的另外两个来源 ──
+        # 原来只认 at 段里 qq == self_id 这一种，于是两种很常见的情形成了
+        # 彻底的黑盒：① QQ 里长按消息选「回复」根本不会自动带 @；② at 段里
+        # 的号带全角数字或前导零时 == 比不过。两者的表现完全一样——群里明明
+        # 在叫我，日志里一行都没有——只能靠猜。
+        raw_at = raw_at_qqs(ev.get("message"))
+        if not at_me and reply_id and reply_id in self.my_mids:
+            if self.cfg.get("reply.quote_as_at", True):
+                at_me = True
+                print(f"  [at] {qq} 引用回复了我刚发的那条，按被叫处理")
+            else:
+                print(f"  [at?] {qq} 引用回复了我，但 reply.quote_as_at 关着，不回")
+        if not at_me and self.cfg.get("log.at_probe", True):
+            near = near_self_id(self_id, raw_at)
+            if near:
+                print(f"  [at?] @ 名单里是 {near!r}，我的号是 {self_id!r}，"
+                      f"不完全相等所以没认出来")
+        if self.cfg.get("log.recv", False):
+            print(f"  [recv] 群{gid} {qq} @我={int(at_me)}"
+                  f" @名单={raw_at or '无'} 引用={reply_id[:8] or '-'}"
+                  f" {len(text or '')}字 {(text or '')[:24]}")
+
         # 管理命令只认私聊：群里发命令一律不回应，连 @ 了也不回应。
         # 原来这里是「@ 了就执行并回复」，于是 #表达 学 在群里回了一句
         # 「只能在私聊触发」——那句提示看着像友好，实际三头不占好：
@@ -844,7 +924,10 @@ class Bot:
                 s_sender = ev.get("sender") or {}
                 sil_nick = s_sender.get("card") or s_sender.get("nickname") or ""
                 if self.safe_record(qq, sil_nick, text, sil_ts, mid, "human"):
-                    print(f"  [live] 记下 {qq} 的 {len(text)} 字（只听群，不回应）")
+                    # 标出「这条 @ 了我」：只听群里 @ 是不会有任何回应的，
+                    # 不写清楚的话，现场看到的就是「@ 了不理人」。
+                    print(f"  [live] 记下 {qq} 的 {len(text)} 字"
+                          f"（只听群，不回应{('；这条 @ 了我' if at_me else '')}）")
             return
 
         ts = ev_ts(ev)
