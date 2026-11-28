@@ -148,35 +148,58 @@ REPLY_REF_RE = re.compile(r"\[回复[^\]]{0,40}\]")
 AT_BARE_RE = re.compile(r"[@＠](?:\d{5,12}|[^\s@＠，,。！？!?、；;:：]{1,16})")
 SHORT_BRACKET_RE = re.compile(r"\[[^\[\]]{1,6}\]")
 
-# 昵称表的正则缓存。昵称集合在一轮回填里是固定的，每 40 万条消息重编译一次
-# 正则太浪费；键用 frozenset，换个昵称集合自动失效。
-_NICK_PAT_CACHE: dict[frozenset, re.Pattern | None] = {}
-_NICK_PAT_MAX = 400          # 昵称再多也只取最长的这些，正则不会膨胀到拖慢每条消息
+# 昵称表的最长长度缓存（按集合内容做键）。一次回填里昵称集固定，算一次就够。
+_NICK_MAX_CACHE: dict[frozenset, int] = {}
 
 
-def _nick_at_pat(nicks) -> re.Pattern | None:
-    """把「@昵称」编译成一条正则，长昵称优先匹配。
+def _nick_key(nicks) -> tuple[frozenset, int]:
+    """昵称集合 → (集合本身, 最长几个字)。
 
-    为什么非得用昵称表：`@阿随 老板` 里的昵称含空格，`@李四你看这个` 里昵称
-    和正文连着，纯正则两头都会错——要么剥不干净，要么把正文前半句一起吃掉。
-    知道群里有哪些昵称，就能精确到字。
+    回填会把昵称集以 frozenset 传进来，直接拿它当键，避免每条消息都重建
+    一次（四十万条 × 上千个昵称的哈希，白白多花几秒）。
     """
-    # 回填会把昵称集以 frozenset 传进来，直接拿它当键，避免每条消息都重建
-    # 一次（四十万条 × 几百个昵称的哈希，白白多花好几秒）
     key = nicks if isinstance(nicks, frozenset) else frozenset(n for n in nicks or () if n)
-    if key in _NICK_PAT_CACHE:
-        return _NICK_PAT_CACHE[key]
-    items = sorted(key, key=len, reverse=True)[:_NICK_PAT_MAX]
-    pat = None
-    if items:
-        # 长的排前面：alternation 是「先匹配先用」，@阿随的猫 不该被 阿随 抢走
-        alt = "|".join(re.escape(n) for n in items)
-        try:
-            pat = re.compile(r"[@＠](?:" + alt + r")")
-        except re.error:
-            pat = None
-    _NICK_PAT_CACHE[key] = pat
-    return pat
+    ml = _NICK_MAX_CACHE.get(key)
+    if ml is None:
+        ml = max((len(x) for x in key), default=0)
+        _NICK_MAX_CACHE[key] = ml
+    # 群名片上限 60 字节，再长不可能是昵称；封顶只是防止脏数据把扫描窗口拉爆
+    return key, min(ml, 30)
+
+
+def _strip_at_table(t: str, nicks) -> str:
+    """在 @ 后面按昵称表做最长匹配，命中就整段删掉。
+
+    为什么不用「一条大正则把上千个昵称拼成 alternation」：试过，且踩了两个坑。
+    一是正则分支数一多就得截断（原来卡 400 个），而实测 482 人的群曾用名轻松
+    过千——截断意味着大半个词典根本没生效，剥不掉的昵称照样进词表；二是不截断
+    的话，四十万条消息每条都要让引擎试上千个分支，白烧时间。
+
+    查表法是 O(1) 的：@ 后面长度从长到短试 set 成员，最多几十次哈希，词典多大
+    都不影响速度，也就不需要任何上限。中文消息里 @ 本来就少，整体比正则还快。
+    """
+    key, max_len = _nick_key(nicks)
+    if not key or max_len <= 0:
+        return t
+    n = len(t)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = t[i]
+        if ch == "@" or ch == "＠":
+            # 从长到短试：@阿随的猫 不该被 阿随 抢走
+            hit = 0
+            for L in range(min(max_len, n - i - 1), 0, -1):
+                if t[i + 1:i + 1 + L] in key:
+                    hit = L
+                    break
+            if hit:
+                out.append(" ")
+                i += 1 + hit
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def strip_noise(text: str, nicks=None) -> str:
@@ -187,9 +210,8 @@ def strip_noise(text: str, nicks=None) -> str:
     """
     t = CQ_RE.sub(" ", text or "")
     t = REPLY_REF_RE.sub(" ", t)
-    pat = _nick_at_pat(nicks)
-    if pat is not None:
-        t = pat.sub(" ", t)
+    if nicks:
+        t = _strip_at_table(t, nicks)
     head = t
     t = AT_BARE_RE.sub(" ", t)
     # 兜底正则是贪婪的，昵称表没命中时会把「@李四你看这个」整句吃掉。
@@ -1124,11 +1146,14 @@ class Portrait:
         except Exception:
             return []
 
-    def _nicks(self, gid: str, fresh: bool = False) -> set[str]:
+    def _nicks(self, gid: str, fresh: bool = False) -> frozenset:
         """这个群出现过的昵称。剥 @ 和过滤群说法都靠它。
 
         缓存 60 秒：live 每条消息都要调一次，哪怕一次只查 2 毫秒，一分钟几十条
         也是白烧；而昵称本身变化极慢，晚一分钟认出新名字毫无影响。
+
+        返回 frozenset 而不是 set：strip_noise 拿它当缓存键算「最长昵称几个字」，
+        换成 set 的话每条消息都要重建一遍键，实测每条多花 500 微秒。
         """
         now = time.time()
         g = str(gid)
@@ -1143,8 +1168,9 @@ class Portrait:
                     s.add(r["nick"])
         except Exception:
             pass
-        self._nick_cache[g] = (now + 60, s)
-        return s
+        fs = frozenset(s)
+        self._nick_cache[g] = (now + 60, fs)
+        return fs
 
     def add_nicks(self, names) -> None:
         """补一批外部昵称（回填时注入导入库的历史昵称）。"""
