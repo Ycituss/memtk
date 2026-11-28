@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 8
+CONFIG_VERSION = 9
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -111,6 +111,14 @@ DEFAULTS = {
         # 起止相同时视为不设免打扰；起 > 止表示跨零点（如 22 到 6）。
         "idle_quiet_from": 0,   # 免打扰起始小时（含）
         "idle_quiet_to": 9,     # 免打扰结束小时（不含）
+        # 复读（+1）：群里同一句话连着刷够次数，跟着重复一句。
+        # 这是唯一不花模型、不扣白饭、不占 chatter 额度的发言路径——复读就是
+        # 跟着队形重复一次，按正常发言收一碗饭、占一次每小时上限，会让它
+        # 在最该复读的时候（群里正刷得欢）刚好被限流掉。
+        "echo_enabled": True,
+        "echo_repeat": 4,       # 连着几次算「+1」，满这个数就复读
+        "echo_max_len": 40,     # 超过这个字数不复读（长句复读像抽风）
+        "echo_gap_min": 10,     # 同一句话复读过一次后，多少分钟内不再复读
     },
     # 画像：谁是谁、谁跟谁熟、这个群怎么说话。
     # 全部本地统计，不开模型调用，所以默认打开也不会有额外账单。
@@ -185,6 +193,9 @@ NUM_RULES = {
     "chatter.idle_minutes": (int, 0, 1440, "静默多少分钟后冒一句"),
     "chatter.idle_quiet_from": (int, 0, 23, "冒泡免打扰起始小时"),
     "chatter.idle_quiet_to": (int, 0, 23, "冒泡免打扰结束小时"),
+    "chatter.echo_repeat": (int, 2, 20, "复读需要连着几次"),
+    "chatter.echo_max_len": (int, 1, 200, "复读的最长字数"),
+    "chatter.echo_gap_min": (int, 0, 1440, "同一句复读的最短间隔分钟"),
     "portrait.budget": (int, 0, 600, "画像注入字数预算"),
     "portrait.term_min": (int, 1, 99, "群说法出现次数门槛"),
     "portrait.member_term_min": (int, 1, 99, "口头禅出现次数门槛"),
@@ -201,6 +212,7 @@ NUM_RULES = {
 }
 
 BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
+              "chatter.echo_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "reply.embed", "expression.enabled", "expression.inject")
 

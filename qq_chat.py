@@ -249,6 +249,9 @@ class Bot:
         self.nick: dict[str, str] = {}
         self.seen: dict[str, float] = {}
         self.last_reply: dict[tuple[str, str], float] = {}
+        # 复读（+1）的状态：每群记「上一句是什么、连着第几次、上次复读的是哪句」。
+        # 只放内存，重启就忘——复读是当下队形，不是需要跨天记住的事。
+        self.echo: dict[str, dict] = {}
         self.dropped = 0
         self.persona: Persona | None = None
         self.profile: Portrait | None = None
@@ -850,6 +853,9 @@ class Bot:
 
         if at_me:
             mode = "reply"
+            # 被叫是打断：连着数到一半的队形就此作废，否则「A A @我 A A」也会
+            # 凑满四次复读，可中间早就有人岔过话了。
+            self._echo_break(gid)
             self.detect_mood(gid, text, ts)
             if self.profile:
                 self.profile.note_at_bot(gid, qq)
@@ -863,6 +869,10 @@ class Bot:
                 print(f"  [mood] 连着被喊 {n_at} 次，烦躁值上去了")
         elif fed:
             mode = "feed"
+            self._echo_break(gid)
+        elif self.try_echo(gid, text, ts):
+            # 复读是自成一路的发言：不发模型、不扣饭、不占主动额度，发完就结束
+            return
         else:
             if not self.should_chatter(gid, nick_now or qq, text, ts):
                 return
@@ -926,6 +936,77 @@ class Bot:
             return 0.0
         print(f"  [feed] {nick or qq} 投喂 +{amount:g} 碗 → {bowl:g}/{self.cfg.get('persona.bowl_max', 20)}")
         return amount
+
+    # ── 复读（+1）────────────────────────────────────────
+    def _echo_break(self, gid: str) -> None:
+        """打断队形：连着的计数清零，但保留「上次复读的是哪句、什么时候」。
+
+        保留冷却是为了防绕过：A 刷四遍被复读 → 有人 @ 我一下 → 再刷四遍，
+        如果这里连冷却记录一起删了，十秒内就能骗出第二句复读。
+        """
+        st = self.echo.get(gid)
+        if st:
+            st["text"] = ""
+            st["n"] = 0
+
+    def try_echo(self, gid: str, text: str, now: float) -> bool:
+        """群里同一句话连着刷够次数时，跟着重复一句。返回是否已经复读。
+
+        为什么单开一条路，而不是塞进 answer()：复读不需要检索、不需要人格、
+        不需要理解——它就是「同一个字符串看到第 N 次，把它发回去」。走 answer
+        要多一次模型调用（一秒多、几分钱），而且会吃掉一碗白饭、占掉一次每小时
+        主动上限。后者是最要命的：群里刷得最欢的时候恰好是限流最容易触顶的时候，
+        于是「该复读时复读不了」变成常态。所以这里明确不碰 charge_bowl、
+        不碰 note_chatter。
+
+        只复读「干净的一整句」：
+          · 带 CQ 码（图片/表情）的不复读，那串码发回去会变成刷图
+          · 以命令前缀开头的不复读，机器人发一句 # 开头的话太像在应命令
+          · 超过 echo_max_len 的不复读，长句复读像抽风
+
+        冷却按「同一句话」算：一群人把同一句刷二十遍，不能每满四次就复读一次，
+        否则它就变成那个刷屏的人。同一句隔 echo_gap_min 分钟才复读第二遍。
+        """
+        if not self.cfg.get("chatter.echo_enabled", True):
+            self._echo_break(gid)
+            return False
+        t = (text or "").strip()
+        max_len = int(self.cfg.get("chatter.echo_max_len", 40) or 40)
+        prefix = str(self.cfg.get("prefix", "#") or "#")
+        if (not t or len(t) > max_len or CQ_ANY.search(t)
+                or (prefix and t.startswith(prefix))):
+            self._echo_break(gid)
+            return False
+
+        need = max(2, int(self.cfg.get("chatter.echo_repeat", 4) or 4))
+        st = self.echo.get(gid) or {}
+        if st.get("text") != t:
+            # 换了内容：从这一句重新数。上次复读的是哪句、什么时候，要留着，
+            # 否则「A 刷四遍 → 复读 → 隔一条 B → A 又刷四遍」会绕过冷却。
+            self.echo[gid] = {"text": t, "n": 1,
+                              "echoed": st.get("echoed", ""),
+                              "echoed_at": st.get("echoed_at", 0.0)}
+            return False
+
+        st["n"] = int(st.get("n") or 0) + 1
+        if st["n"] < need:
+            return False
+
+        gap = float(self.cfg.get("chatter.echo_gap_min", 10) or 0) * 60
+        if gap > 0 and st.get("echoed") == t and now - float(st.get("echoed_at") or 0) < gap:
+            st["n"] = 0          # 冷却期内又刷满，这次不接，等下一轮
+            return False
+
+        # 不带引用回复：复读是跟着队形说，不是针对第四个人说话，挂上引用
+        # 反而变成「我在回他」，队形感就没了。
+        self.reply(gid, t)
+        st.update({"n": 0, "echoed": t, "echoed_at": now})
+        # 复读也是「我说过的话」，要进短期窗口，否则「刚才在聊什么」会缺这一句。
+        # 但不入库：四句一模一样的文本写进记忆库，只会给以后的检索多几条占位碎片。
+        self.persona.push_ctx(gid, "我", t, time.time(), "bot")
+        self.persona.save()
+        print(f"  [echo] 「{t[:20]}」第 {need} 次，跟着复读一句（不扣饭、不占额度）")
+        return True
 
     # ── 主动接话 ─────────────────────────────────────────
     def should_chatter(self, gid: str, nick: str, text: str, now: float) -> bool:
