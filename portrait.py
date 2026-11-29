@@ -74,6 +74,23 @@ CREATE TABLE IF NOT EXISTS group_terms(
     PRIMARY KEY(gid, term)
 );
 
+-- 称呼：群里怎么叫某个人。这是「老张」「印刷佬」这类叫法和 QQ 号之间
+-- 唯一能落地的桥——昵称表里根本没有这些词，任何模糊匹配都命中不了。
+-- 一个称呼可以指向多个号（群里两个「老张」很正常），所以主键带上 qq，
+-- 解析时按 conf / hit 排序取最可信的那个，并在回显里把 QQ 号带出来让人核对。
+--   source: manual（管理号登记，最可信）/ cooccur（从历史 @ 共现挖出来的候选）
+CREATE TABLE IF NOT EXISTS aliases(
+    gid     TEXT NOT NULL,
+    alias   TEXT NOT NULL,
+    qq      TEXT NOT NULL,
+    source  TEXT NOT NULL DEFAULT 'manual',
+    conf    REAL NOT NULL DEFAULT 1.0,
+    hit     INTEGER NOT NULL DEFAULT 0,
+    made_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(gid, alias, qq)
+);
+CREATE INDEX IF NOT EXISTS ix_alias_lookup ON aliases(gid, alias);
+
 -- 机器人对自己的认知。低频、由模型总结、默认关闭。
 CREATE TABLE IF NOT EXISTS self_notes(
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,6 +164,11 @@ REPLY_REF_RE = re.compile(r"\[回复[^\]]{0,40}\]")
 # 所以宁可保守（遇到空格、标点就停），剥不干净也比把正文一起吃掉强。
 AT_BARE_RE = re.compile(r"[@＠](?:\d{5,12}|[^\s@＠，,。！？!?、；;:：]{1,16})")
 SHORT_BRACKET_RE = re.compile(r"\[[^\[\]]{1,6}\]")
+
+# 称呼的合法字符：中文、字母、数字，不许空格/标点/@。
+# 不是洁癖——称呼要拿来在一句话里做包含匹配，带空格的称呼边界根本划不出来，
+# 带 @ 的会被剥 @ 的规则先吃掉。
+_NICK_OK = re.compile(r"^[\w\u4e00-\u9fff·\-]+$")
 
 # 昵称表的最长长度缓存（按集合内容做键）。一次回填里昵称集固定，算一次就够。
 _NICK_MAX_CACHE: dict[frozenset, int] = {}
@@ -498,6 +520,8 @@ class Portrait:
         # 昵称缓存：每条消息都要用它剥 @，不能每条都查一次库。60 秒过期——
         # 新成员进群后最多一分钟内 @ 他剥不干净，这点延迟没有任何影响。
         self._nick_cache: dict[str, tuple[float, set[str]]] = {}
+        # 称呼表缓存，同上：剥 @、认人、拼事实卡都要用
+        self._alias_cache: dict[str, tuple[float, list]] = {}
         # 外部补进来的历史昵称（导入库里一个号换过几十个名字，全都在）。
         # 正常运行时为空：live 消息里的 @ 早就被 parse_rich 换成 at_list 了。
         self.nick_extra: set[str] = set()
@@ -805,6 +829,102 @@ class Portrait:
             print(f"  [portrait] 取画像失败: {e}")
             return ""
 
+    def member_facts(self, gid: str, qq: str, now: float | None = None,
+                     terms: int = 3) -> list[str]:
+        """关于某个人的「确知事实」，一条一句，没有的项直接不写。
+
+        和 member_card 的分工：card 是一句概括，塞进【你对眼前这些人的印象】，
+        用来调节语气；这个是分条陈述，接在【你确知的事】下面，配合「不许编」
+        的指令。问「我是谁」「咱俩什么关系」时走这条——因为那类问句做字面检索
+        命中的永远是「谁是谁」这种句子，模型只能现编。
+
+        每条都必须是库里真的有的数。宁可少写一条，也不写「大概挺活跃」——
+        模型看到模糊表述会顺着展开，那正是「临时编的」的来源。
+        """
+        if not self.enabled or not self.conn or not qq:
+            return []
+        now = time.time() if now is None else now
+        try:
+            r = self.conn.execute(
+                "SELECT * FROM members_profile WHERE gid=? AND qq=?",
+                (str(gid), str(qq))).fetchone()
+            if not r:
+                return []
+            nick = (r["nick"] or "").strip()
+            msg_n = int(r["msg_n"] or 0)
+            first_at = float(r["first_at"] or 0)
+            last_at = float(r["last_at"] or 0)
+            out: list[str] = []
+
+            who = f"他叫{nick}（{qq}）" if nick else f"他的 QQ 是 {qq}"
+            al = self.aliases_of(gid, qq)
+            if al:
+                who += "，群里有人叫他「" + "」「".join(al) + "」"
+            out.append(who + "。")
+
+            if msg_n >= 3:
+                span = _span_text(first_at, last_at, now)
+                if span:
+                    out.append(f"{span}" + (f"（第一句是 {_ymd(first_at)}）" if first_at else "") + "。")
+                if last_at:
+                    out.append(f"他最近一次说话是 {_ago(last_at, now)}。")
+            else:
+                out.append(f"他在这个群一共只说过 {msg_n} 句，你对他基本没印象。")
+
+            feed_n = int(r["feed_n"] or 0)
+            atb = int(r["at_bot_n"] or 0)
+            got = int(r["got_n"] or 0)
+            bits = []
+            if feed_n:
+                bits.append(f"喂过你 {feed_n} 碗饭")
+            if atb:
+                bits.append(f"叫过你 {atb} 次")
+            if got:
+                bits.append(f"你回过他 {got} 次")
+            if bits:
+                out.append("，".join(bits) + "。")
+
+            ts = self._term_details(gid, qq, limit=int(terms))
+            if ts:
+                out.append("他常挂嘴边的词：「" + "」「".join(t for t, _n, _l in ts) + "」。")
+
+            rel = self._top_relations(gid, qq, now=now, limit=1)
+            if rel:
+                b, o, i, _last = rel[0]
+                nm = self._nick(gid, b) or b
+                way = "主要他主动找人家" if o > i * 2 else (
+                    "主要人家找他" if i > o * 2 else "有来有回")
+                out.append(f"群里跟他走得最近的是{nm}（约 {int(round(o + i))} 次，{way}）。")
+            return out
+        except Exception as e:
+            print(f"  [portrait] 取事实卡失败: {type(e).__name__}: {e}")
+            return []
+
+    def group_facts(self, gid: str, top: int = 3) -> list[str]:
+        """这个群本身的确知事实：# 人、跨了多久、谁最活跃。"""
+        if not self.enabled or not self.conn:
+            return []
+        try:
+            r = self.conn.execute(
+                "SELECT COUNT(*) c, COALESCE(SUM(msg_n),0) m,"
+                " MIN(first_at) a, MAX(last_at) b FROM members_profile WHERE gid=?",
+                (str(gid),)).fetchone()
+            people, msgs = int(r["c"] or 0), int(r["m"] or 0)
+            if people <= 0:
+                return []
+            out = []
+            span = ""
+            if r["a"] and r["b"]:
+                span = f"，从 {_ymd(r['a'])} 到今天"
+            out.append(f"这个群你认识 {people} 个人，{msgs:,} 句话{span}。")
+            tops = self.top_members(gid, int(top))
+            if tops:
+                out.append("说得最多的是" + "、".join(
+                    f"{x['nick'] or x['qq']}（{x['msg_n']} 句）" for x in tops) + "。")
+            return out
+        except Exception:
+            return []
+
     def member_detail(self, gid: str, qq: str, now: float | None = None,
                       terms: int = 6, rels: int = 5) -> str:
         """某个人的详细卡片（#人物 QQ 用）。全部本地统计，不调模型。
@@ -836,6 +956,11 @@ class Portrait:
                 avg = f"（平均 {char_n // msg_n} 字/条）" if msg_n else ""
                 bits.append(f"合计 {char_n:,} 字{avg}")
             lines.append("｜".join(bits))
+            al = self.alias_rows(gid, qq)
+            if al:
+                lines.append("群里叫他：" + "、".join(
+                    x["alias"] + ("（挖出来的，可能不准）" if x["source"] == "cooccur" else "")
+                    for x in al[:6]))
             if first_at:
                 lines.append(f"第一次：{_ymd(first_at)}")
                 lines.append(f"最后一次：{_ymd(last_at)}（{_ago(last_at, now)}）")
@@ -1067,6 +1192,15 @@ class Portrait:
         except Exception:
             return ""
 
+    def clean_text(self, gid: str, text: str) -> str:
+        """按这个群的昵称表和称呼表剥干净一句原话（给「他最近说过什么」用）。"""
+        if not self.enabled or not self.conn:
+            return (text or "").strip()
+        return strip_noise(text, self._nicks(gid)).strip()
+
+    def nick_of(self, gid: str, qq: str) -> str:
+        return self._nick(gid, qq)
+
     def _nick(self, gid: str, qq: str) -> str:
         try:
             r = self.conn.execute(
@@ -1172,6 +1306,11 @@ class Portrait:
                     "SELECT nick FROM members_profile WHERE gid=? AND nick<>''", (g,)):
                 if r["nick"]:
                     s.add(r["nick"])
+            # 群里 @ 的是称呼而不是昵称是常态（@老张，而他 QQ 昵称叫「张三」）。
+            # 不把称呼并进这张表，剥 @ 的时候就只能靠兜底正则，遇到
+            # 「@老张你看这个」会把正文前半句一起吃掉。
+            for alias, _qq, _c in self.alias_map(g):
+                s.add(alias)
         except Exception:
             pass
         fs = frozenset(s)
@@ -1327,7 +1466,15 @@ class Portrait:
             # 跑到哪，而不是每次都得翻日志猜「到底补没补上历史」。
             mark = self.backfill_mark(gid)
             tail = f" / 回填至 id {mark}" if mark else " / 未回填历史"
+            # 称呼条数也报出来：它要手动登记（#人物 称呼 加），不显示的话
+            # 用户根本不知道这个能力存在，更不会知道填过几条。
+            try:
+                al = self.conn.execute(
+                    "SELECT COUNT(*) c FROM aliases WHERE gid=?", (str(gid),)).fetchone()["c"]
+            except Exception:
+                al = 0
             return (f"画像：{people} 人 / {msgs} 句{span} / 群说法 {t['c']} 个 / 关系 {rel['c']} 对"
+                    f" / 称呼 {al} 个"
                     f" / 自我认知{'开' if self.cfg.get('portrait.self_enabled') else '关'}"
                     + tail)
         except Exception as e:
@@ -1344,11 +1491,147 @@ class Portrait:
         except Exception:
             return []
 
-    def find_member(self, gid: str, kw: str) -> dict | None:
-        """按 QQ 号精确找，否则按昵称模糊找（取说话最多的那个）。
+    # ── 称呼（别名）──────────────────────────────────────
+    def add_alias(self, gid: str, alias: str, qq: str,
+                  source: str = "manual", conf: float = 1.0) -> str:
+        """登记一个称呼。同一个称呼可以指向多个人，重复登记只更新可信度。"""
+        if not self.enabled or not self.conn:
+            return "画像未启用"
+        alias = (alias or "").strip()
+        qq = str(qq or "").strip()
+        if len(alias) < 1 or len(alias) > 12:
+            return "称呼要是 1~12 个字"
+        if not _NICK_OK.match(alias):
+            return "称呼里别有空格、@ 或标点，系统分不清边界"
+        try:
+            r = self.conn.execute(
+                "SELECT nick FROM members_profile WHERE gid=? AND qq=?",
+                (str(gid), qq)).fetchone()
+            if not r:
+                return f"群里没有 {qq} 的记录。让他先说句话，或者先跑一遍回填"
+            self.conn.execute(
+                "INSERT INTO aliases(gid,alias,qq,source,conf,made_at) VALUES(?,?,?,?,?,?)"
+                " ON CONFLICT(gid,alias,qq) DO UPDATE SET"
+                "  source=excluded.source, conf=excluded.conf",
+                (str(gid), alias, qq, source, float(conf), time.time()))
+            self.conn.commit()
+            self._alias_cache.clear()
+            self._nick_cache.clear()      # 称呼也参与剥 @，让缓存立刻失效
+            nm = r["nick"] or qq
+            return f"记下了：叫「{alias}」的就是 {nm}（{qq}）"
+        except Exception as e:
+            return f"登记失败：{type(e).__name__}: {e}"
 
-        昵称不唯一是常态——群里三个「小王」很正常，所以模糊匹配按发言量排序，
-        取最活跃的那个，并在命令回显里带上 QQ 号让人自己核对。
+    def del_alias(self, gid: str, alias: str = "", qq: str = "") -> str:
+        """删称呼。只给 alias 就删这个称呼的所有指向，再给 qq 只删那一条。"""
+        if not self.enabled or not self.conn:
+            return "画像未启用"
+        alias = (alias or "").strip()
+        if not alias:
+            return "要删哪个称呼？发 #人物 称呼 删 老张"
+        try:
+            if qq:
+                n = self.conn.execute(
+                    "DELETE FROM aliases WHERE gid=? AND alias=? AND qq=?",
+                    (str(gid), alias, str(qq))).rowcount
+            else:
+                n = self.conn.execute(
+                    "DELETE FROM aliases WHERE gid=? AND alias=?",
+                    (str(gid), alias)).rowcount
+            self.conn.commit()
+            self._alias_cache.clear()
+            self._nick_cache.clear()
+            return f"删掉了 {n} 条" if n else f"没找到「{alias}」这个称呼"
+        except Exception as e:
+            return f"删除失败：{e}"
+
+    def alias_rows(self, gid: str, qq: str = "", limit: int = 40) -> list[dict]:
+        if not self.enabled or not self.conn:
+            return []
+        try:
+            if qq:
+                rows = self.conn.execute(
+                    "SELECT * FROM aliases WHERE gid=? AND qq=?"
+                    " ORDER BY conf DESC, hit DESC, alias", (str(gid), str(qq))).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM aliases WHERE gid=?"
+                    " ORDER BY conf DESC, hit DESC, alias LIMIT ?",
+                    (str(gid), int(limit))).fetchall()
+            return [dict(r) for r in rows]
+        except Exception:
+            return []
+
+    def aliases_of(self, gid: str, qq: str, limit: int = 4) -> list[str]:
+        """「别人都怎么叫他」。只取可信度够的，挖出来的低分候选不进提示词。"""
+        return [r["alias"] for r in self.alias_rows(gid, qq)
+                if float(r["conf"] or 0) >= 0.5][:int(limit)]
+
+    def alias_map(self, gid: str) -> list[tuple[str, str, float]]:
+        """(称呼, QQ, 可信度)，按称呼长度降序 —— 在一句话里找称呼时长的优先。
+
+        缓存 60 秒，和昵称表同一套理由：每条消息都要用，而称呼几乎不变。
+        """
+        g = str(gid)
+        now = time.time()
+        hit = self._alias_cache.get(g)
+        if hit and now < hit[0]:
+            return hit[1]
+        rows = []
+        try:
+            for r in self.conn.execute(
+                    "SELECT alias,qq,conf FROM aliases WHERE gid=? AND conf>=0.4"
+                    " ORDER BY conf DESC, hit DESC", (g,)):
+                rows.append((r["alias"], r["qq"], float(r["conf"] or 0)))
+        except Exception:
+            pass
+        rows.sort(key=lambda x: len(x[0]), reverse=True)
+        self._alias_cache[g] = (now + 60, rows)
+        return rows
+
+    def match_alias(self, gid: str, text: str, limit: int = 3) -> list[tuple[str, str]]:
+        """在一句话里找「叫了谁」。返回 [(称呼, QQ)]，去重，长的优先。
+
+        用在「老张是谁」「老张最近说什么了」这类问句上：不认称呼的话，
+        模型只能从字面检索里瞎猜，而群里四年说的话里没有一个字叫「老张」。
+        """
+        t = text or ""
+        if not t:
+            return []
+        out, seen = [], set()
+        found = set()
+        for alias, qq, _conf in self.alias_map(gid):
+            # 同一个称呼指向多个号时只保留最可信的那个：提示词里写两遍
+            # 「老张」会让模型以为群里有两个人叫老张。
+            if alias in found or qq in seen:
+                continue
+            if alias not in t:
+                continue
+            # 单字称呼太容易误中（「王」「哥」遍地都是），只在整句就是它时才算
+            if len(alias) < 2 and t.strip() != alias:
+                continue
+            out.append((alias, qq))
+            found.add(alias)
+            seen.add(qq)
+            if len(out) >= limit:
+                break
+        return out
+
+    def note_alias_hit(self, gid: str, alias: str, qq: str) -> None:
+        """记一次命中：用着用着越用越准，「最常被用来叫谁」也就有了排序依据。"""
+        try:
+            self.conn.execute(
+                "UPDATE aliases SET hit=hit+1 WHERE gid=? AND alias=? AND qq=?",
+                (str(gid), alias, str(qq)))
+        except Exception:
+            pass
+
+    def find_member(self, gid: str, kw: str) -> dict | None:
+        """按 QQ 号精确找，其次按称呼精确找，最后按昵称模糊找（取说话最多的）。
+
+        顺序是刻意的：称呼比昵称模糊匹配更准——「老张」精确指向一个人，
+        而昵称 LIKE '%老张%' 可能同时命中「老张的儿子」。昵称不唯一是常态，
+        所以模糊匹配按发言量排序，取最活跃的那个，回显里带上 QQ 号让人核对。
         """
         if not self.enabled or not self.conn or not kw:
             return None
@@ -1359,6 +1642,17 @@ class Portrait:
                 (str(gid), kw)).fetchone()
             if r:
                 return dict(r)
+            # 称呼精确命中：撞到多个号时按 hit / conf 取，回显会把号带出来
+            a = self.conn.execute(
+                "SELECT qq FROM aliases WHERE gid=? AND alias=?"
+                " ORDER BY conf DESC, hit DESC LIMIT 1", (str(gid), kw)).fetchone()
+            if a:
+                r = self.conn.execute(
+                    "SELECT nick,qq FROM members_profile WHERE gid=? AND qq=?",
+                    (str(gid), a["qq"])).fetchone()
+                if r:
+                    self.note_alias_hit(gid, kw, a["qq"])
+                    return dict(r)
             r = self.conn.execute(
                 "SELECT nick,qq FROM members_profile WHERE gid=? AND nick LIKE ?"
                 " ORDER BY msg_n DESC LIMIT 1", (str(gid), f"%{kw}%")).fetchone()

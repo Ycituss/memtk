@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 10
+CONFIG_VERSION = 11
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -96,6 +96,9 @@ DEFAULTS = {
         # 情绪坐标（valence/arousal）回归静息点的半衰期。45 分钟意味着
         # 「被夸一下」大概一节课就淡掉，不会一整天都雀跃。0 = 不回归。
         "va_half_life_min": 45,
+        # 白饭要不要真的影响行为（饿 → 话短、少主动）。不拦回复是底线，那会变成
+        # 「饭没了就不理人」，最难查。关掉就退回「白饭只是个提示词文案」。
+        "bowl_affects": True,
     },
     "chatter": {
         "enabled": True,     # 要不要主动接话
@@ -148,9 +151,14 @@ DEFAULTS = {
         "budget": 300,       # 注入块的 token 预算（角色说话短，不需要塞太多）
         "min_score": 0.0,    # 低于此分的命中丢掉
         "cooldown": 8.0,     # 同一人在同群的响应间隔（秒）
-        "max_chars": 150,    # 回复字数上限（提示词里的字数要求按它的 0.8 倍生成）
-        "max_tokens": 800,   # 模型生成上限。角色话短，留足余量不会被截
-        "temperature": 0.7,  # 角色要有点随机性，0.3 会说话太板正
+        # 回复字数上限。改小是有依据的：76000 条真人发言的中位数是 7 个字，
+        # 84% 在 15 字以内，P99 才 47 字。原来写 150，等于把「长文」当正常长度，
+        # 群里真实的「短」是 5~15 字。这一项比任何提示词技巧都影响「像不像人」。
+        "max_chars": 50,
+        "max_tokens": 200,   # 生成上限跟着砍：留太多空间，模型一定会铺垫
+        # 角色要有点随机性。0.7 配合「7 条规则」的提示词，很容易滑进
+        # 「标准答案腔」；调高一点让它有措辞上的意外，反而更像人在群里随口说。
+        "temperature": 0.9,
         # 检索时要不要带查询向量。只有 llm.embed_model 填了才真正生效，
         # 且库里得先有向量（跑 backfill.py --embed-only）。每次回复多一次
         # embeddings 调用，约 100ms；嫌慢就把这项关掉。
@@ -160,6 +168,13 @@ DEFAULTS = {
         # 发生，而且日志里一点痕迹都没有。默认算（这是明确的对话意图）；
         # 嫌吵就关掉，关了以后引用回复只在日志里留一行 [at?]。
         "quote_as_at": True,
+        # 「我是谁 / 你还记得我吗 / 咱俩什么关系」这类问句，改读画像里的
+        # 结构化事实（认识多久、喂过几次、他最近的原话），不再做字面检索。
+        # 关掉就退回老做法——问人类问题会重新变成现编。
+        "person_facts": True,
+        # 用这个群最近的几句真人发言当示例（few-shot）。0 = 不用。
+        # 这是「去 AI 味」最有效的一项：示例是正向的，比十条「要短要口语」管用。
+        "few_shot": 4,
     },
     # 排查用的日志开关。默认全关：正常运行时每行日志都该有信息量。
     # 唯一的作用是在「@ 了不理人」这类问题上把黑盒打开几分钟。
@@ -177,6 +192,57 @@ DEFAULTS = {
     },
 }
 
+# 升级时跟着改的默认值。
+#
+# 配置文件里存的是「当初写进去的值」，改 DEFAULTS 对已经在跑的部署一点影响
+# 都没有——用户升了版本、看到发布说明说「回复改成 50 字了」，实际仍是 150，
+# 这种静默无效是最难查的一类问题。所以版本跳变时按下面这张表改一次。
+#
+# 只改「当前值仍然等于旧默认值」的项：用户手动调过的不动，那是他的选择。
+# 布尔项不在此列——它们不存在「旧值恰好等于旧默认」的歧义。
+_UPGRADE_ON = 11
+_UPGRADE_DEFAULTS = (
+    ("reply.max_chars", 150, 50),      # 真人发言中位数 7 字，150 是「长文」量级
+    ("reply.max_tokens", 800, 200),    # 上限留太多，模型一定会铺垫
+    ("reply.temperature", 0.7, 0.9),   # 0.7 容易滑进「标准答案腔」
+)
+
+
+def _dig(data: dict, path: str):
+    cur = data
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _set_dig(data: dict, path: str, val) -> None:
+    parts = path.split(".")
+    cur = data
+    for part in parts[:-1]:
+        if not isinstance(cur.get(part), dict):
+            return
+        cur = cur[part]
+    cur[parts[-1]] = val
+
+
+def _upgrade_defaults(data: dict, raw: dict) -> None:
+    """老配置文件里「还是旧默认值」的项，跟着新默认一起改。"""
+    try:
+        old_ver = int(raw.get("version") or 0)
+    except (TypeError, ValueError):
+        old_ver = 0
+    if old_ver >= _UPGRADE_ON:
+        return
+    for path, old, new in _UPGRADE_DEFAULTS:
+        cur = _dig(data, path)
+        if isinstance(cur, (int, float)) and not isinstance(cur, bool) \
+                and abs(float(cur) - float(old)) < 1e-9:
+            _set_dig(data, path, new)
+            print(f"[config] 默认值升级：{path} {old} → {new}")
+
+
 # 数值项白名单：(类型, 下限, 上限, 中文名)。校验和 #设置 命令共用这一份，
 # 免得两处范围不一致——那种 bug 表现是「命令说改了但启动就报错」。
 NUM_RULES = {
@@ -187,6 +253,7 @@ NUM_RULES = {
     "reply.max_chars": (int, 20, 2000, "回复字数上限"),
     "reply.max_tokens": (int, 50, 4000, "生成 token 上限"),
     "reply.temperature": (float, 0.0, 2.0, "温度"),
+    "reply.few_shot": (int, 0, 10, "真人示例条数"),
     "persona.bowl_start": (int, 0, 999, "初始白饭碗数"),
     "persona.bowl_max": (int, 1, 999, "白饭上限"),
     "persona.weak_below": (float, 0.0, 99.0, "虚弱阈值"),
@@ -225,7 +292,8 @@ NUM_RULES = {
 BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
               "chatter.echo_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
-              "reply.embed", "reply.quote_as_at",
+              "persona.bowl_affects",
+              "reply.embed", "reply.quote_as_at", "reply.person_facts",
               "log.recv", "log.at_probe",
               "expression.enabled", "expression.inject")
 
@@ -313,6 +381,11 @@ class Config:
         raw.pop("_readme", None)
         data = copy.deepcopy(DEFAULTS)
         _merge(data, raw)
+        _upgrade_defaults(data, raw)
+        # 版本号以代码为准写回内存：_merge 会把文件里的旧 version 盖回来，
+        # 不纠正的话每次启动都会重跑一遍默认值迁移，而且 save() 又把旧版本号
+        # 写回磁盘，迁移永远停不下来。
+        data["version"] = CONFIG_VERSION
         cfg = cls(path, data)
         cfg.validate()
         return cfg

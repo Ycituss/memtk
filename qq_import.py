@@ -112,9 +112,21 @@ class QQIndex:
         return uid
 
     def resolve(self, key: str) -> dict | None:
-        """接受 uid 或 QQ 号或昵称片段，统一解析。"""
+        """接受 uid 或 QQ 号或昵称片段，统一解析。
+
+        中间那道查的是 nick_history（曾用名）：实测 66.9% 的号换过名，最多的
+        换过 69 个，叫一个人三年前的名字是最常见的情形。只查当前昵称的话，
+        「口口声声找他」却查不到，看起来像数据丢了，其实人一直在里面。
+        曾用名用精确匹配、当前昵称用模糊匹配——精确的优先。
+        """
         row = self.conn.execute(
             "SELECT * FROM members WHERE uid=? OR qq=?", (key.upper(), key)).fetchone()
+        if row:
+            return dict(row)
+        row = self.conn.execute(
+            "SELECT m.* FROM nick_history h JOIN members m ON m.qq=h.qq"
+            " WHERE h.nick=? ORDER BY h.cnt DESC, m.last_seen DESC LIMIT 1",
+            (key,)).fetchone()
         if row:
             return dict(row)
         row = self.conn.execute(

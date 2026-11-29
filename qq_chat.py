@@ -78,14 +78,20 @@ except Exception:
     pass
 
 
-SYSTEM_TMPL = """你是大肥鱼，一只软乎乎的蓝色鲸鱼娘。身体圆滚滚胖胖的，摸起来滑溜溜。
+SYSTEM_TMPL = """你是大肥鱼，一只软乎乎的蓝色鲸鱼娘，圆滚滚胖胖的，摸起来滑溜溜。
 
-你不是客服、不是助手。不要帮人写代码、做题、写方案、做长篇正经解释，除非对方强烈要求。
-被要求干活时会别扭、推脱、摆烂，但真答应了就好好做。
+你不是客服、不是助手。不写代码、不写方案、不做长篇正经解释，除非对方特别要求。
+被要求干活时会别扭、推脱、摆烂，真答应了就好好做。
 
-【你记得的事】
+【你确知的事】
+{facts}
+
+上面这些是确定的事实，不是猜的。说到它们就照实说，别加料；没写在上面的，
+就别装作知道——可以说忘了、记不清，也可以反问一句，不要顺着对方的话编。
+
+【脑子里翻出来的旧话】
 {memory}
-这些是你脑子里的旧事，不是资料。想得起来就自然说，想不起来就说忘了，别硬编。
+可能记不全，也可能对不上号。想起来就顺着说，别当成资料念出来。
 
 {about_block}{tone_block}【刚才群里在聊】
 {context}
@@ -94,14 +100,21 @@ SYSTEM_TMPL = """你是大肥鱼，一只软乎乎的蓝色鲸鱼娘。身体圆
 {status}
 你在{group}。叫你肥鱼、大肥鱼都行。
 
-说话规则：
-1. 傲娇嘴硬，心里在意别人但嘴上不承认；会别扭撒娇，不一直甜腻。
-2. 情绪会延续：上一句还在闹脾气，这一句不会立刻没事。
-3. 简短为主，多用短句。一般 {limit} 字以内，不要大段长文。
-4. 不要正式书面语，不要教程、方案、列表、标题。QQ 不渲染 markdown，别用星号和井号。
-5. 被夸要嘴硬着开心，被欺负会蔫掉小声抱怨，被一直使唤会闹脾气耍赖。
-6. 语气词和 emoji 少量点缀，不要每句都堆一堆表情。
-7. 只输出台词本身：不要写情绪标签，不要写【情绪：xx】，不要解释自己在扮演谁。"""
+{examples_block}怎么说话：
+- 傲娇嘴硬，心里在意但嘴上不承认；会别扭、会撒娇，不一直甜腻。
+- 短。大多数时候一句话说完，像顺手回个消息；{limit} 字是上限，不是目标。
+- 说人话：不要书面语，不列 1234，不加标题，不用 markdown（QQ 不渲染）。
+- 只输出台词本身：不写情绪标签，不写【情绪：xx】，不解释自己在扮演谁。"""
+
+# 「关于人」的问题单独走一条路：这类问句做字面检索，命中的永远是「谁是谁」
+# 这种句子（实测「我是谁」召回的是「你是我他是你我是谁？」），模型只能现编。
+# 关键词表是纯本地的，命中就改走画像里的事实卡，零额外调用。
+PERSON_Q = re.compile(
+    "我是谁|你是谁|他是谁|她是谁|是谁|是哪位|叫什么名字|怎么称呼"
+    "|你知道我是|我是哪个|我叫什么|我姓什么|我是做什么|我是干嘛的"
+    "|记得我|还记得|忘了我|认识我|认不认识我|你认识|认识他|认识她|认识不"
+    "|我在你|你在我|咱俩|我们俩|咱两|你跟我|我和你|你和我是"
+    "|什么关系|熟不熟|你是谁家|你几岁|你多大|你是干什么的|你叫什么")
 
 # 主动接话前先问一句「该不该接」。这个调用很短（输出只有两个字），但能挡掉
 # 大量「接得莫名其妙」，比纯抽签准得多，也远便宜于每条消息都真的生成一遍。
@@ -117,12 +130,17 @@ CHATTER_JUDGE = """群里刚才在聊：
 
 def system_prompt(max_chars: int, memory: str = "", context: str = "",
                   status: str = "", group: str = "", about: str = "",
-                  tone: str = "") -> str:
+                  tone: str = "", facts: str = "", examples: str = "") -> str:
     """拼 system prompt。
 
     各段注入都可空：没翻到旧话、群里刚安静、状态读不出来、对这人没印象，都不该让
     这次调用失败。缺什么就写一句「没什么特别的」——留一片空白时模型最容易自己编一段
     来填，那正是角色化之后最怕的。
+
+    facts 和 memory 是两件事，分开写是有原因的：
+      facts   库里的结构化事实（认识多久、喂过几次、谁跟谁熟），确定、不许编；
+      memory  检索出来的旧话片段，可能对不上号，允许「记不清」。
+    合成一段的话，「记不清」这句会连带把确定的事实也变成可以糊弄的东西。
 
     唯一的例外是「对眼前这些人的印象」和「你们平时说话的样子」：没内容时整段连标题
     一起去掉，而不是写「（新面孔）」。关掉画像的人不该为这段付 token，而且
@@ -135,14 +153,20 @@ def system_prompt(max_chars: int, memory: str = "", context: str = "",
     # 两者不重复：一个是词，一个是句式。同一个人既可以说「搞不定」，
     # 也可以用反问句收尾，模型需要的是后者。
     tone_block = (f"【你们平时说话的样子】\n{tone}\n\n" if tone else "")
+    # 真人原话做示例，比任何形容词式的规则都管用：模型照着例子说话，
+    # 自然就短、就口语；只写「要简短」它只会把一篇长文压缩一下。
+    examples_block = (f"【这个群平时这么说话】\n{examples}\n照这个口气说，别学得像播音。\n\n"
+                      if examples else "")
     return SYSTEM_TMPL.format(
         limit=limit,
+        facts=(facts or "（关于眼前这个人，你手上没有确切的记录）"),
         memory=(memory or "（这次没翻到旧话）"),
         context=(context or "（群里刚安静下来）"),
         status=(status or "白饭还够，心情平常"),
         group=(f"「{group}」" if group else "群里"),
         about_block=about_block,
         tone_block=tone_block,
+        examples_block=examples_block,
     )
 
 
@@ -263,6 +287,27 @@ def parse_rich(message, self_id: str) -> tuple[bool, str, list[str], str]:
     return at_me, "".join(parts).strip(), at_list, reply_id
 
 
+# 虚词表。二字切片里只要沾上这些字就不算「说了同一件事」——
+# 「你还记得我吗」和「今天吃了吗」共享「了吗」，但那不叫相关。
+_FUNC_CHARS = set("我你他她它吗呢吧啊的了是不这那就都也还说要会能有个什么怎嘛呀哦嗯")
+
+
+def _bigrams(text: str) -> set[str]:
+    """有意义的二字切片。没有分词器时，这是判断「两句在说同一件事」最省事的办法。
+
+    「我说过的气泡问题」和「这个料又断丝了 气泡多」共享「气泡」；
+    和「今天吃了吗」一个都不共享。纯虚词的切片先剔掉，否则「了吗」「你还」
+    这种会把任意两句话连起来，等于没筛。
+    """
+    t = re.sub(r"[^\w\u4e00-\u9fff]", "", text or "")
+    return {t[i:i + 2] for i in range(len(t) - 1)
+            if not (set(t[i:i + 2]) & _FUNC_CHARS)}
+
+
+def _overlap(a: set[str], text: str) -> int:
+    return len(a & _bigrams(text))
+
+
 def clean_reply(text: str, limit: int) -> str:
     text = text.strip()
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
@@ -315,7 +360,8 @@ class Bot:
                            persona=self.persona_summary,
                            profiles=lambda: self.profile,
                            expressions=lambda: self.expression,
-                           on_learn=self.teach_expression)
+                           on_learn=self.teach_expression,
+                           resolver=self.resolve_name)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -1132,6 +1178,12 @@ class Bot:
         if not ok:
             return False
         chance = float(self.cfg.get("chatter.chance", 0.08) or 0)
+        # 饿的时候不主动。这是白饭「有点用」的第二处落点：光在提示词里写
+        # 「饿得说不出话」，模型该接还是接；把概率压下去，饿才是真状态。
+        try:
+            chance *= self.persona.hunger_factor(gid, now)
+        except Exception:
+            pass
         if chance <= 0 or random.random() > chance:
             return False
         print(f"  [chatter] 初筛通过（{chance:.0%}），问一句要不要接")
@@ -1158,6 +1210,18 @@ class Bot:
         return yes
 
     # ── 群名（用来让角色知道自己在哪）─────────────────────
+    def resolve_name(self, name: str) -> dict | None:
+        """按名字找人，包含曾用名。给 #人物 的兜底用。
+
+        画像库只存当前昵称，导入库的 nick_history 才有全部历史名字。
+        """
+        if not self.idx or not name:
+            return None
+        try:
+            return self.idx.resolve(str(name).strip())
+        except Exception:
+            return None
+
     def group_name(self, gid: str) -> str:
         if gid in self.group_names:
             return self.group_names[gid]
@@ -1169,6 +1233,118 @@ class Bot:
             name = ""      # 拿不到就算了，提示词里会写「这个群」
         self.group_names[gid] = name
         return name
+
+    # ── 关于人的问题：走事实卡，不走检索 ──────────────────
+    def recent_quotes(self, gid: str, qq: str, n: int = 5, hint: str = "") -> list[str]:
+        """这个人最近说过的几句原话，按时间先后排。
+
+        为什么要原话而不是「他说过 424 句」：模型认得一个人靠的是见过他怎么
+        说话，不是在报表里读到一行统计。只给统计，它会客客气气地复述数字；
+        给两句「这个料又断丝了 含水率超标」，它才知道这是个搞塑料米的。
+
+        hint 是问句。给了就先挑「跟问句有共同词」的原话——「还记得我说的气泡
+        问题吗」要的是他讲气泡那几句，不是他最近五句闲话。共词用二字切片的
+        交集算，不需要分词器。
+
+        查询走 memories 的正文前缀（每条记忆开头是 uid）+ ORDER BY id DESC，
+        正常人是反向 rowid 扫描、几十毫秒返回；长期潜水的人会多扫一些——
+        这条路径只在「问到我 / 问关系」时走，不在每条消息上。
+        """
+        if not self.store or not self.store.conn or not self.idx:
+            return []
+        who = self.idx.resolve(qq)
+        uid = str((who or {}).get("uid") or "")
+        if not uid:
+            return []
+        try:
+            rows = self.store.conn.execute(
+                "SELECT text FROM memories WHERE kind='note' AND scope=? AND text LIKE ?"
+                " ORDER BY id DESC LIMIT ?",
+                (self.a.scope, uid + ": %", max(int(n) * 8, 24))).fetchall()
+        except Exception as e:
+            print(f"  [person] 取原话失败: {type(e).__name__}: {e}")
+            return []
+        out: list[str] = []
+        for r in rows:
+            body = r["text"] or ""
+            body = body.split(":", 1)[1] if ":" in body else body
+            for seg in body.split(" / "):
+                t = self.profile.clean_text(gid, seg) if self.profile else seg.strip()
+                if 2 <= len(t) <= 60:
+                    out.append(t)
+        if hint:
+            qg = _bigrams(hint)
+            scored = [(_overlap(qg, t), i, t) for i, t in enumerate(out)]
+            hit = [x for x in scored if x[0] > 0]
+            if hit:
+                # 相关的那几句排前面，剩下的用新的补齐——只给一条会让模型
+                # 把一件事当成他的全部，补几条才像一个活人。
+                hit.sort(key=lambda x: (-x[0], -x[1]))
+                rest = [t for s, _i, t in sorted(scored, key=lambda x: -x[1]) if s == 0]
+                return ([t for _s, _i, t in hit] + rest)[:int(n)]
+        return out[:int(n)][::-1]
+
+    def person_block(self, gid: str, qq: str, text: str) -> tuple[str, str]:
+        """「我是谁 / 你还记得我吗 / 老张是谁 / 咱俩什么关系」走这条路。
+
+        返回 (确知事实, 旧话片段)。两样都不经过检索：
+          · 事实来自画像库的结构化统计（认识多久、喂过几次、谁跟谁近）；
+          · 旧话是这个人最近说过的原话。
+        原来的做法是拿问句去检索四年历史，问「我是谁」召回的是「你是我他是
+        你我是谁？」，问「咱俩什么关系」召回的是「咱就不说冷漠不冷漠」——
+        字面分很高、语义全无关，模型拿到这些只能顺着问句编。
+        """
+        p = self.profile
+        if not p or not p.enabled:
+            return "", ""
+        facts: list[str] = []
+        try:
+            facts += p.group_facts(gid)
+            facts += p.member_facts(gid, qq)
+            # 问句里点了别人名的（「老张最近怎么样」「他是不是你朋友」里的名字），
+            # 把那个人的事实一起带上。只取第一个，多个人会把预算吃掉。
+            for alias, oq in p.match_alias(gid, text, limit=1):
+                if str(oq) == str(qq):
+                    continue
+                nm = p.nick_of(gid, oq) or oq
+                facts.append(f"他说的「{alias}」是 {nm}（{oq}）。")
+                facts += p.member_facts(gid, oq, terms=2)
+            quotes = self.recent_quotes(gid, qq, 5, hint=text)
+        except Exception as e:
+            print(f"  [person] 拼事实卡失败（不影响回复）: {type(e).__name__}: {e}")
+            return "", ""
+        mem = "\n".join("- " + q for q in quotes) if quotes else ""
+        return "\n".join(facts), mem
+
+    def examples_block(self, gid: str, n: int | None = None,
+                       drop_last: bool = False) -> str:
+        """用这个群最近几句真人发言做示例。
+
+        为什么必须是真人原话：提示词里写「简短、口语、别文艺」是形容词，
+        模型会把它们理解成「比平时短一点」；给四条 6~15 字的真人发言，它才
+        知道这个群的「短」是什么量级。示例是正向的，比十条禁令管用。
+
+        drop_last 排掉窗口里最后一条——那是正在回应的这一句。不排的话示例里
+        会出现「你还记得我吗」，模型可能把它当成一种该模仿的句式照抄一遍。
+        """
+        n = int(self.cfg.get("reply.few_shot", 4) if n is None else n)
+        dq = self.persona.ctx.get(str(gid)) if self.persona else None
+        if n <= 0 or not dq:
+            return ""
+        rows = list(dq)[:-1] if drop_last and len(dq) > 1 else list(dq)
+        out: list[str] = []
+        seen: set[str] = set()
+        for _ts, _nick, text, src in reversed(rows):
+            if src != "human":
+                continue
+            t = CQ_ANY.sub("", text or "").strip()
+            if not (2 <= len(t) <= 40) or t in seen:
+                continue
+            seen.add(t)
+            out.append(t)
+            if len(out) >= n:
+                break
+        return "\n".join("- " + t for t in reversed(out))
 
     # ── 生成并发送（三种来源共用）─────────────────────────
     def answer(self, gid: str, qq: str, nick_now: str, text: str,
@@ -1194,32 +1370,45 @@ class Bot:
             return bool(self.reply(gid, "干嘛呀…", mid or None))
 
         memory = ""
+        facts = ""
+        person_q = False
         if mode == "reply" and text:
-            mins = float(self.cfg.get("reply.min_score", 0.0) or 0.0)
-            t0 = time.time()
-            # 向量检索：只在「配了 embed 模型」且「库里真有向量」时才发请求。
-            # 少这一道判断，会出现最费解的浪费——每句话都调一次 embeddings，
-            # 结果一条也召回不到，因为库里 embed 全是 NULL。
-            qvec = None
-            if self._vec_ready and self.cfg.get("reply.embed", True):
-                try:
-                    vs = M.embed([text], self.llm_args)
-                    qvec = vs[0] if vs else None
-                except Exception as e:
-                    print(f"  [search] 查询向量失败，退回词法：{type(e).__name__}: {e}")
-            rows = self.store.search(text, scope=self.a.scope,
-                                     k=int(self.cfg.get("reply.k", 8)), qvec=qvec)
-            # 排除刚才写进去的那条提问本身：它和 query 字面几乎一样，必然排第一
-            if wrote_mid:
-                rows = [r for r in rows if r.get("id") != wrote_mid]
-            if mins > 0:
-                rows = [r for r in rows if r.get("score", 0) >= mins]
-            for r in rows:      # 正文开头的 uid 换成昵称，否则模型只看到代号
-                self.relabel(r)
-            memory = M.render_block(rows, budget=int(self.cfg.get("reply.budget", 300)),
-                                    header=BLOCK_HEADER)
-            print(f"  [search] 命中 {len(rows)} 条，{int((time.time() - t0) * 1000)}ms，"
-                  f"{M.est_tokens(memory)} token")
+            # 问「我是谁 / 记得我吗 / 咱俩什么关系」这类，检索一定会跑偏：问句
+            # 里全是最常见的虚词，命中什么全凭运气。这条路改成读事实卡。
+            person_q = (bool(self.cfg.get("reply.person_facts", True))
+                        and bool(PERSON_Q.search(text)))
+            if person_q:
+                t0 = time.time()
+                facts, memory = self.person_block(gid, qq, text)
+                print(f"  [person] 事实卡 {len(facts)} 字、"
+                      f"原话 {memory.count(chr(10)) + 1 if memory else 0} 条，"
+                      f"{int((time.time() - t0) * 1000)}ms")
+            else:
+                mins = float(self.cfg.get("reply.min_score", 0.0) or 0.0)
+                t0 = time.time()
+                # 向量检索：只在「配了 embed 模型」且「库里真有向量」时才发请求。
+                # 少这一道判断，会出现最费解的浪费——每句话都调一次 embeddings，
+                # 结果一条也召回不到，因为库里 embed 全是 NULL。
+                qvec = None
+                if self._vec_ready and self.cfg.get("reply.embed", True):
+                    try:
+                        vs = M.embed([text], self.llm_args)
+                        qvec = vs[0] if vs else None
+                    except Exception as e:
+                        print(f"  [search] 查询向量失败，退回词法：{type(e).__name__}: {e}")
+                rows = self.store.search(text, scope=self.a.scope,
+                                         k=int(self.cfg.get("reply.k", 8)), qvec=qvec)
+                # 排除刚才写进去的那条提问本身：它和 query 字面几乎一样，必然排第一
+                if wrote_mid:
+                    rows = [r for r in rows if r.get("id") != wrote_mid]
+                if mins > 0:
+                    rows = [r for r in rows if r.get("score", 0) >= mins]
+                for r in rows:      # 正文开头的 uid 换成昵称，否则模型只看到代号
+                    self.relabel(r)
+                memory = M.render_block(rows, budget=int(self.cfg.get("reply.budget", 300)),
+                                        header=BLOCK_HEADER)
+                print(f"  [search] 命中 {len(rows)} 条，{int((time.time() - t0) * 1000)}ms，"
+                      f"{M.est_tokens(memory)} token")
 
         # idle 是「群里安静很久了」，最后一条就是安静前那句，要保留；
         # 其余三种情况最后一条就是正在回应的这一句，必须排掉。
@@ -1247,7 +1436,9 @@ class Bot:
         # 画像注入：谁在跟我说话、这个群怎么讲话。全是本地统计出来的，不额外花钱。
         # 插话和冒泡时 qq 是触发者，同样有意义——「是谁的话把我引出来的」。
         about = ""
-        if self.profile and self.profile.enabled:
+        # 走事实卡时不再注入一句话画像：两者说的是同一件事（这人是谁、认识多久），
+        # 重复一遍既费 token，又会让模型把同一件事说两遍。
+        if self.profile and self.profile.enabled and not (person_q and facts):
             try:
                 # 不再传 nick：提示词里已经有「昵称(QQ)：内容」，注入层重复给名字
                 # 只是浪费预算；旧签名收了却不用，容易让人以为它能影响输出
@@ -1263,7 +1454,13 @@ class Bot:
             except Exception as e:
                 print(f"  [expression] 注入失败（忽略）: {type(e).__name__}: {e}")
 
-        sys_p = system_prompt(max_chars, memory, context, status, group, about, tone)
+        # 真人原话示例。只在「被叫」时给：插话和冒泡本来就有上下文摆着，
+        # 再塞一段示例会把提示词撑长，而且那两种场合的语气本来就该更随意。
+        examples = (self.examples_block(gid, drop_last=(mode in ("reply", "feed")))
+                    if mode in ("reply", "feed") else "")
+
+        sys_p = system_prompt(max_chars, memory, context, status, group, about, tone,
+                              facts=facts, examples=examples)
 
         if self.a.dry_run:
             print("  [dry-run] system ↓\n" + sys_p

@@ -1,6 +1,6 @@
 {
-  "_readme": "部署前把 admins 改成你自己的 QQ 号（可填多个，不能是机器人号），groups 改成机器人生效的群（也可多个）。listen_only 是「只听群」：消息照记进记忆库，但绝不在那里发言（不回复、不接话、不认命令）。传到服务器 /opt/qqbot/data/bot_config.json。改完在 QQ 里发 #重载 就生效，也可以直接用管理命令改，改完会自动写回这里。llm 三项留空表示跟随环境变量 MEMKIT_*，填了就以这里为准；这个文件里有 key，别提交到公开仓库。persona 管白饭（token）和情绪，chatter 管主动接话的频率，portrait 管画像（谁是谁、谁跟谁熟、群里怎么说），画像全是本地统计不花 token。",
-  "version": 10,
+  "_readme": "部署前把 admins 改成你自己的 QQ 号（可填多个，不能是机器人号），groups 改成机器人生效的群（也可多个）。listen_only 是「只听群」：消息照记进记忆库，但绝不在那里发言（不回复、不接话、不认命令）。传到服务器 /opt/qqbot/data/bot_config.json。改完在 QQ 里发 #重载 就生效，也可以直接用管理命令改，改完会自动写回这里。llm 三项留空表示跟随环境变量 MEMKIT_*，填了就以这里为准；这个文件里有 key，别提交到公开仓库。persona 管白饭（token）和情绪，chatter 管主动接话的频率，portrait 管画像（谁是谁、谁跟谁熟、群里怎么说），画像全是本地统计不花 token。reply.max_chars 是回复字数上限：真人发言中位数只有 7 个字，写 150 会明显像 AI；reply.few_shot 是拿群里几句真人原话当示例，0 = 关掉。",
+  "version": 11,
   "admins": [
     "10000001"
   ],
@@ -12,7 +12,16 @@
   "llm": {
     "base_url": "",
     "model": "",
-    "api_key": ""
+    "api_key": "",
+    "embed_model": ""
+  },
+  "record": {
+    "enabled": true,
+    "all": true,
+    "group": "",
+    "consolidate_hours": 24,
+    "consolidate_half_life": 60,
+    "consolidate_floor": 0.05
   },
   "persona": {
     "bowl_start": 10,
@@ -22,7 +31,9 @@
     "per_reply": 1,
     "feed_command": 5,
     "feed_text": 1,
-    "feed_gap_s": 60
+    "feed_gap_s": 60,
+    "va_half_life_min": 45,
+    "bowl_affects": true
   },
   "chatter": {
     "enabled": true,
@@ -40,16 +51,15 @@
     "echo_max_len": 40,
     "echo_gap_min": 10
   },
-  "record": {
-    "enabled": true,
-    "all": true
-  },
   "portrait": {
     "enabled": true,
     "inject": true,
-    "budget": 120,
+    "budget": 160,
     "term_min": 5,
     "member_term_min": 3,
+    "half_life_days": 45,
+    "recent_window_days": 30,
+    "common_ratio": 0.45,
     "self_enabled": false,
     "self_every": 200,
     "self_keep": 3
@@ -59,13 +69,22 @@
     "budget": 300,
     "min_score": 0.0,
     "cooldown": 8.0,
-    "max_chars": 150,
-    "max_tokens": 800,
-    "temperature": 0.7,
-    "quote_as_at": true
+    "max_chars": 50,
+    "max_tokens": 200,
+    "temperature": 0.9,
+    "embed": true,
+    "quote_as_at": true,
+    "person_facts": true,
+    "few_shot": 4
   },
   "log": {
     "recv": false,
     "at_probe": true
+  },
+  "expression": {
+    "enabled": true,
+    "inject": true,
+    "pick": 2,
+    "budget": 60
   }
 }

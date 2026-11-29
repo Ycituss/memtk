@@ -91,6 +91,12 @@ SET_KEYS = {
     # 「引用回复我」算不算在叫我。默认算；关了以后引用回复只在日志里留一行
     "引用算@": "reply.quote_as_at", "引用算at": "reply.quote_as_at",
     "引用回复": "reply.quote_as_at",
+    # 问人类问题（我是谁/记得我吗/咱俩什么关系）改读事实卡而不是检索
+    "事实卡": "reply.person_facts", "问人": "reply.person_facts",
+    # 用群里几句真人原话当示例（few-shot）。0 = 不用，AI 味会明显回来
+    "示例": "reply.few_shot", "原话": "reply.few_shot",
+    # 白饭要不要真的影响话长短和主动性
+    "饱腹": "persona.bowl_affects", "饿影响": "persona.bowl_affects",
     # 排查用：把每条群消息打一行（谁、有没有 @ 我、多少字），查完记得关
     "收信日志": "log.recv", "收信": "log.recv",
     # 画像三项。注意「画像」在这里是配置键（#设置 画像 关），
@@ -146,7 +152,10 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #记录 开 / 关     是否把群聊写进记忆库
 #记录 全部 / 仅at  记全部消息，还是只记 @ 我的
 #设置 k 10    改检索条数（budget/冷却/字数/长度/温度 同理）
-#设置 max_chars 150   回复字数上限
+#设置 字数 40    回复字数上限（默认 50；真人发言中位数只有 7 个字）
+#设置 示例 4    用群里最近几句真人发言当示例，0 = 不用（去掉会明显变「AI 味」）
+#设置 事实卡 关   关掉「问到我/问关系」时读事实卡，退回字面检索
+#设置 饱腹 关    白饭不再影响话长短和主动性（只留提示词里那句「饿」）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
 #设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
 #设置 复读 4      同一句话连着刷几次就跟着复读（不扣饭、不占主动额度；复读开关 关 可关闭）
@@ -155,8 +164,11 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #设置 模型 deepseek-flash
 以上三项发「#设置 key 清空」可恢复成跟随环境变量
 #人物         看说话最多的人（私聊里默认看主群；要看别的群把群号写在最前面）
-#人物 123456   看某个人的详细画像（也可以 #人物 昵称；末尾加「简」只看一句话）
+#人物 123456   看某个人的详细画像（也可以 #人物 昵称、#人物 称呼；末尾加「简」只看一句话）
 #人物 张三 李四  看两个人熟不熟（谁主动找谁、来往对不对等）
+#人物 称呼     看群里登记过的叫法（老张、印刷佬这类，只有叫法才查得到人）
+#人物 称呼 加 老张 123456   登记一个叫法。别名对不上号的问题就靠这一步解决
+#人物 称呼 删 老张   删掉这个叫法（群里两个老张时，后面再带 QQ 号只删那一条）
 #说法         看这个群反复出现的说法，这些词会拼进提示词
 #画像         画像采集规模、注入预算、自我认知开关
 #表达         看这个群学到了哪些说话的样子、分数、多久前学的
@@ -177,7 +189,8 @@ class Admin:
 
     def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
                  dry_run: bool = False, self_id: str = "", on_llm=None,
-                 persona=None, profiles=None, expressions=None, on_learn=None):
+                 persona=None, profiles=None, expressions=None, on_learn=None,
+                 resolver=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -196,6 +209,10 @@ class Admin:
         # 采样要用记忆库连接、调用要用最新的 key，这些都只有 Bot 手上有，
         # Admin 不引进来（否则命令层就跟 DB 绑死了，也没法单测）。
         self.on_learn = on_learn
+        # (名字) -> {"qq":…}|None：查导入库的昵称历史（曾用名）。
+        # 画像表里只有「当前昵称」，而 66.9% 的号换过名，叫三年前的名字最正常。
+        # 这个能力在 QQIndex 上，Admin 不直接持有它，所以传一个函数进来。
+        self.resolver = resolver
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -358,6 +375,10 @@ class Admin:
         gid = self._qgid(gid)
         if not gid:
             return "现在没配置任何群，先 #群 加 群号"
+        # 称呼子命令必须先判断：否则「#人物 称呼 加 老张 123456」会被当成
+        # 「一个叫『称呼』的人跟一个叫『加』的人熟不熟」。
+        if args and args[0] in ("称呼", "别名", "叫法"):
+            return self._alias(p, gid, list(args[1:]))
         if not args:
             rows = p.top_members(gid, 8)
             if not rows:
@@ -393,8 +414,14 @@ class Admin:
                 return self._two(p, gid, a_hit, b_hit)
 
         hit = p.find_member(gid, kw)
+        if not hit and self.resolver:
+            # 画像表里只有当前昵称。叫人家三年前的名字，这里查不到是正常的，
+            # 但导入库的 nick_history 里有——那才是「他以前叫这个」的出处。
+            who = self.resolver(kw) or {}
+            if who.get("qq"):
+                hit = p.find_member(gid, str(who["qq"]))
         if not hit:
-            return f"没找到「{kw}」的记录。可能他没说过话，或者昵称不一样"
+            return f"没找到「{kw}」的记录。可能他没说过话，或者昵称不一样\n（群里用的叫法要先登记：#人物 称呼 加 {kw} QQ号）"
         head = f"{hit['nick'] or hit['qq']}（{hit['qq']}）"
         if verbose:
             detail = p.member_detail(gid, hit["qq"])
@@ -403,6 +430,49 @@ class Admin:
         # 关系不用另外拼：member_card 里已经带「常主动找谁」了，再加一遍会重复
         card = p.member_card(gid, hit["qq"]) or "（数据太少，说不上什么）"
         return f"{head}\n{card}"
+
+    def _alias(self, p, gid: str, args: list[str]) -> str:
+        """称呼的增删查。
+
+        为什么单独留一组命令：群里叫「老张」「印刷佬」的人，QQ 昵称里很可能
+        一个字都不沾。这类叫法不登记，任何匹配都查不到人——不是算法不够好，
+        是信息根本不在库里。登记一次，之后 #人物 老张、提示词里「别人叫他」
+        检索时把问句里的叫法换成真名，全都通了。
+        """
+        if not args:
+            rows = p.alias_rows(gid)
+            if not rows:
+                return ("还没登记过叫法。\n"
+                        "群里管人叫「老张」「印刷佬」这种，QQ 昵称里往往一个字都不沾，\n"
+                        "不登记就永远查不到人：#人物 称呼 加 老张 123456")
+            lines = [f"登记过的叫法（{gid}）："]
+            for r in rows:
+                nm = p.nick_of(gid, r["qq"]) or "（不在群里）"
+                tag = "手填" if r["source"] == "manual" else "挖出来的"
+                lines.append(f"· {r['alias']} → {nm}（{r['qq']}）{tag}")
+            lines.append("删：发 #人物 称呼 删 老张")
+            return "\n".join(lines)
+
+        sub = args[0]
+        if sub in SUB_ADD:
+            if len(args) < 3:
+                return "格式：#人物 称呼 加 老张 123456"
+            alias, qq = args[1], args[2]
+            return p.add_alias(gid, alias, qq, source="manual", conf=1.0)
+        if sub in SUB_DEL:
+            if len(args) < 2:
+                return "格式：#人物 称呼 删 老张（群里有两个老张时，后面再带 QQ 号）"
+            return p.del_alias(gid, args[1], args[2] if len(args) > 2 else "")
+        # 不带子命令的「#人物 称呼 老张」当作查这个人被怎么叫
+        alias = sub
+        rows = [r for r in p.alias_rows(gid) if r["alias"] == alias]
+        if not rows:
+            return f"没人登记过「{alias}」。要登记：发 #人物 称呼 加 {alias} QQ号"
+        lines = [f"「{alias}」可能是指："]
+        for r in rows:
+            nm = p.nick_of(gid, r["qq"]) or "（不在群里）"
+            lines.append(f"· {nm}（{r['qq']}）")
+        return "\n".join(lines)
 
     def _two(self, p, gid: str, a: dict, b: dict) -> str:
         """两个人的关系。原先 relationship() 写好了却没接进来，

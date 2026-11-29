@@ -336,19 +336,44 @@ class Persona:
         return s + "）"
 
     def verbosity(self, gid: str, now: float | None = None) -> float:
-        """情绪 → 说话长短的系数。低落时话少，兴奋时话多一点。
+        """情绪 + 饱腹 → 说话长短的系数。低落时话少，兴奋时话多一点，饿了话更少。
 
-        这是让情绪「真的有用」的地方：只写进提示词，模型多半当背景音忽略；
-        把上限一起调了，低落时它才真的说不出长句。
+        这是让情绪和状态「真的有用」的地方：只写进提示词，模型多半当背景音
+        忽略；把上限一起调了，低落时才真的说不出长句。
+
+        白饭原来只影响提示词里那句「饿得说不出话」，实测一点用都没有——
+        刚被投喂过（va 上去了）就算 0 碗，字数系数还是 1.0，嘴上说饿、说着
+        长篇大论，这种不一致比完全不影响更伤角色。所以饿也进这个系数。
         """
         now = time.time() if now is None else now
         v, a = self._va(gid, now)
         if v <= -0.45:
-            return 0.75
-        if v <= -0.20:
-            return 0.88
-        if v >= 0.45 and a >= 0.5:
-            return 1.10
+            k = 0.75
+        elif v <= -0.20:
+            k = 0.88
+        elif v >= 0.45 and a >= 0.5:
+            k = 1.10
+        else:
+            k = 1.0
+        return round(min(1.10, k * self.hunger_factor(gid, now)), 4)
+
+    def hunger_factor(self, gid: str, now: float | None = None) -> float:
+        """饱腹对「话多话少 / 主不主动」的折减系数。1.0 = 不饿。
+
+        0 碗不拦回复（那会变成「饭没了就不理人」，是最难查的故障），
+        只是让它话短一点、少主动一点——饿是语气，不是闸门。
+        """
+        if not self.cfg.get("persona.bowl_affects", True):
+            return 1.0
+        try:
+            b, _desc = self.bowl_state(gid, now)
+        except Exception:
+            return 1.0
+        weak = float(self.cfg.get("persona.weak_below", 3) or 0)
+        if b <= 0:
+            return 0.35
+        if b < weak:
+            return 0.7
         return 1.0
 
     def note_at(self, gid: str, now: float | None = None) -> int:

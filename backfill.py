@@ -236,6 +236,136 @@ def _all_nicks(members_db: str) -> set[str]:
 # 引用块被切开以后会产生的碎片。它们本身不是人话，是 [回复 张三] 的残骸。
 _SCRUB_WORDS = {"回复", "回复消息", "回复内容", "图片", "表情", "语音", "视频", "文件"}
 
+# 切短语用的分隔符，和 portrait.PHRASE_SPLIT 同一套口径
+_SEG_SPLIT = re.compile(r"[，。！？、；：\s,.!?;:~…/\[\]（）()\"'“”‘’【】《》<>]+")
+
+
+def _nick2qq(members_db: str) -> dict[str, str]:
+    """昵称 → QQ。同名多号时取用得最多的那个（cnt），再并列取最近出现的。"""
+    out: dict[str, str] = {}
+    if not members_db or not os.path.exists(members_db):
+        return out
+    try:
+        conn = sqlite3.connect(f"file:{members_db}?mode=ro", uri=True)
+        rows = conn.execute(
+            "SELECT nick,qq,cnt,seen_at FROM nick_history"
+            " ORDER BY cnt DESC, seen_at DESC").fetchall()
+        conn.close()
+        for nick, qq, _cnt, _seen in rows:
+            n = str(nick or "").strip()
+            if len(n) >= 2 and n not in out:
+                out[n] = str(qq)
+    except Exception as e:
+        print(f"  昵称历史读不了：{type(e).__name__}: {e}")
+    return out
+
+
+def _mine_alias(pf, src, scope: str, gid: str, nick2qq: dict[str, str],
+                dry_run: bool = False, min_n: int = 3, show: int = 20) -> int:
+    """从历史里挖「互相怎么叫」。
+
+    原理只有一条：**@ 了谁，紧跟在他名字后面那几个字，往往就是叫他的另一
+    种方式**。
+        @老张 印刷佬你这批料不行   → 「印刷佬」是老张的称呼
+        @印刷佬 老张你看看这个     → 「老张」是印刷佬的称呼
+    这一段是纯字符串统计，不调模型。
+
+    三道过滤，缺一个结果就会全是噪音：
+      1. 候选必须已经是这个群里反复出现的说法（group_terms n>=2）。
+         「你这批」「这个料」这类一次性的词进不来。
+      2. 同一个人对同一个候选至少出现 min_n 次。一次算巧合。
+      3. **这个候选有 70% 以上都指向同一个人**。「老哥」会同时 @ 七八个人，
+         这种泛称一律丢掉——它本来就不是某个人的名字。
+
+    挖出来只当候选：conf 给到 0.55 以上，注入提示词时够用；#人物 称呼 里
+    会标「挖出来的」，删错了发一句命令就好。
+    """
+    from portrait import COMMON_WORDS, STOP_PHRASES, nick_hit
+
+    if not pf.conn:
+        print("画像库没打开")
+        return 1
+    if not nick2qq:
+        print("成员库没有昵称历史，挖不了（需要 <db>.members.db）")
+        return 1
+
+    # 已有的称呼先读进来，别重复挖
+    known = {(r["alias"], r["qq"]) for r in pf.conn.execute(
+        "SELECT alias,qq FROM aliases WHERE gid=?", (str(gid),))}
+    try:
+        terms = {r[0]: int(r[1]) for r in pf.conn.execute(
+            "SELECT term,n FROM group_terms WHERE gid=? AND n>=2", (str(gid),))}
+    except Exception:
+        terms = {}
+    if not terms:
+        print("这个群还没有群说法表，先跑一遍回填（--terms-all）再挖")
+        return 1
+
+    max_len = max((len(k) for k in nick2qq), default=0)
+    pairs: dict[str, dict[str, int]] = {}
+    scanned = 0
+    for r in src.execute(
+            "SELECT text FROM memories WHERE kind='note' AND scope=? AND text LIKE '%@%'",
+            (scope,)):
+        scanned += 1
+        body = r["text"] or ""
+        body = body.split(":", 1)[1] if ":" in body else body
+        for seg in body.split(" / "):
+            if seg.count("@") + seg.count("＠") != 1:
+                continue          # 一条消息里 @ 了两个人，指代不清，跳过
+            i = seg.find("@") if "@" in seg else seg.find("＠")
+            if i < 0:
+                continue
+            # 从长到短试，找回 @ 的是谁（昵称里可能有空格、可能有别人的前缀）
+            qq, used = "", 0
+            for L in range(min(max_len, len(seg) - i - 1), 0, -1):
+                hit = nick2qq.get(seg[i + 1:i + 1 + L])
+                if hit:
+                    qq, used = hit, L
+                    break
+            if not qq:
+                continue
+            tail = seg[i + 1 + used:]
+            first = _SEG_SPLIT.split(tail.lstrip(), 1)[0]
+            # 紧跟名字的那几个字：从长到短找「群里真出现过的说法」
+            for L in range(min(4, len(first)), 1, -1):
+                cand = first[:L]
+                if cand in terms and not nick_hit(cand, nick2qq) \
+                        and cand not in COMMON_WORDS and cand not in STOP_PHRASES:
+                    pairs.setdefault(cand, {})
+                    pairs[cand][qq] = pairs[cand].get(qq, 0) + 1
+                    break
+
+    picked = []
+    for cand, dist in pairs.items():
+        total = sum(dist.values())
+        if total < int(min_n):
+            continue
+        qq, n = max(dist.items(), key=lambda kv: kv[1])
+        if n / total < 0.7:
+            continue          # 泛称，谁都指
+        if (cand, qq) in known:
+            continue
+        conf = round(min(0.85, 0.55 + 0.05 * (total - int(min_n))), 2)
+        picked.append((cand, qq, n, total, conf))
+    picked.sort(key=lambda x: (-x[3], x[0]))
+
+    print(f"扫了 {scanned:,} 条带 @ 的记忆，候选 {len(picked)} 个"
+          f"（扫描全量，判定看共现）")
+    for cand, qq, n, total, conf in picked[:int(show)]:
+        nm = pf.nick_of(gid, qq) or "?"
+        print(f"  {cand:6s} → {nm}（{qq}）  指向率 {n}/{total}  conf {conf}")
+    if len(picked) > int(show):
+        print(f"  …还有 {len(picked) - int(show)} 个")
+
+    if dry_run:
+        print("\n（--dry-run，没写库。去掉它就真写进去）")
+        return 0
+    for cand, qq, _n, _t, conf in picked:
+        pf.add_alias(gid, cand, qq, source="cooccur", conf=conf)
+    print(f"\n写进 {len(picked)} 条称呼。查看：#人物 称呼；删错：#人物 称呼 删 某某")
+    return 0
+
 
 def _scrub(pf, nicks: set[str], dry_run: bool = False, show: int = 12) -> int:
     """清掉词表里已经混进去的昵称和引用块残渣。
@@ -457,6 +587,10 @@ def main(argv=None):
                     help="清掉词表里混进去的群昵称、@ 和引用块残渣（不重跑回填）")
     ap.add_argument("--fix-count", action="store_true",
                     help="把「说话 N 条」从记忆块数改成真实消息条数（不重跑回填）")
+    ap.add_argument("--mine-alias", action="store_true",
+                    help="从历史 @ 共现里挖「群里怎么叫某人」，写进称呼表（可配 --dry-run）")
+    ap.add_argument("--alias-min", type=int, default=3,
+                    help="挖称呼时，同一个人对同一个叫法至少几次才算（默认 3）")
     ap.add_argument("--embed", action="store_true", help="顺带给记忆生成向量")
     ap.add_argument("--embed-only", action="store_true",
                     help="只补向量，不碰画像（补向量时用这个，别用 --embed）")
@@ -584,6 +718,15 @@ def main(argv=None):
     # 只改计数口径（块 → 条），不重跑回填：重跑要一个多小时，而这个几秒钟。
     if a.fix_count:
         rc = _fix_count(pf, src, uid2qq, scopes, cfg, a.gid, a.dry_run)
+        pf.close()
+        src.close()
+        return rc
+
+    # 挖称呼：纯字符串统计，几分钟，不调模型。挖出来的只是候选，会标「挖出来的」。
+    if a.mine_alias:
+        gid = _pick_gid(scopes[0], cfg, a.gid)
+        rc = _mine_alias(pf, src, scopes[0], gid, _nick2qq(members),
+                         dry_run=a.dry_run, min_n=a.alias_min)
         pf.close()
         src.close()
         return rc
