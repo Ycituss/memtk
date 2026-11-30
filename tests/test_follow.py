@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+"""1.4.1 会话窗口：一轮对话一个窗口 / 插话判关联 / 主人物定生死
+
+跑法：python tests/test_follow.py
+
+跟前一版（按人绑窗口）的区别就三件事：
+  · 窗口按「群」开，不再是「群+人」，所以 A 开的窗 B 能进来；
+  · 有窗口时别人说话**不做随机接话**，改为判「跟正在聊的是不是一件事」；
+  · 窗口不按 10 分钟过期，谁在主聊、他多久没吭声，才是散场的依据。
+
+不连网、不连库：answer / reply / 模型全换假实现，只看决策。
+"""
+import os
+import sys
+import tempfile
+import time
+import types
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("QQ_TZ_OFFSET", "8")
+
+import bot_config as B
+import qq_chat as Q
+from persona import Persona
+
+GID = "751244359"
+SELF = "999999999"
+U1 = "111111112"          # 开窗那位
+U2 = "222222223"          # 插话的
+U3 = "333333334"          # 第三个
+
+d = tempfile.mkdtemp()
+cfg = B.Config.load(os.path.join(d, "c.json"))
+cfg.put("groups", [GID])
+cfg.put("admins", ["100000001"])
+cfg.put("record.all", True)
+cfg.put("chatter.chance", 1.0)      # 抽签必中，用来验证「有窗口时根本不抽」
+cfg.put("chatter.judge", False)
+cfg.put("follow.judge", True)
+cfg.put("merge.quiet_s", 2.0)
+cfg.put("merge.max_wait_s", 6.0)
+
+a = types.SimpleNamespace(self_id=SELF, napcat_api="http://127.0.0.1:1",
+                          scope="test", db=":memory:", dry_run=True)
+bot = Q.Bot(a, cfg)
+bot.persona = Persona(os.path.join(d, "persona.json"), cfg)
+bot.profile = None
+bot.expression = None
+bot.store = None
+bot.idx = None
+bot.group_name = lambda gid: "测试群"
+
+SENT = []
+bot.answer = lambda gid, qq, nick, text, mid="", mode="reply", fed=0.0, \
+    wrote_mid=None, ctx_skip=None: (
+        SENT.append({"qq": qq, "text": text, "mode": mode}) or True)
+bot.reply = lambda gid, text, msg_id=None, quote=True: (
+    SENT.append({"qq": "", "text": text, "mode": "raw", "quote": quote}) or "mid-1")
+
+# 假模型：按提示词内容分派，答案可改
+CALLS = []
+REPLIES = {"join": "不接", "lead": "", "cont": "继续", "follow": "回"}
+
+
+def fake_chat(msgs, args, temperature=0.0, max_tokens=12):
+    c = msgs[0]["content"]
+    if "插进来说" in c:
+        CALLS.append("join")
+        return REPLIES["join"]
+    if "主要在跟哪一个人说" in c:
+        CALLS.append("lead")
+        return REPLIES["lead"]
+    if "连着回了" in c:
+        CALLS.append("cont")
+        return REPLIES["cont"]
+    CALLS.append("follow")
+    return REPLIES["follow"]
+
+
+Q.M.chat = fake_chat
+
+_mid = [0]
+
+
+def ev(qq, segments, t=None):
+    _mid[0] += 1
+    return {"post_type": "message", "message_type": "group", "group_id": GID,
+            "user_id": qq, "self_id": SELF, "message_id": f"m{_mid[0]}",
+            "time": t or time.time(), "sender": {"card": f"人{qq[-2:]}"},
+            "message": segments}
+
+
+def txt(s, at=False):
+    segs = []
+    if at:
+        segs.append({"type": "at", "data": {"qq": SELF}})
+    segs.append({"type": "text", "data": {"text": s}})
+    return segs
+
+
+def win(members, lead, replied=0, started=None, last_lead=None):
+    now = time.time()
+    return {"round": 1, "opened_by": lead, "lead": lead, "members": members,
+            "replied": replied, "started": started or now, "last": now,
+            "last_lead": last_lead or now, "lead_key": None}
+
+
+def mem(qq, last=None, n=1):
+    return {"last": last or time.time(), "n": n, "nick": f"人{qq[-2:]}"}
+
+
+def ok(name, cond, extra=""):
+    print(f"{'✅' if cond else '❌'} {name}{('  ' + extra) if extra else ''}")
+    return bool(cond)
+
+
+def reset():
+    SENT.clear()
+    CALLS.clear()
+    bot.pending.clear()
+    bot.conv.clear()
+    bot._conv_round.clear()
+    bot.last_reply.clear()
+    bot.persona.g(GID)["follow_count"] = 0
+    bot.persona.g(GID)["chatter_count"] = 0
+    bot.persona.g(GID)["last_chatter"] = 0
+
+
+print("\n══ 1. A 开窗后，窗口按群存在（不是按人） ══")
+reset()
+t0 = time.time()
+bot.handle(ev(U1, txt("这个料又断丝了", at=True), t0))
+bot._flush_pending(t0 + 3)
+ok("窗口键是群号", GID in bot.conv, str(list(bot.conv)))
+w = bot.conv.get(GID) or {}
+ok("A 在成员里", U1 in (w.get("members") or {}), str(list(w.get("members") or {})))
+ok("A 是主人物", w.get("lead") == U1)
+
+print("\n══ 2. 有窗口时别人说话：不做随机接话，走关联判定 ══")
+# chatter.chance 设成了 1.0，如果还走随机接话这条必然直接发出去
+REPLIES["join"] = "不接"
+SENT.clear()          # 场景 1 的那句回复不算进来
+t1 = time.time()
+bot.handle(ev(U2, txt("我上个月也遇到过这种问题"), t1))
+pend = bot.pending.get((GID, U2))
+ok("进了合并槽而不是直接发", pend is not None)
+ok("mode 是 join（不是 chatter）", pend and pend["mode"] == "join",
+   str(pend and pend["mode"]))
+bot._flush_pending(t1 + 3)
+ok("判「无关」就不发", not SENT, str(SENT))
+ok("问了模型一次关联", CALLS.count("join") == 1, str(CALLS))
+ok("U2 没被写进成员", U2 not in ((bot.conv.get(GID) or {}).get("members") or {}))
+
+print("\n══ 3. 判「有关联」：并进同一轮，人数变多 ══")
+reset()
+t2 = time.time()
+bot.handle(ev(U1, txt("含水率是不是又超了", at=True), t2))
+bot._flush_pending(t2 + 3)
+REPLIES["join"] = "接"
+REPLIES["lead"] = ""
+SENT.clear()
+bot.handle(ev(U2, txt("上批也是，烘了四个钟还是不行"), t2 + 10))
+bot._flush_pending(t2 + 13)
+ok("接了就发", len(SENT) == 1, str(SENT))
+ok("这条的 mode 是 join", SENT and SENT[0]["mode"] == "join")
+w = bot.conv.get(GID) or {}
+ok("U2 进了成员", U2 in (w.get("members") or {}), str(list(w.get("members") or {})))
+ok("回合计到 1 条", w.get("replied") == 1, str(w.get("replied")))
+ok("还是同一个窗口（轮次没变）", w.get("round") == 1)
+
+print("\n══ 4. 主人物超时：1 分钟没吭声就散场 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
+                    last_lead=base)
+ok("59 秒时还在", bot._conv_get(GID, base + 59) is not None)
+ok("61 秒时关了", bot._conv_get(GID, base + 61) is None)
+ok("窗口真的被删掉了", GID not in bot.conv)
+
+print("\n══ 5. 主人物一直在说：窗口不按表过期 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+alive = True
+for k in range(1, 5):                      # 每 40 秒说一句，一共 160 秒
+    at = base + k * 40
+    w = bot._conv_get(GID, at)
+    if w is None:
+        alive = False
+        break
+    bot._conv_join_member(GID, U1, at, "人12")
+ok("聊了 160 秒还没散（盯着人不盯表）", alive)
+ok("已经是第 160 秒", bot._conv_get(GID, base + 160) is not None)
+
+print("\n══ 6. 主人物不说话、别人一直说：照样散场 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
+                    last_lead=base)
+bot._conv_join_member(GID, U2, base + 50, "人23")   # 不是主人物，不给窗口续命
+ok("50 秒时还在", bot._conv_get(GID, base + 50) is not None)
+ok("61 秒时关了（U2 说话不算数）", bot._conv_get(GID, base + 61) is None)
+
+print("\n══ 7. 兜底：一轮最长活多久 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, started=base, last_lead=base)
+cfg.put("follow.life_max_min", 2)
+ok("1 分钟还在", bot._conv_get(GID, base + 60) is not None)
+ok("3 分钟关了", bot._conv_get(GID, base + 180) is None)
+cfg.put("follow.life_max_min", 60)
+
+print("\n══ 8. 多人时换主人物：模型说谁就谁，计时重置 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
+                    last_lead=base)
+REPLIES["lead"] = U2
+bot._conv_lead(GID, bot.conv[GID], base + 30, force=True)
+w = bot.conv[GID]
+ok("主人物换成 U2", w.get("lead") == U2, str(w.get("lead")))
+ok("计时重置到当前", w.get("last_lead") == base + 30, str(w.get("last_lead")))
+ok("换人后 61 秒才关（不是从旧时间算）",
+   bot._conv_get(GID, base + 30 + 61) is None)
+
+print("\n══ 9. 主人物判不出来：保持原样，不瞎换 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
+                    last_lead=base)
+REPLIES["lead"] = "不知道"
+bot._conv_lead(GID, bot.conv[GID], base + 5, force=True)
+ok("还是 U1", bot.conv[GID].get("lead") == U1)
+REPLIES["lead"] = "999999999"      # 不在名单里的号码
+bot._conv_lead(GID, bot.conv[GID], base + 6, force=True)
+ok("名单外的号码不采纳", bot.conv[GID].get("lead") == U1)
+
+print("\n══ 10. 插话关掉：别人一律让路（也不抽签） ══")
+reset()
+cfg.put("follow.join", False)
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.handle(ev(U2, txt("我也来说一句这个料的事"), base + 1))
+ok("没进合并槽", not bot.pending, str(bot.pending))
+ok("没发", not SENT, str(SENT))
+ok("没问模型", not CALLS, str(CALLS))
+cfg.put("follow.join", True)
+
+print("\n══ 11. 窗口内成员说话：走 follow，不重新判关联 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+REPLIES["follow"] = "回"
+bot.handle(ev(U1, txt("那批料的报告我找一下"), base + 5))
+pend = bot.pending.get((GID, U1))
+ok("mode 是 follow", pend and pend["mode"] == "follow", str(pend and pend["mode"]))
+bot._flush_pending(base + 8)
+ok("发了", len(SENT) == 1, str(SENT))
+ok("没走关联判定", CALLS.count("join") == 0, str(CALLS))
+
+print("\n══ 12. 没窗口时才走随机接话 ══")
+reset()
+base = time.time()
+bot.handle(ev(U3, txt("今天天气还不错啊各位"), base))
+ok("没窗口 → 进了合并槽", (GID, U3) in bot.pending)
+ok("mode 是 chatter", bot.pending[(GID, U3)]["mode"] == "chatter")
+
+print("\n══ 13. 窗口成员不被插话者的静默等待挡住 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+# B 的插话还在待判，A（主人物）接着说
+bot.pending[(GID, U2)] = {"gid": GID, "qq": U2, "nick": "人23", "texts": ["插一句"],
+                          "tss": [base], "first_ts": base, "last_ts": base,
+                          "mode": "join", "reply_id": "", "wrote_mid": None,
+                          "deadline": base + 2}
+bot.handle(ev(U1, txt("我这边先看下报告"), base + 1))
+ok("A 没被 hold 掉，进了自己的槽", (GID, U1) in bot.pending, str(bot.pending))
+ok("A 这条是 follow", bot.pending[(GID, U1)]["mode"] == "follow")
+# 反过来：不是窗口成员的人在 B 待判时说话，仍然要让路
+bot.handle(ev(U3, txt("我也凑一句这个料的事"), base + 1.2))
+ok("局外人 C 还是要等", (GID, U3) not in bot.pending, str(bot.pending))
+
+print("\n完成")

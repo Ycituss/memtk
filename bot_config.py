@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 12
+CONFIG_VERSION = 13
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -134,13 +134,24 @@ DEFAULTS = {
         # 软判断 = 概率抬到 chance 再抽。先软后硬，硬了容易显得每条都想接。
         "hard": True,
         "chance": 0.35,        # hard=false 时窗口内的抽中概率
-        "window_min": 10,      # 他最后一次说话后多少分钟内还算在同一轮
+        # 窗口什么时候结束：由「主要逻辑人物」的空档决定，不再按时钟。
+        # 固定 10 分钟的问题是一段话说完了它还赖着，而半夜接上白天的话头
+        # 也不奇怪；反过来正经聊天聊到一半，10 分钟一到就哑了。真人是一方
+        # 不吭声了这段就散了，所以盯人不盯表。
+        "lead_idle_s": 60,     # 主人物超过这么多秒没说话 → 关窗
+        "life_max_min": 60,    # 兜底：一轮最长活多久（防主人物被误判成一直在说的人）
         # 单轮连续回复上限。到顶之后不再无条件接，每条都要单独问一次模型
         # 「还该继续吗」——真人聊久了也会停，凭什么它不会。
         "max_reply": 10,
         "abs_max": 30,         # 绝对上限，问模型也必须停（防模型一直说继续）
         "max_per_hour": 12,    # 窗口回复单独计数，和 chatter 的额度互不占
         "judge": True,         # 窗口内是否让模型定夺（关掉就变成「每条都回」）
+        # 别人插话：有窗口时不做随机接话判定，而是先问一句「他这句跟正在聊的
+        # 有没有关系」。有关就并进这个窗口（窗口可以是多人的），无关就不接。
+        # 关掉 = 只跟窗口里的人聊，其他人一律让路。
+        "join": True,
+        # 有多人时判一个「主要逻辑人物」，超时关窗看的是他而不是所有人。
+        "lead_judge": True,
     },
     "chatter": {
         "enabled": True,     # 要不要主动接话
@@ -322,7 +333,8 @@ NUM_RULES = {
     "merge.max_wait_s": (float, 0.0, 60.0, "连发合并最多等几秒"),
     "merge.fast_len": (int, 0, 200, "直接回不用等待的字数"),
     "follow.chance": (float, 0.0, 1.0, "会话窗口内的接话概率"),
-    "follow.window_min": (int, 1, 1440, "会话窗口有效分钟"),
+    "follow.lead_idle_s": (int, 10, 3600, "主人物多久不说话就关窗"),
+    "follow.life_max_min": (int, 0, 1440, "一轮对话最长活多少分钟（0 不限）"),
     "follow.max_reply": (int, 1, 100, "单轮连续回复上限"),
     "follow.abs_max": (int, 1, 500, "单轮回复绝对上限"),
     "follow.max_per_hour": (int, 0, 200, "窗口回复每小时上限"),
@@ -364,6 +376,7 @@ BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge"
               "persona.bowl_affects",
               "energy.enabled", "merge.enabled",
               "follow.enabled", "follow.hard", "follow.judge",
+              "follow.join", "follow.lead_judge",
               "reply.embed", "reply.quote_as_at", "reply.person_facts",
               "log.recv", "log.at_probe",
               "expression.enabled", "expression.inject")

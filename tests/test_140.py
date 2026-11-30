@@ -55,6 +55,14 @@ bot.reply = lambda gid, text, msg_id=None, quote=True: (
 _mid_seq = [0]
 
 
+def _win(members, lead, replied=0):
+    """造一个窗口对象，结构跟 _conv_open 建的一致。"""
+    now = time.time()
+    return {"round": 1, "opened_by": lead, "lead": lead, "members": members,
+            "replied": replied, "started": now, "last": now,
+            "last_lead": now, "lead_key": None}
+
+
 def ev(qq, segments, t=None):
     _mid_seq[0] += 1
     return {"post_type": "message", "message_type": "group", "group_id": GID,
@@ -91,7 +99,7 @@ ok("合并成一次回答", len(SENT) == 1, str(SENT))
 ok("三段都带上了", SENT and SENT[0]["text"].count("\n") == 2)
 ok("mode 是 reply", SENT and SENT[0]["mode"] == "reply")
 ok("被 @ 的那句被排掉（skip 非空）", SENT and len(SENT[0]["skip"]) == 3)
-ok("聊起来后开了窗口", (GID, U1) in bot.conv, str(bot.conv.get((GID, U1))))
+ok("聊起来后开了窗口", GID in bot.conv, str(bot.conv.get(GID)))
 
 print("\n══ 2. 中间不插话：有人连发时另一人不接 ══")
 SENT.clear()
@@ -114,10 +122,10 @@ SENT.clear()
 bot.handle(ev(U1, txt("刚才说到哪了"), t0 + 30))
 bot._flush_pending(t0 + 33)
 ok("不 @ 也接了（follow）", SENT and SENT[0]["mode"] == "follow", str(SENT))
-ok("本轮计数 +1", (bot.conv.get((GID, U1)) or {}).get("replied") == 1)
+ok("本轮计数 +1", (bot.conv.get(GID) or {}).get("replied") == 1)
 
 print("\n══ 4. 连回上限 10 条：到顶后单独问模型 ══")
-bot.conv[(GID, U1)] = {"round": 1, "replied": 10, "last": time.time()}
+bot.conv[GID] = _win({U1: {"last": time.time(), "n": 1, "nick": "人12"}}, lead=U1, replied=10)
 calls = []
 _real_chat = Q.M.chat
 def fake_chat(msgs, args, temperature=0.0, max_tokens=12):
@@ -130,19 +138,19 @@ bot._flush_pending(time.time() + 3)
 ok("到了 10 条也调了一次判断", len(calls) == 1)
 ok("用的是「还该继续」提示词", calls and "连着回了" in calls[0])
 ok("模型说继续就继续回", SENT and SENT[0]["mode"] == "follow", str(SENT))
-ok("计数变成 11", (bot.conv.get((GID, U1)) or {}).get("replied") == 11)
+ok("计数变成 11", (bot.conv.get(GID) or {}).get("replied") == 11)
 
 calls.clear(); SENT.clear()
-bot.conv[(GID, U1)] = {"round": 1, "replied": 11, "last": time.time()}
+bot.conv[GID] = _win({U1: {"last": time.time(), "n": 1, "nick": "人12"}}, lead=U1, replied=11)
 Q.M.chat = lambda msgs, args, temperature=0.0, max_tokens=12: (calls.append(1), "停")[1]
 bot.handle(ev(U1, txt("算了不说了"), time.time()))
 bot._flush_pending(time.time() + 3)
 ok("模型说停就不回", len(SENT) == 0)
-ok("说完停就关窗", (GID, U1) not in bot.conv)
+ok("说完停就关窗", GID not in bot.conv)
 
 cfg.put("follow.judge", False)
 calls.clear(); SENT.clear()
-bot.conv[(GID, U1)] = {"round": 1, "replied": 10, "last": time.time()}
+bot.conv[GID] = _win({U1: {"last": time.time(), "n": 1, "nick": "人12"}}, lead=U1, replied=10)
 Q.M.chat = lambda msgs, args, temperature=0.0, max_tokens=12: (calls.append(1), "继续")[1]
 bot.handle(ev(U1, txt("再说一句"), time.time()))
 bot._flush_pending(time.time() + 3)
@@ -152,11 +160,11 @@ cfg.put("follow.judge", True)
 
 print("\n══ 5. 绝对上限：到 30 条连问都不问 ══")
 calls.clear(); SENT.clear()
-bot.conv[(GID, U1)] = {"round": 1, "replied": 30, "last": time.time()}
+bot.conv[GID] = _win({U1: {"last": time.time(), "n": 1, "nick": "人12"}}, lead=U1, replied=30)
 bot.handle(ev(U1, txt("那我再说一句"), time.time()))
 bot._flush_pending(time.time() + 3)
 ok("abs_max 直接收工，不问模型", len(calls) == 0 and len(SENT) == 0)
-ok("窗口被清掉", (GID, U1) not in bot.conv)
+ok("窗口被清掉", GID not in bot.conv)
 
 print("\n══ 6. 引用三档 ══")
 Q.M.chat = _real_chat

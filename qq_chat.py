@@ -151,6 +151,29 @@ CONV_CONT = """你已经在群里跟 {nick} 连着回了 {n} 条。
 还该继续接吗？如果他只是在自言自语、刷屏、或者话说完了，就回「停」。
 回「继续」或「停」，只写这两个字。"""
 
+# 窗口外的人插一句。有窗口时不再走「8% 随机接话」，改成硬判断关联：
+# 有关联就并进这一轮，无关就不接。随机抽签的毛病是它能被任何人拽走，
+# 而正在聊的那位毫无预兆地被撂下。
+CONV_JOIN = """你正跟群里的人在聊一件事。
+最近这段：
+{context}
+
+{nick} 刚插进来说：{text}
+
+他这句跟你们正在聊的是同一件事吗？
+是同一件事就回「接」，是另起一个话题、或者在跟别人说，就回「不接」。
+只写这两个字。"""
+
+# 多个人混在一轮对话里时，定一个「主要在跟谁说」。
+# 超时关窗盯的就是这个人：他 1 分钟没吭声，这段对话实际上就散了。
+CONV_LEAD = """你正跟群里几个人聊天。
+最近这段：
+{context}
+
+参与的人：{names}
+
+这段对话现在主要在跟哪一个人说？只回那个人的 QQ 号，别的什么都不要写。"""
+
 
 def system_prompt(max_chars: int, memory: str = "", context: str = "",
                   status: str = "", group: str = "", about: str = "",
@@ -207,7 +230,7 @@ BURST_END = re.compile(r"[。！？!?…~～）)】」]$")
 
 # 合并槽的优先级：同一件事升级成更强的意图时用。被 @ 是明确的点名，
 # 会话窗口次之，自己插话最弱。
-_MODE_RANK = {"chatter": 1, "follow": 2, "reply": 3}
+_MODE_RANK = {"chatter": 1, "join": 2, "follow": 3, "reply": 4}
 
 # 只在「被叫」时才判断，误判面小。规则里要求被夸嘴硬着开心、被欺负会蔫，
 # 这两条光靠提示词演不出来（模型看不到「这是夸奖」这个分类），得在本地识别。
@@ -382,9 +405,16 @@ class Bot:
         # 群友常把一件事拆成几条短句发，收到触发就立刻回答，答的是半句话，
         # 后面的补充全被当成「新消息」忽略掉。等一小段静默再答，才答得完整。
         self.pending: dict[tuple[str, str], dict] = {}
-        # 会话窗口：(gid, qq) → {until, replied, round}。跟谁聊起来之后，
-        # 他不 @ 也接着判断要不要接——真人聊天不会每条都 @。
-        self.conv: dict[tuple[str, str], dict] = {}
+        # 会话窗口：gid → 一轮对话。跟谁聊起来之后，他不 @ 也接着判断要不要接
+        # ——真人聊天不会每条都 @。
+        #
+        # 键是「群」不是「群+人」：一轮对话可以有多个人。A 开的口，B、C 插进来
+        # 如果跟这段说得上话，就并进同一个窗口（原来是两个各聊各的窗口，等于
+        # 它在群里同时开两条线，看起来像精神分裂）。窗口什么时候结束也不看
+        # 时钟，看「主要逻辑人物」多久没吭声。
+        self.conv: dict[str, dict] = {}
+        # 群 → 这是第几轮。窗口关掉后 round 还得接着数，所以放在窗口外面。
+        self._conv_round: dict[str, int] = {}
         self._reflect_count: dict[str, int] = {}   # 群号 → 距上次自我总结过了几条消息
         self.group_names: dict[str, str] = {}   # 群号 → 群名，懒加载
         self._last_idle_check = 0.0
@@ -670,14 +700,17 @@ class Bot:
             return True
         return len(t) >= 6 and bool(BURST_END.search(t))
 
-    def _pending_has(self, gid: str) -> bool:
-        """这个群有没有人正在连发。
+    def _pending_has(self, gid: str, exclude: str = "") -> bool:
+        """这个群有没有别人正在连发。
 
         有的话，主动接话和复读一律让路——不然人家话还没说完，
         它先插一句或者跟着复读一句，「等他说完」这个功能就白做了。
+
+        exclude 排掉自己：同一个人连发是并进自己的槽，走的是另一条分支，
+        不该被这道闸挡掉。
         """
-        gid = str(gid)
-        return any(k[0] == gid for k in self.pending)
+        gid, exclude = str(gid), str(exclude)
+        return any(k[0] == gid and k[1] != exclude for k in self.pending)
 
     def _pending_add(self, gid: str, qq: str, nick: str, text: str, ts: float,
                      mode: str, reply_id: str = "",
@@ -772,15 +805,19 @@ class Bot:
                 return
 
         skip = set(p["tss"])
-        if mode in ("chatter", "follow"):
-            ok, why = (self.persona.follow_allowed(gid, now) if mode == "follow"
+        if mode in ("chatter", "follow", "join"):
+            ok, why = (self.persona.follow_allowed(gid, now) if mode != "chatter"
                        else self.persona.chatter_allowed(gid, now))
             if not ok:
                 print(f"  [{mode}] 不接：{why}")
                 return
             ctx = (self.persona.context_text(gid, 10, skip_ts=skip)
                    or "（还没聊起来）")
-            if mode == "follow":
+            if mode == "join":
+                # 插话判定过了才进窗口：没判过就不算「这一轮的人」，
+                # 后面他再不 @ 说话时会再被判一次，不会因为一次没接就永久放行。
+                ok = self._judge_join(gid, qq, p["nick"], text, ctx)
+            elif mode == "follow":
                 ok = self._judge_follow(gid, qq, p["nick"], text, ctx)
             elif self.cfg.get("chatter.judge"):
                 ok = self.judge_chatter(gid, p["nick"], text)
@@ -789,7 +826,9 @@ class Bot:
             if not ok:
                 return
             # 判定通过才占额度。判不过却把额度吃掉，等于「越犹豫越说不出话」。
-            if mode == "follow":
+            # join 算窗口回复，共用 follow 那一份额度：它本来就是同一轮对话，
+            # 另开一份只会让「一小时 12 条」变成 24 条。
+            if mode in ("follow", "join"):
                 self.persona.note_follow(gid, now)
             else:
                 self.persona.note_chatter(gid, now)
@@ -802,55 +841,186 @@ class Bot:
         # 那人紧接着 @ 它，就被 8 秒冷却挡回去——现场看是「@ 了不理人」。
         if mode == "reply":
             self.last_reply[(gid, qq)] = time.time()
-            self._conv_open(gid, qq)       # 被叫成功 → 开窗，接下来不 @ 也接着聊
-        elif mode == "follow":
-            self._conv_open(gid, qq, counted=True)
+            self._conv_open(gid, qq, nick=p["nick"])   # 被叫成功 → 开窗
+        elif mode in ("follow", "join"):
+            self._conv_open(gid, qq, counted=True, nick=p["nick"])
 
-    # ── 会话窗口：聊起来之后，不 @ 也接着判断 ──────────────
-    def _conv_get(self, gid: str, qq: str, now: float | None = None) -> dict | None:
+    # ── 会话窗口：一轮对话一个窗口，可以是多人的 ──────────
+    def _conv_get(self, gid: str, now: float | None = None) -> dict | None:
+        """取当前这一轮对话，顺手清理已经该散场的。
+
+        两条收尾条件，缺一不可：
+          · 主要逻辑人物 `lead_idle_s` 秒没吭声 → 这段其实散了。盯人不盯表：
+            固定 10 分钟的问题是话说完了它还赖着，反过来聊到一半 10 分钟一到
+            就哑了，两边都不像人。
+          · 整轮活了 `life_max_min` 分钟 → 兜底。防的是主人物被判错（比如一直
+            判成话最多的那个），窗口就永远关不掉了。
+        """
         if not self.cfg.get("follow.enabled", True):
             return None
         now = time.time() if now is None else now
-        key = (str(gid), str(qq))
-        c = self.conv.get(key)
-        if not c:
+        gid = str(gid)
+        w = self.conv.get(gid)
+        if not w:
             return None
-        win = float(self.cfg.get("follow.window_min", 10) or 0) * 60
-        if win > 0 and now - float(c.get("last") or 0) > win:
-            self.conv.pop(key, None)
+        idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
+        lead_last = float(w.get("last_lead") or w.get("last") or 0)
+        if idle > 0 and now - lead_last > idle:
+            self._conv_close(gid, f"主人物 {w.get('lead')} 有 {int(now - lead_last)} 秒没吭声")
             return None
-        return c
+        cap = float(self.cfg.get("follow.life_max_min", 60) or 0) * 60
+        if cap > 0 and now - float(w.get("started") or now) > cap:
+            self._conv_close(gid, f"这一轮已经聊了 {int(cap / 60)} 分钟")
+            return None
+        return w
+
+    def _conv_close(self, gid: str, why: str = "") -> dict | None:
+        gid = str(gid)
+        w = self.conv.pop(gid, None)
+        if w:
+            who = "、".join(str(x) for x in (w.get("members") or {}) if x)
+            print(f"  [follow] 窗口关闭（{why}）｜本轮回了 {w.get('replied', 0)} 条"
+                  f"｜参与 {who or '-'}")
+        return w
 
     def _conv_open(self, gid: str, qq: str, now: float | None = None,
-                   counted: bool = False) -> None:
-        """开窗或者续期。窗口过期后再开，就是新的一轮，计数归零。"""
+                   counted: bool = False, nick: str = "") -> None:
+        """开窗 / 续期 / 加人。counted=True 表示这是一次「跟聊」的回复。
+
+        已经有一轮开着就并进去，不新开——不然 A 被 @ 一次开一个，B 被 @ 一次
+        再开一个，同一个群里两段对话各回各的，接起话来必然串。
+        """
         if not self.cfg.get("follow.enabled", True):
             return
         now = time.time() if now is None else now
-        key = (str(gid), str(qq))
-        win = float(self.cfg.get("follow.window_min", 10) or 0) * 60
-        c = self.conv.get(key)
-        if not c or (win > 0 and now - float(c.get("last") or 0) > win):
-            c = {"round": int((c or {}).get("round") or 0) + 1, "replied": 0}
-            self.conv[key] = c
-            print(f"  [follow] 跟 {qq} 聊起来了（第 {c['round']} 轮）")
-        c["last"] = now
+        gid, qq = str(gid), str(qq)
+        w = self.conv.get(gid)
+        if w is None:
+            self._conv_round[gid] = int(self._conv_round.get(gid) or 0) + 1
+            w = {"round": self._conv_round[gid], "opened_by": qq, "lead": qq,
+                 "members": {}, "replied": 0, "started": now, "last": now,
+                 "last_lead": now, "lead_key": None}
+            self.conv[gid] = w
+            print(f"  [follow] 跟 {qq} 聊起来了（第 {w['round']} 轮）")
+        is_new = self._conv_join_member(gid, qq, now, nick)
+        w["last"] = now
         if counted:
-            c["replied"] = int(c.get("replied") or 0) + 1
-            print(f"  [follow] 本轮已连回 {c['replied']} 条"
+            w["replied"] = int(w.get("replied") or 0) + 1
+            print(f"  [follow] 本轮已连回 {w['replied']} 条"
                   f"（上限 {self.cfg.get('follow.max_reply', 10)}）")
+        if is_new:
+            self._conv_lead(gid, w, now, force=True)
+        else:
+            self._conv_lead(gid, w, now)
 
-    def _conv_touch(self, gid: str, qq: str, now: float | None = None) -> None:
-        """他在窗口里说了话 → 窗口往后顺延。
+    def _conv_join_member(self, gid: str, qq: str, now: float,
+                          nick: str = "") -> bool:
+        """把这个人记进这一轮。返回「是不是新加入的」。"""
+        w = self.conv.get(str(gid))
+        if not w:
+            return False
+        qq = str(qq)
+        members = w.setdefault("members", {})
+        m = members.get(qq)
+        if m is None:
+            members[qq] = {"last": now, "n": 1, "nick": nick or qq}
+            if len(members) > 1:
+                print(f"  [follow] {nick or qq} 加入了这一轮"
+                      f"（共 {len(members)} 人：{'、'.join(members)}）")
+            return True
+        m["last"] = now
+        m["n"] = int(m.get("n") or 0) + 1
+        if nick:
+            m["nick"] = nick
+        # 主人物说话 = 这段对话还活着，超时计时从头开始。
+        if qq == str(w.get("lead")):
+            w["last_lead"] = now
+        return False
 
-        不新建窗口：没聊起来的人不该因为「他刚说了一句」就被开窗，
-        开窗只发生在「它真的回过他」之后。
+    def _conv_lead(self, gid: str, w: dict, now: float,
+                   force: bool = False) -> None:
+        """定这一轮主要在跟谁说。单人不用判，多人时才让模型定夺。
+
+        为什么需要它：窗口里混着三四个人时，「谁 1 分钟没说话就关窗」得有个
+        主语。用「最近说话最多的人」当兜底会偏向刷屏的那位，让模型看一眼对话
+        内容更准。判不出来、判出个不在名单里的号码，都保持原样——主人物判错
+        的后果是窗口提前关或者不关，两个都比「乱换人」轻。
         """
-        c = self._conv_get(gid, qq, now)
-        if c:
-            c["last"] = time.time() if now is None else now
+        members = list(w.get("members") or {})
+        if len(members) == 1:
+            w["lead"] = members[0]
+            w["last_lead"] = now
+            w["lead_key"] = "solo"
+            return
+        if len(members) < 2:
+            return
+        # 节流：只在「名单变了」或「又回了三条」时重判一次。每条都判等于
+        # 每条回复多掏一次调用，而一轮对话里的人不会一句话换一个。
+        key = (len(members), int(w.get("replied") or 0) // 3)
+        if not force and w.get("lead_key") == key:
+            return
+        w["lead_key"] = key
+        if not self.cfg.get("follow.lead_judge", True):
+            # 关掉判定就用「最近开过口的那个人」，至少不会永远停在发起人身上。
+            latest = max(members, key=lambda q: float(
+                (w["members"].get(q) or {}).get("last") or 0))
+            if latest != str(w.get("lead")):
+                print(f"  [follow] 主人物换成 {latest}（最近开口的人）")
+                w["lead"] = latest
+                w["last_lead"] = now
+            return
+        try:
+            ctx = self.persona.context_text(gid, 8) or "（还没聊起来）"
+            names = "、".join(
+                f"{(w['members'].get(q) or {}).get('nick') or q}({q})"
+                for q in members)
+            ans = M.chat([{"role": "user",
+                           "content": CONV_LEAD.format(context=ctx, names=names)}],
+                         self.llm_args, temperature=0.0, max_tokens=16)
+        except Exception as e:
+            print(f"  [follow] 主人物判定失败，保持原样：{type(e).__name__}: {e}")
+            return
+        for g in re.findall(r"\d{5,12}", ans or ""):
+            if g in members:
+                if g != str(w.get("lead")):
+                    print(f"  [follow] 主人物换成 {g}")
+                    w["lead"] = g
+                    # 换了人就得把计时重置：不然新主人物一上来就被判「超时」，
+                    # 窗口当场就关了，等于这个功能只在单人时有效。
+                    w["last_lead"] = now
+                return
+        print(f"  [follow] 主人物判不出来（模型回 {(ans or '')[:12]!r}），"
+              f"保持 {w.get('lead')}")
 
-    def _judge_follow(self, gid: str, qq: str, nick: str, text: str, ctx: str) -> bool:
+    def _conv_member(self, gid: str, qq: str, now: float | None = None) -> bool:
+        """这个人是不是当前这一轮的成员。顺带做过期清理。"""
+        w = self._conv_get(gid, now)
+        return bool(w) and str(qq) in (w.get("members") or {})
+
+    def _judge_join(self, gid: str, qq: str, nick: str, text: str,
+                    ctx: str) -> bool:
+        """窗口外的人插一句：跟正在聊的是不是同一件事。
+
+        原来这种情况走 8% 随机接话——A 正跟它聊着，B 一开口就有概率把它拽走，
+        A 的话头断得莫名其妙，而且日志里只是一行「[chatter] 初筛通过」。
+        现在是硬判断：有关联才接，接了就并进这一轮，无关就一声不吭。
+        """
+        nick = nick or qq
+        prompt = CONV_JOIN.format(nick=nick, context=ctx, text=(text or "")[:200])
+        try:
+            ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
+                         temperature=0.0, max_tokens=12)
+        except Exception as e:
+            print(f"  [join] 判断失败，这次不接：{type(e).__name__}: {e}")
+            return False
+        s = (ans or "").strip()
+        yes = ("不接" not in s) and ("接" in s)
+        print(f"  [join] {nick}({qq}) 插话，模型回「{s[:8]}」"
+              f"→ {'并进这一轮' if yes else '不接'}")
+        return yes
+
+    def _judge_follow(self, gid: str, qq: str, nick: str, text: str,
+                      ctx: str) -> bool:
         """窗口内这句要不要接。
 
         两个入口：还没到上限 → 问「这句该接吗」；到上限了 → 问「还该继续吗」。
@@ -861,8 +1031,8 @@ class Bot:
         那个开关管的是「每条都问一句累不累」，到顶之后必须问——不然设了
         judge=false 的人，一轮能无限聊下去，上限就白写了。
         """
-        c = self._conv_get(gid, qq) or {}
-        replied = int(c.get("replied") or 0)
+        w = self._conv_get(gid) or {}
+        replied = int(w.get("replied") or 0)
         top = int(self.cfg.get("follow.max_reply", 10) or 0)
         nick = nick or qq
         over = top > 0 and replied >= top
@@ -883,7 +1053,7 @@ class Bot:
             print(f"  [follow] 已连回 {replied} 条，模型回「{s[:8]}」"
                   f"→ {'继续' if yes else '停'}")
             if not yes:
-                self.conv.pop((str(gid), str(qq)), None)
+                self._conv_close(gid, f"连回 {replied} 条后模型说停")
             return yes
         yes = ("不回" not in s) and ("回" in s)
         print(f"  [follow] 模型回「{s[:8]}」→ {'接' if yes else '不接'}")
@@ -1324,7 +1494,10 @@ class Bot:
                                       reason=f"十分钟内被喊了{n_at}次")
                     print(f"  [mood] 连着被喊 {n_at} 次，烦躁值上去了")
             elif prev["mode"] == "follow":
-                self._conv_touch(gid, qq, ts)
+                # 窗内的人继续补话 → 主人物计时往后推。
+                # 注意不能把 join 也带上：join 的人还没被判定过，这一步会
+                # 把他直接写进名单，等于「插话判定」被绕过去了。
+                self._conv_join_member(gid, qq, ts, nick_now or "")
             self._pending_add(gid, qq, nick_now or qq, text, ts,
                               "reply" if at_me else prev["mode"], reply_id, wrote_mid)
             return
@@ -1354,31 +1527,45 @@ class Bot:
         elif self.try_echo(gid, text, ts):
             # 复读是自成一路的发言：不发模型、不扣饭、不占主动额度，发完就结束
             return
-        elif self._pending_has(gid):
+        elif self._pending_has(gid, exclude=qq) and not self._conv_member(gid, qq, ts):
             # 有人正在连发。这会儿插一句就是打断——「等他说完」这件事，
             # 不只对被 @ 的那条生效，对自己想接话的每条都生效。
+            #
+            # 但窗口里的人不受这条约束：那是正在跟它说话的对象，凭什么要
+            # 等一个还没被判定进来的插话者的两秒静默。
             print(f"  [hold] 有人在连发，这条先不接（{qq}）")
             return
         else:
-            conv = self._conv_get(gid, qq, ts)
-            if conv is not None:
-                self._conv_touch(gid, qq, ts)
-                replied = int(conv.get("replied") or 0)
-                abs_max = int(self.cfg.get("follow.abs_max", 30) or 0)
-                if abs_max > 0 and replied >= abs_max:
-                    print(f"  [follow] 本轮已连回 {replied} 条，收工")
-                    self.conv.pop(pkey, None)
-                    return
-                if self.cfg.get("follow.hard", True):
-                    mode = "follow"
-                else:
-                    # 软档：不走「每条都判断」，只把概率抬一截再抽。
-                    # 硬档容易显得每条都想接，软档像碰运气，各有各的场景。
-                    chance = float(self.cfg.get("follow.chance", 0.35) or 0)
-                    chance *= self.persona.energy_factor(gid, ts)
-                    if chance <= 0 or random.random() > chance:
+            w = self._conv_get(gid, ts)
+            if w is not None:
+                members = w.get("members") or {}
+                if str(qq) not in members:
+                    # 窗户里在聊，这位是新面孔。**这里有窗口就不做随机接话**：
+                    # 先问一句「他说的跟正在聊的是不是一件事」，是就并进来，
+                    # 不是就一声不吭。原来走 8% 抽签，等于谁都能把话头拽走。
+                    if not self.cfg.get("follow.join", True):
+                        print(f"  [hold] 正跟 {w.get('lead')} 聊着，"
+                              f"{qq} 这句不插")
                         return
-                    mode = "follow"
+                    mode = "join"
+                else:
+                    self._conv_join_member(gid, qq, ts, nick_now or "")
+                    replied = int(w.get("replied") or 0)
+                    abs_max = int(self.cfg.get("follow.abs_max", 30) or 0)
+                    if abs_max > 0 and replied >= abs_max:
+                        print(f"  [follow] 本轮已连回 {replied} 条，收工")
+                        self._conv_close(gid, f"到绝对上限 {abs_max} 条")
+                        return
+                    if self.cfg.get("follow.hard", True):
+                        mode = "follow"
+                    else:
+                        # 软档：不走「每条都判断」，只把概率抬一截再抽。
+                        # 硬档容易显得每条都想接，软档像碰运气，各有各的场景。
+                        chance = float(self.cfg.get("follow.chance", 0.35) or 0)
+                        chance *= self.persona.energy_factor(gid, ts)
+                        if chance <= 0 or random.random() > chance:
+                            return
+                        mode = "follow"
             else:
                 if not self.should_chatter(gid, nick_now or qq, text, ts):
                     return
@@ -1711,7 +1898,8 @@ class Bot:
         nick = ((who or {}).get("nick_last") or "") or nick_now or qq
         tag = f"{nick}({qq})" if nick and qq else (nick or "群里的人")
         label = {"reply": "被叫", "feed": "投喂", "chatter": "插话",
-                 "follow": "接着聊", "idle": "自己冒泡"}.get(mode, mode)
+                 "follow": "接着聊", "join": "插话跟进",
+                 "idle": "自己冒泡"}.get(mode, mode)
         print(f"\n[ask:{label}] {tag}: {(text or '')[:40]}")
 
         if mode == "reply" and not text:
@@ -1778,6 +1966,9 @@ class Bot:
         elif mode == "follow":
             user = (f"上面是你跟 {tag} 刚在聊的，他接着说：{text}\n"
                     f"接着刚才的话头回一句，别重新开场。")
+        elif mode == "join":
+            user = (f"上面是你刚跟群里的人聊的。{tag} 插了一句：{text}\n"
+                    f"他这句接得上刚才的话，你顺手应一句，不用重新打招呼。")
         elif mode == "idle":
             user = "群里安静好一会儿了，没人叫你。你自己冒个泡，一句话就行。"
         else:
@@ -1814,7 +2005,7 @@ class Bot:
         # 真人原话示例。只在「被叫 / 接着聊」时给：插话和冒泡本来就有上下文
         # 摆着，再塞一段示例会把提示词撑长，而且那两种场合的语气本来就该更随意。
         examples = (self.examples_block(gid, drop_last=(mode in ("reply", "feed")))
-                    if mode in ("reply", "feed", "follow") else "")
+                    if mode in ("reply", "feed", "follow", "join") else "")
 
         sys_p = system_prompt(max_chars, memory, context, status, group, about, tone,
                               facts=facts, examples=examples)
@@ -1883,7 +2074,7 @@ class Bot:
             return True
         if q == "never":
             return False
-        if mode in ("chatter", "follow", "feed", "idle"):
+        if mode in ("chatter", "follow", "join", "feed", "idle"):
             return False
         t = text or ""
         if len(t) <= 10:
