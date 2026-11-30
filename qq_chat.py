@@ -904,12 +904,18 @@ class Bot:
 
         已经有一轮开着就并进去，不新开——不然 A 被 @ 一次开一个，B 被 @ 一次
         再开一个，同一个群里两段对话各回各的，接起话来必然串。
+
+        但这里必须走 `_conv_get` 而不是直接读 `self.conv`：窗口没人说话时不会
+        主动清理，dict 里可以躺一整晚。直接读就等于把那段早就散了的话当成
+        还在聊，接着用它的 replied 计数、started 时间和一屋子老成员——新的一轮
+        刚开张就带着上一轮的欠账，最典型的表现是「@ 完刚聊一句，窗口就撞
+        life_max_min 散场」。取的时候顺手判死，才是对的。
         """
         if not self.cfg.get("follow.enabled", True):
             return
         now = time.time() if now is None else now
         gid, qq = str(gid), str(qq)
-        w = self.conv.get(gid)
+        w = self._conv_get(gid, now)
         if w is None:
             self._conv_round[gid] = int(self._conv_round.get(gid) or 0) + 1
             w = {"round": self._conv_round[gid], "opened_by": qq, "lead": qq,

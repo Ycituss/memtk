@@ -325,4 +325,20 @@ ok("A 这条是 follow", bot.pending[(GID, U1)]["mode"] == "follow")
 bot.handle(ev(U3, txt("我也凑一句这个料的事"), base + 1.2))
 ok("局外人 C 还是要等", (GID, U3) not in bot.pending, str(bot.pending))
 
+print("\n══ 14. 早就散了的窗口，新 @ 不会续用它 ══")
+# 窗口没人说话时不会主动清理，可以在 dict 里躺一整晚。新 @ 如果直接读
+# self.conv 就当成交接上了，带着上一轮的 replied / started / 老成员继续跑，
+# 下一条消息就撞 life_max_min —— 现场是「@ 完刚聊一句就散场」。
+reset()
+old = time.time() - 90 * 60
+bot.conv[GID] = win({U1: mem(U1, old + 120)}, lead=U1, replied=9,
+                    started=old, last_lead=old + 120)
+bot._conv_open(GID, U2, time.time(), nick="人23")
+w = bot.conv.get(GID) or {}
+ok("换成了新一轮", w.get("round") == 1 and w.get("opened_by") == U2, str(w.get("round")))
+ok("计数从 0 开始（不背上一轮的账）", w.get("replied") == 0, str(w.get("replied")))
+ok("老成员没跟过来", list(w.get("members") or {}) == [U2], str(list(w.get("members") or {})))
+ok("started 是现在", abs(float(w.get("started") or 0) - time.time()) < 5)
+ok("紧接着能接着聊（不会被兜底时长当场关掉）", bot._conv_get(GID) is not None)
+
 print("\n完成")
