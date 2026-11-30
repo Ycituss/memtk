@@ -418,6 +418,7 @@ class Bot:
         self._reflect_count: dict[str, int] = {}   # 群号 → 距上次自我总结过了几条消息
         self.group_names: dict[str, str] = {}   # 群号 → 群名，懒加载
         self._last_idle_check = 0.0
+        self._last_snack_check = 0.0   # 上次替沉默的群推白饭时间
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
         # 多付一次 embeddings 调用，后者决定要不要跑衰减清理。
         self._vec_ready = False
@@ -647,6 +648,9 @@ class Bot:
             # 攒着的连发到点了就发。放在取消息之前：前一条消息刚处理完
             # （可能跑了十秒模型），这里正好是它到期的时刻。
             self._flush_pending()
+            # 白饭自愈是在 settle() 里发生的（每条消息都会触发），但「说不说」
+            # 得在这儿定：要判群在不在应答、是不是免打扰、有没有人在连发。
+            self.maybe_snack()
             try:
                 ev = self.q.get(timeout=self._wait_timeout())
             except queue.Empty:
@@ -1182,6 +1186,56 @@ class Bot:
             self.persona.note_chatter(str(gid), now)
             self.answer(str(gid), "", "", "", "", "idle")
             return                                 # 一轮只冒一句
+
+    def maybe_snack(self):
+        """白饭自愈了，要不要让人知道。
+
+        settle() 只负责「吃了」，说不说在群里是另一回事：只听群一个字都不能说，
+        凌晨说了没人看还吵，人家连发到一半插进去更是讨嫌。所以吃和说分开。
+        """
+        if not self.persona:
+            return
+        now = time.time()
+        # 群里半天没人说话时，settle() 一次都不会被调到——自愈就永远不发生。
+        # 所以这里每分钟替每个应答群推一次时间：纯本地算术，不花钱。
+        if now - self._last_snack_check >= 60:
+            self._last_snack_check = now
+            for gid in self.cfg.groups():
+                try:
+                    self.persona.settle(str(gid), now)
+                except Exception as e:
+                    print(f"  [snack] 结算失败（忽略）: {type(e).__name__}: {e}")
+        for gid, amount, _ts in self.persona.drain_snacks():
+            gid = str(gid)
+            if not self.cfg.in_group(gid):
+                # 只听群：偷吃可以静悄悄，发言一律不许
+                print(f"  [snack] 自己吃了 {amount:g} 碗（只听群，不出声）")
+                continue
+            now = time.time()
+            if self.persona.in_quiet_hours(now):
+                print(f"  [snack] 自己吃了 {amount:g} 碗（免打扰时段，不出声）")
+                continue
+            if self._pending_has(gid):
+                print(f"  [snack] 自己吃了 {amount:g} 碗（有人正在连发，不插嘴）")
+                continue
+            if self._conv_get(gid, now) is not None:
+                # 正跟人聊着天，突然来一句「我刚偷吃了」很怪。等这轮散了再说，
+                # 反正偷吃这件事本身已经记在碗数上了。
+                print(f"  [snack] 自己吃了 {amount:g} 碗（正在跟人聊，不出声）")
+                continue
+            chance = float(self.cfg.get("persona.snack_talk_chance", 0.5) or 0)
+            if chance <= 0 or random.random() > chance:
+                print(f"  [snack] 自己吃了 {amount:g} 碗，悄悄吃完没吭声")
+                continue
+            st = self.persona.g(gid, now)
+            gap = float(self.cfg.get("persona.snack_talk_gap_min", 20) or 0) * 60
+            if gap > 0 and now - float(st.get("snack_talk_at") or 0) < gap:
+                print(f"  [snack] 刚嘟囔过，这次不说了")
+                continue
+            st["snack_talk_at"] = now
+            self.persona.dirty = True
+            print(f"  [snack] 自己吃了 {amount:g} 碗，小声嘟囔一句")
+            self.answer(gid, "", "", "", "", "sneak", amount)
 
     def maybe_reload(self) -> bool:
         """配置文件被外部改过就读回来（热更新，不用重启也不用手动 #重载）。
@@ -1961,7 +2015,7 @@ class Bot:
         tag = f"{nick}({qq})" if nick and qq else (nick or "群里的人")
         label = {"reply": "被叫", "feed": "投喂", "chatter": "插话",
                  "follow": "接着聊", "join": "插话跟进",
-                 "idle": "自己冒泡"}.get(mode, mode)
+                 "idle": "自己冒泡", "sneak": "偷吃"}.get(mode, mode)
         print(f"\n[ask:{label}] {tag}: {(text or '')[:40]}")
 
         if mode == "reply" and not text:
@@ -2016,7 +2070,8 @@ class Bot:
         if ctx_skip:
             context = self.persona.context_text(gid, skip_ts=ctx_skip)
         else:
-            context = self.persona.context_text(gid, exclude_last=(mode != "idle"))
+            context = self.persona.context_text(
+                gid, exclude_last=(mode not in ("idle", "sneak")))
         status = self.persona.status_line(gid)
         group = self.group_name(gid)
 
@@ -2033,6 +2088,15 @@ class Bot:
                     f"他这句接得上刚才的话，你顺手应一句，不用重新打招呼。")
         elif mode == "idle":
             user = "群里安静好一会儿了，没人叫你。你自己冒个泡，一句话就行。"
+        elif mode == "sneak":
+            # 偷吃是「没人喂、自己找吃的」这件事的可见部分。绝不能写成
+            # 「我被投喂了」——那会把自愈机制暴露成一句谎话。也不告诉它加了几碗：
+            # 碗数是后台设定，写进提示词它就爱念出来，跟「别报数字」自相矛盾。
+            user = (f"你刚才饿得不行，趁没人注意偷偷扒拉了两口白饭。{status}。\n"
+                    f"没人叫你，你就是有点心虚、又有点偷着乐的满足，想在群里"
+                    f"小声嘟囔一句。参考这种语气：「就吃一口…应该没人看见吧」"
+                    f"「刚才那两口不算数啊」。一两句、十来个字，别报数字，"
+                    f"别说「我偷吃了」这种直白的话。")
         else:
             user = f"{tag} 问你：{text}"
 
@@ -2111,7 +2175,7 @@ class Bot:
             self.profile.note_got(gid, qq)
 
         # 吃白饭：说一句扣一碗。扣到 0 也不会拦回复（见 persona.py 顶部说明）
-        self.charge_bowl(gid, fed)
+        self.charge_bowl(gid, fed, why="偷吃" if mode == "sneak" else "投喂")
 
         # 用户那句已经由 handle 进窗口了，这里只补自己的话
         self.persona.push_ctx(gid, "我", ans_text, time.time(), "bot")
@@ -2153,18 +2217,19 @@ class Bot:
             pass
         return False
 
-    def charge_bowl(self, gid: str, fed: float = 0.0) -> float:
+    def charge_bowl(self, gid: str, fed: float = 0.0, why: str = "投喂") -> float:
         """回完话结算白饭，返回结算后的余额。
 
         「被投喂」那一轮不扣碗：投喂刚 +1，回话再 -1，净零等于白喂——
-        这个玩法就废了。挨饿时有人喂，回应本身不该再收一份饭钱。
+        这个玩法就废了。挨饿时有人喂，回应本身不该再收一份饭钱。偷吃同理：
+        刚自己加了两碗，回一句嘟囔又扣回去，等于白吃。
 
         注意只免「这一轮」，投喂回应反向入库的那条回答照旧进记忆，
         不影响别的地方。
         """
         if fed > 0:
             bowl = self.persona.bowl_state(gid)[0]
-            print(f"  [bowl] 投喂 +{fed:g} 那一轮不扣碗｜剩 {bowl:g} 碗")
+            print(f"  [bowl] {why} +{fed:g} 那一轮不扣碗｜剩 {bowl:g} 碗")
         else:
             bowl = self.persona.spend(gid, float(self.cfg.get("persona.per_reply", 1)))
             print(f"  [bowl] 剩 {bowl:g} 碗")

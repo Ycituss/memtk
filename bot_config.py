@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 13
+CONFIG_VERSION = 14
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -89,6 +89,24 @@ DEFAULTS = {
         "bowl_max": 20,      # 上限，投喂不会无限涨
         "weak_below": 3,     # 低于这个数就蔫了（不再真正拦回复，只影响语气）
         "decay_hours": 3,    # 每几小时自然掉一碗。0 = 关闭自然消耗
+        # 夜里（night_from~night_to，默认 0-10 点）掉得慢：这段没人说话，
+        # 没道理还按白天的速度饿。0 = 昼夜一样。
+        "night_decay_hours": 5,
+        "night_from": 0,
+        "night_to": 10,
+        # 白饭自愈：饿着又没人喂的时候，隔 1~3 小时自己扒拉两口（1~3 碗）。
+        # 只补到 snack_cap（默认等于 snack_below，即「不饿就收手」），不会吃满，
+        # 投喂仍然是唯一能把它喂到上限的途径。夜里不偷吃。
+        "snack_enabled": True,
+        "snack_below": 10,        # 低于这么多碗才开始自己找吃的
+        "snack_gap_min": 60,      # 两次偷吃的最小间隔（分钟）
+        "snack_gap_max": 180,     # 最大间隔（分钟），实际在这之间随机
+        "snack_amount_min": 1,    # 一次偷吃几碗（随机区间）
+        "snack_amount_max": 3,
+        "snack_cap": 10,          # 偷吃最多补到几碗，0 = 用 bowl_max
+        # 偷吃被撞见时的「小声嘟囔」：概率开口，且同一个群 20 分钟内最多一次。
+        "snack_talk_chance": 0.5,
+        "snack_talk_gap_min": 20,
         "per_reply": 1,      # 每说一句扣几碗
         "feed_command": 5,   # #投喂 加几碗
         "feed_text": 1,      # 聊天里顺口提到投喂，加几碗
@@ -318,6 +336,17 @@ NUM_RULES = {
     "persona.bowl_max": (int, 1, 999, "白饭上限"),
     "persona.weak_below": (float, 0.0, 99.0, "虚弱阈值"),
     "persona.decay_hours": (float, 0.0, 720.0, "自然掉饭间隔小时"),
+    "persona.night_decay_hours": (float, 0.0, 720.0, "夜间掉饭间隔小时"),
+    "persona.night_from": (int, 0, 23, "夜间开始整点"),
+    "persona.night_to": (int, 0, 23, "夜间结束整点"),
+    "persona.snack_below": (float, 0.0, 999.0, "低于几碗开始自己找吃的"),
+    "persona.snack_gap_min": (int, 1, 1440, "两次偷吃最小间隔分钟"),
+    "persona.snack_gap_max": (int, 1, 1440, "两次偷吃最大间隔分钟"),
+    "persona.snack_amount_min": (int, 0, 99, "一次偷吃最少几碗"),
+    "persona.snack_amount_max": (int, 0, 99, "一次偷吃最多几碗"),
+    "persona.snack_cap": (float, 0.0, 999.0, "偷吃最多补到几碗（0=上限）"),
+    "persona.snack_talk_chance": (float, 0.0, 1.0, "偷吃时开口的概率"),
+    "persona.snack_talk_gap_min": (int, 0, 1440, "偷吃开口的最小间隔分钟"),
     "persona.va_half_life_min": (float, 0.0, 10080.0, "情绪回归静息点的半衰期（分钟）"),
     "persona.per_reply": (int, 0, 20, "每句话扣饭"),
     "persona.feed_command": (int, 0, 99, "命令投喂加饭"),
@@ -373,7 +402,7 @@ ENUM_RULES = {
 BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
               "chatter.echo_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
-              "persona.bowl_affects",
+              "persona.bowl_affects", "persona.snack_enabled",
               "energy.enabled", "merge.enabled",
               "follow.enabled", "follow.hard", "follow.judge",
               "follow.join", "follow.lead_judge",

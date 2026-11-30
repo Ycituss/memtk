@@ -1,6 +1,6 @@
 {
   "_readme": "qq_chat 的运行时设置。改完在 QQ 里发 #重载 就生效，也可以直接用管理命令改，改完会自动写回这里。admins 是能改设置的 QQ 号列表（可多个，空则全部静默）；groups 是机器人应答的群，留空等于全部关掉。llm 里的 base_url / model / api_key 留空表示跟随环境变量 MEMKIT_*，填了就以这里为准；这个文件里有 key，别提交到公开仓库。persona 管白饭（token）和情绪，chatter 管主动接话的频率。",
-  "version": 13,
+  "version": 14,
   "admins": [
     "10000001"
   ],
@@ -28,6 +28,18 @@
     "bowl_max": 20,
     "weak_below": 3.0,
     "decay_hours": 3.0,
+    "night_decay_hours": 5.0,
+    "night_from": 0,
+    "night_to": 10,
+    "snack_enabled": true,
+    "snack_below": 10.0,
+    "snack_gap_min": 60,
+    "snack_gap_max": 180,
+    "snack_amount_min": 1,
+    "snack_amount_max": 3,
+    "snack_cap": 10.0,
+    "snack_talk_chance": 0.5,
+    "snack_talk_gap_min": 20,
     "per_reply": 1,
     "feed_command": 5,
     "feed_text": 1,

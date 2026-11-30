@@ -17,6 +17,10 @@
 ——那是精力的活。余额绝不真的拦截回复：真拦了会变成「饭没了就不理人」，
 那是最难查的一类问题（用户只会觉得机器人挂了）。
 
+1.5.0 起白饭会自己找吃的：低于 10 碗又没人喂，隔 1~3 小时自己加 1~3 碗（只补到
+不饿为止，吃不满），夜里（0-10 点）不吃，这段时间掉饭也从 3 小时一碗改成 5 小时
+一碗。加饭这件事可以「被看见」——Bot 那边会按概率让它小声嘟囔一句偷吃的话。
+
 精力（energy）是第二条轨：群里有真人说话就回一点，自己说话就掉一点，没人说话
 按小时自然衰减。它才是行为参数——话长系数和主动概率都乘它。分开的原因很实在：
 白饭只有投喂能加，而「群里没人发投喂指令」是纯玩法的事，不该让行为状态永久
@@ -25,6 +29,7 @@
 
 import json
 import os
+import random
 import tempfile
 import time
 from collections import deque
@@ -75,6 +80,10 @@ class Persona:
         self.ctx: dict[str, deque] = {}
         self.state = self._load()
         self._roll_day = None
+        # 自愈加饭的待播报队列：settle() 里可能加饭，但「要不要说一句」只有
+        # Bot 那边能定（要知道群在不在应答、有没有人在连发）。所以这里只把
+        # 「刚吃了几碗」记下来，由 worker 循环取走。
+        self.pending_snacks: list[tuple[str, float, float]] = []
 
     # ── 读写 ─────────────────────────────────────────────
     def _load(self) -> dict:
@@ -150,6 +159,14 @@ class Persona:
         st.setdefault("chatter_count", 0)
         st.setdefault("last_feed_by", {})
         st.setdefault("at_ts", [])
+        # 最近一次被投喂的时刻。自愈要判「多久没人喂了」，没有这个字段就只能
+        # 从 last_feed_by 里取最大值——那个人删了就丢了，还会被「同一个人」
+        # 的间隔误伤。
+        st.setdefault("last_feed_at", 0.0)
+        # 下次可以自己扒拉两口的时间点，0 = 还没排。到点先看饭量：不饿就
+        # 不排下一顿，等它真掉到阈值以下再重新计时（避免「一直守着表」）。
+        st.setdefault("snack_at", 0.0)
+        st.setdefault("snack_talk_at", 0.0)
         # 精力：和白饭分开的行为参数。首次见到这个群按配置给个起始值，
         # 时间戳也一起补——不补的话第一次读会按「从未更新」算出一段巨大衰减。
         st.setdefault("energy", float(self.cfg.get("energy.start", 0.7)))
@@ -162,25 +179,137 @@ class Persona:
         return st
 
     # ── 白饭 ─────────────────────────────────────────────
+    def _in_night(self, ts: float) -> bool:
+        """是不是夜里（默认 00:00–10:00）。这段不吃夜宵，掉饭也慢。"""
+        frm = int(self.cfg.get("persona.night_from", 0) or 0)
+        to = int(self.cfg.get("persona.night_to", 10) or 0)
+        if frm == to:
+            return False                     # 起止相同 = 不分昼夜
+        h = datetime.fromtimestamp(ts, TZ).hour
+        if frm < to:
+            return frm <= h < to
+        return h >= frm or h < to            # 跨零点
+
+    def _cycle_hours(self, ts: float) -> float:
+        """这一刻的自然消耗周期：白天 decay_hours，夜里 night_decay_hours。
+
+        按「每一圈当时是几点」取，不做平均：22 点到次日 8 点明明只有 10 个
+        小时，按白天速度算会多饿好几碗，而这个偏差刚好落在没人看的凌晨。
+        """
+        day = float(self.cfg.get("persona.decay_hours", 3) or 0)
+        night = float(self.cfg.get("persona.night_decay_hours", 0) or 0)
+        if night <= 0:
+            return day
+        return night if self._in_night(ts) else day
+
     def settle(self, gid: str, now: float | None = None) -> dict:
-        """按流逝的时间扣饭。慢速：每 persona.decay_hours 小时掉一碗。
+        """按流逝的时间扣饭，顺手看一眼要不要自己找点吃的。
+
+        白天每 persona.decay_hours 小时掉一碗，夜里（night_from~night_to，默认
+        0–10 点）改成 night_decay_hours 小时掉一碗——半夜没人说话，没道理还按
+        白天的速度饿。
 
         扣完把 settled_at 往后推整数个周期、**保留零头**。直接设成 now 的话，
         频繁调用会让零头反复清零——本该 3 小时掉一碗，可能 5 小时都不掉。
+
+        逐圈推进而不是 `span // 周期`：昼夜周期不一样，一次性除会把跨夜那段
+        算错。碗数见底就停，剩下的时间直接算「已经饿到底」，不陪着空转。
         """
         now = time.time() if now is None else now
         st = self.g(gid, now)
-        hours = float(self.cfg.get("persona.decay_hours", 3) or 0)
-        if hours <= 0:
-            st["settled_at"] = now      # 关掉自然消耗时也要跟上，否则下次开启会一次扣一堆
-            return st
-        span = now - float(st.get("settled_at") or now)
-        cycles = int(span // (hours * 3600))
-        if cycles > 0:
-            st["bowl"] = max(0.0, float(st["bowl"]) - cycles)
-            st["settled_at"] = float(st["settled_at"]) + cycles * hours * 3600
+        settled = float(st.get("settled_at") or now)
+        guard = 0
+        while settled < now and guard < 5000:
+            guard += 1
+            hours = self._cycle_hours(settled)
+            if hours <= 0:
+                # 关掉自然消耗时也要跟上时间，否则下次开启会一次扣一堆
+                settled = now
+                break
+            step = hours * 3600
+            if settled + step > now:
+                break
+            settled += step
+            if float(st["bowl"]) <= 0:
+                st["bowl"] = 0.0
+                settled = now
+                break
+            st["bowl"] = float(st["bowl"]) - 1
             self.dirty = True
+        st["settled_at"] = settled
+        self._maybe_snack(gid, st, now)
         return st
+
+    def _maybe_snack(self, gid: str, st: dict, now: float) -> float:
+        """白饭自愈：饿着又没人喂，就自己溜去扒拉两口。返回这次吃了几碗。
+
+        四个条件缺一不可：
+
+          · `persona.snack_enabled` 开着
+          · 碗数 < `snack_below`（默认 10，也就是「不算饱」）
+          · 距上次被投喂 / 上次自己偷吃，已经过了随机间隔（默认 60–180 分钟）
+          · 不在夜里 —— 半夜连偷吃都不许，早上再说
+
+        间隔和分量都随机是刻意的：定时定量会让「讨饭」变成可预测的表演，
+        随机一点才像活物自己摸去厨房。间隔到了但饭已经够吃，就把计时清零，
+        等它真掉下来再重新开始，不提前守着一个表。
+
+        偷吃只补到 `snack_cap`（默认就是 snack_below，即「不饿就收手」），
+        不会一路吃到上限——不然一个周末过去，投喂这个玩法就没意义了。
+        """
+        if not self.cfg.get("persona.snack_enabled", True):
+            return 0.0
+        below = float(self.cfg.get("persona.snack_below", 10) or 0)
+        if below <= 0:
+            return 0.0
+        bowl = float(st.get("bowl") or 0)
+        if bowl >= below:
+            st["snack_at"] = 0.0             # 不饿就别惦记，等真掉下来再计时
+            return 0.0
+        if self._in_night(now):
+            return 0.0                       # 夜里不偷吃，也不推进计时
+        nxt = float(st.get("snack_at") or 0)
+        if nxt <= 0:
+            st["snack_at"] = now + self._snack_gap()
+            self.dirty = True
+            return 0.0
+        if now < nxt:
+            return 0.0
+        lo = int(self.cfg.get("persona.snack_amount_min", 1) or 1)
+        hi = int(self.cfg.get("persona.snack_amount_max", 3) or 3)
+        if hi < lo:
+            hi = lo
+        add = float(random.randint(max(1, lo), max(1, hi)))
+        cap = float(self.cfg.get("persona.snack_cap", below) or 0)
+        if cap <= 0:
+            cap = float(self.cfg.get("persona.bowl_max", 20))
+        st["bowl"] = min(cap, bowl + add)
+        got = float(st["bowl"]) - bowl
+        st["snack_at"] = now + self._snack_gap()
+        self.dirty = True
+        if got > 0:
+            self.pending_snacks.append((str(gid), got, now))
+            if len(self.pending_snacks) > 50:      # 没人取走时别无限长
+                del self.pending_snacks[:-50]
+            print(f"  [bowl] 饿到 {bowl:g} 碗，自己扒拉了两口 +{got:g}"
+                  f" → {st['bowl']:g} 碗｜下一顿 {int((st['snack_at'] - now) / 60)} 分钟后")
+        return got
+
+    def _snack_gap(self) -> float:
+        """下次允许偷吃的间隔（秒）。60~180 分钟之间随机。"""
+        lo = float(self.cfg.get("persona.snack_gap_min", 60) or 60) * 60
+        hi = float(self.cfg.get("persona.snack_gap_max", 180) or 180) * 60
+        if hi < lo:
+            hi = lo
+        return random.uniform(lo, hi)
+
+    def drain_snacks(self) -> list[tuple[str, float, float]]:
+        """取走「刚偷吃」的记录。由 Bot 在 worker 线程里调，决定要不要出声。"""
+        if not self.pending_snacks:
+            return []
+        out = self.pending_snacks[:]
+        self.pending_snacks.clear()
+        return out
 
     def spend(self, gid: str, n: float = 1, now: float | None = None) -> float:
         """说一句话扣饭。返回扣完的余额。"""
@@ -198,6 +327,11 @@ class Persona:
         这个玩法就没意义了。
         """
         now = time.time() if now is None else now
+        # 投喂优先于自愈：正好到点有人喂了，就不该同一秒又自己扒拉一口——
+        # 现场会变成「我喂了它，它还说偷偷吃了两口」，白白多两碗。
+        # 所以先把下一顿往后推，再结算时间。
+        st0 = self.g(gid, now)
+        st0["snack_at"] = now + self._snack_gap()
         st = self.settle(gid, now)
         gap = float(self.cfg.get("persona.feed_gap_s", 60) or 0)
         by = st.get("last_feed_by") or {}
@@ -205,6 +339,10 @@ class Persona:
             return float(st["bowl"]), False
         cap = float(self.cfg.get("persona.bowl_max", 20))
         st["bowl"] = min(cap, float(st["bowl"]) + float(amount))
+        # 有人喂了，下一顿自然往后推：「没人投喂才自己找吃的」是靠这条成立的。
+        # 不重置的话，刚被喂完照样按旧表去偷吃，看着就像它贪得无厌。
+        st["last_feed_at"] = now
+        st["snack_at"] = now + self._snack_gap()
         if qq:
             by[qq] = now
             # 只留最近 50 个人的记录，防长期运行攒成大对象
@@ -620,6 +758,21 @@ class Persona:
         b, bdesc = self.bowl_state(gid, now)
         cap = self.cfg.get("persona.bowl_max", 20)
         e = self.energy(gid, now)
-        return (f"精力 {e * 100:.0f}%（{self.energy_desc(gid, now)}）"
-                f"｜白饭 {b:g} 碗（上限 {cap}，{bdesc}）"
-                f"｜心情：{self.mood_detail(gid, now)}")
+        s = (f"精力 {e * 100:.0f}%（{self.energy_desc(gid, now)}）"
+             f"｜白饭 {b:g} 碗（上限 {cap}，{bdesc}）"
+             f"｜心情：{self.mood_detail(gid, now)}")
+        # 自愈的下一顿。人肉排查「它为什么加饭了 / 为什么没加」全靠这一行，
+        # 否则只能去翻 persona.json 里那个时间戳自己换算。
+        st = self.g(gid, now)
+        nxt = float(st.get("snack_at") or 0)
+        if not self.cfg.get("persona.snack_enabled", True):
+            s += "｜偷吃：关"
+        elif b >= float(self.cfg.get("persona.snack_below", 10) or 0):
+            s += "｜偷吃：不饿，没排表"
+        elif nxt <= 0:
+            s += "｜偷吃：饿着，等着排表"
+        elif self._in_night(now):
+            s += "｜偷吃：夜里，不吃"
+        else:
+            s += f"｜偷吃：{max(0, int((nxt - now) / 60))} 分钟后"
+        return s
