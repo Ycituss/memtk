@@ -127,6 +127,30 @@ CHATTER_JUDGE = """群里刚才在聊：
 这句值得你冒出来接一句吗？想接就只回「接」，不想理就只回「不接」。
 除了这两个词，什么都不要写。"""
 
+# 会话窗口：他刚跟你聊过，现在这句没 @ 你，接着判断要不要接。
+# 和 CHATTER_JUDGE 的区别在「你已经在这个对话里了」——不接的理由只剩
+# 「他在跟别人说 / 只是自言自语说完就算了」，不是「值不值得插一嘴」。
+CONV_JUDGE = """你刚跟 {nick} 聊了几句。
+最近这段：
+{context}
+
+他刚说：{text}
+
+这是接着刚才的话。回一句合适，还是别接（他在跟别人说、只是感叹、或者话已经收尾了）？
+回「回」或「不回」，只写这两个字。"""
+
+# 连续回复到顶之后，另起一次判断「还该不该继续」。
+# 为什么要单独问：前 10 条是「聊得正热」，第 11 条开始容易变成「它在刷屏」。
+# 让模型自己说停，比在代码里写死一个数字更像人。
+CONV_CONT = """你已经在群里跟 {nick} 连着回了 {n} 条。
+最近这段：
+{context}
+
+他刚说：{text}
+
+还该继续接吗？如果他只是在自言自语、刷屏、或者话说完了，就回「停」。
+回「继续」或「停」，只写这两个字。"""
+
 
 def system_prompt(max_chars: int, memory: str = "", context: str = "",
                   status: str = "", group: str = "", about: str = "",
@@ -176,6 +200,14 @@ BLOCK_HEADER = ""
 # 投喂的两种识别。#投喂 是命令形态（力度大），随口提到是自然语言（力度小）。
 FEED_CMD_RE = re.compile(r"^[#/／]\s*投喂\s*(?:白饭)?\s*\d*\s*$")
 FEED_WORD_RE = re.compile(r"投喂|喂饭|喂你饭|给你饭|给你白饭|吃白饭|投食|喂点饭")
+
+# 一句话「说完了」的收尾字符。连发合并靠它判断「这条一眼就是整句」——
+# 有收尾标点且不算太短的，不用等静默窗口，直接回。
+BURST_END = re.compile(r"[。！？!?…~～）)】」]$")
+
+# 合并槽的优先级：同一件事升级成更强的意图时用。被 @ 是明确的点名，
+# 会话窗口次之，自己插话最弱。
+_MODE_RANK = {"chatter": 1, "follow": 2, "reply": 3}
 
 # 只在「被叫」时才判断，误判面小。规则里要求被夸嘴硬着开心、被欺负会蔫，
 # 这两条光靠提示词演不出来（模型看不到「这是夸奖」这个分类），得在本地识别。
@@ -346,6 +378,13 @@ class Bot:
         # 「回复」并不会自动带上 @，只认 @ 的话「明明在回我却不理人」会一直
         # 发生，而且日志里一点痕迹都没有。
         self.my_mids: dict[str, float] = {}
+        # 连发合并：还没到点发出去的回复。(gid, qq) → 这次的合并结果。
+        # 群友常把一件事拆成几条短句发，收到触发就立刻回答，答的是半句话，
+        # 后面的补充全被当成「新消息」忽略掉。等一小段静默再答，才答得完整。
+        self.pending: dict[tuple[str, str], dict] = {}
+        # 会话窗口：(gid, qq) → {until, replied, round}。跟谁聊起来之后，
+        # 他不 @ 也接着判断要不要接——真人聊天不会每条都 @。
+        self.conv: dict[tuple[str, str], dict] = {}
         self._reflect_count: dict[str, int] = {}   # 群号 → 距上次自我总结过了几条消息
         self.group_names: dict[str, str] = {}   # 群号 → 群名，懒加载
         self._last_idle_check = 0.0
@@ -575,8 +614,11 @@ class Bot:
             # 记忆整理：内部先判断「离上次够不够久」，平时就是一次浮点比较，
             # 不占什么。放在这里而不是定时线程里，是因为 DB 只能这个线程碰。
             self.maybe_consolidate()
+            # 攒着的连发到点了就发。放在取消息之前：前一条消息刚处理完
+            # （可能跑了十秒模型），这里正好是它到期的时刻。
+            self._flush_pending()
             try:
-                ev = self.q.get(timeout=2.0)
+                ev = self.q.get(timeout=self._wait_timeout())
             except queue.Empty:
                 # 空闲时也每 2 秒醒一次，改完文件静置也能生效
                 self.maybe_idle()
@@ -587,6 +629,9 @@ class Bot:
                 self.handle(ev)
             except Exception as e:
                 print(f"[err] 处理事件失败: {type(e).__name__}: {e}")
+            # 处理完一条也要看一眼：合并槽可能在他打字的时候已经到期了。
+            # 只在队列空转时看的话，前面堵着消息就永远轮不到它。
+            self._flush_pending()
         if self.live:
             self.live.flush()
             # 在本线程里刷一次统计缓存：主线程退出时要打 [stat]，而它不能再用
@@ -594,6 +639,255 @@ class Bot:
             self.live.stats()
         if self.persona:
             self.persona.flush()
+
+    def _wait_timeout(self) -> float:
+        """下一轮最多等多久再醒。
+
+        原来写死 2.0：合并槽到期了也要等满两秒才被看见，静默 2 秒 + 空转 2 秒
+        = 用户体感「它想了四秒」。改成贴着最近的到期时间醒，精度就够了。
+        """
+        now = time.time()
+        wait = 2.0
+        for p in self.pending.values():
+            wait = min(wait, (p["deadline"] or 0) - now,
+                       (p["first_ts"] + self._max_wait()) - now)
+        return max(0.2, min(2.0, wait))
+
+    # ── 连发合并：先别急着答半句话 ────────────────────────
+    def _max_wait(self) -> float:
+        return float(self.cfg.get("merge.max_wait_s", 6.0) or 0)
+
+    def _looks_done(self, text: str) -> bool:
+        """一眼就看得出「这是一整句话」。
+
+        两个条件任一成立：够长，或者结尾是句末标点。
+        只用来给「被 @」开绿灯——单条 @ 立刻回，是机器人最该保住的即时感；
+        等到 2 秒才吭声，用户体感上就是「它卡了」。
+        """
+        t = (text or "").strip()
+        fast = int(self.cfg.get("merge.fast_len", 20) or 0)
+        if fast > 0 and len(t) >= fast:
+            return True
+        return len(t) >= 6 and bool(BURST_END.search(t))
+
+    def _pending_has(self, gid: str) -> bool:
+        """这个群有没有人正在连发。
+
+        有的话，主动接话和复读一律让路——不然人家话还没说完，
+        它先插一句或者跟着复读一句，「等他说完」这个功能就白做了。
+        """
+        gid = str(gid)
+        return any(k[0] == gid for k in self.pending)
+
+    def _pending_add(self, gid: str, qq: str, nick: str, text: str, ts: float,
+                     mode: str, reply_id: str = "",
+                     wrote_mid: str | None = None) -> None:
+        """把一次「要发言」的意图挂起来，到点再发。
+
+        mode 有优先级：reply（被 @）> follow（会话窗口）> chatter（自己插话）。
+        同一个人先被抽中插话、紧接着又 @ 了它，这次就该按「被叫」处理——
+        合并的是同一件事，不该发两句。
+        """
+        # 关掉合并、或者这条一眼就是整句的「被 @」，直接发
+        if (not self.cfg.get("merge.enabled", True)
+                or (mode == "reply" and self._looks_done(text))):
+            self._dispatch({"gid": gid, "qq": qq, "nick": nick,
+                            "texts": [text], "tss": [ts],
+                            "first_ts": ts, "last_ts": ts, "mode": mode,
+                            "reply_id": reply_id, "wrote_mid": wrote_mid,
+                            "deadline": ts})
+            return
+
+        key = (str(gid), str(qq))
+        p = self.pending.get(key)
+        quiet = float(self.cfg.get("merge.quiet_s", 2.0) or 0)
+        # 隔太久的不算同一件事。合并槽到期后如果 worker 正卡在一次模型调用里
+        # （10 秒很正常），期间来的消息会直接并进旧槽，于是「八秒前那句」和
+        # 「现在这句」被当成一段话回答。按时间差把旧的先发掉，再开新槽。
+        if p is not None and ts - float(p["last_ts"]) > max(quiet, 0.5):
+            self.pending.pop(key, None)
+            try:
+                self._dispatch(p)
+            except Exception as e:
+                print(f"[err] 旧合并槽派发失败: {type(e).__name__}: {e}")
+            p = None
+        if p is None:
+            p = {"gid": gid, "qq": qq, "nick": nick, "texts": [], "tss": [],
+                 "first_ts": ts, "last_ts": ts, "mode": mode,
+                 "reply_id": "", "wrote_mid": wrote_mid, "deadline": ts}
+            self.pending[key] = p
+        elif _MODE_RANK.get(mode, 0) > _MODE_RANK.get(p["mode"], 0):
+            p["mode"] = mode
+        if text:
+            p["texts"].append(text)
+            p["tss"].append(ts)
+        p["last_ts"] = ts
+        if reply_id:
+            p["reply_id"] = reply_id
+        if wrote_mid and not p.get("wrote_mid"):
+            p["wrote_mid"] = wrote_mid
+        p["deadline"] = ts + quiet
+        if len(p["texts"]) > 1:
+            print(f"  [merge] {qq} 又补了一句，再等 {quiet:g}s（共 {len(p['texts'])} 条）")
+
+    def _flush_pending(self, now: float | None = None) -> None:
+        """到点的合并槽发出去。
+
+        两个到期条件取先到者：静默够久（人明显说完了），或者从第一句起
+        已经等满 max_wait_s（有人在一直打字，不能永远不开口）。
+        """
+        if not self.pending:
+            return
+        now = time.time() if now is None else now
+        mw = self._max_wait()
+        due = [k for k, p in self.pending.items()
+               if now >= float(p.get("deadline") or 0)
+               or now - float(p["first_ts"]) >= mw]
+        for k in sorted(due, key=lambda x: self.pending[x]["first_ts"]):
+            p = self.pending.pop(k, None)
+            if not p:
+                continue
+            try:
+                self._dispatch(p)
+            except Exception as e:
+                print(f"[err] 合并槽派发失败: {type(e).__name__}: {e}")
+
+    def _dispatch(self, p: dict) -> None:
+        """把合并好的一条（或一组）真正发出去。"""
+        text = "\n".join(t for t in p["texts"] if t).strip()
+        if not text:
+            return
+        gid, qq, mode = p["gid"], p["qq"], p["mode"]
+        n = len([t for t in p["texts"] if t])
+        if n > 1:
+            print(f"  [merge] 合并 {n} 条一起看（{len(text)} 字）")
+        now = time.time()
+
+        # 冷却只挡「被叫」。合并本身已经消化了连发，再被 8 秒挡一次就太钝了。
+        if mode == "reply":
+            cooldown = float(self.cfg.get("reply.cooldown", 8.0) or 0.0)
+            gap = now - self.last_reply.get((gid, qq), 0.0)
+            if gap < cooldown:
+                print(f"  [skip] {qq} 冷却中（{gap:.1f}s < {cooldown:g}s）")
+                return
+
+        skip = set(p["tss"])
+        if mode in ("chatter", "follow"):
+            ok, why = (self.persona.follow_allowed(gid, now) if mode == "follow"
+                       else self.persona.chatter_allowed(gid, now))
+            if not ok:
+                print(f"  [{mode}] 不接：{why}")
+                return
+            ctx = (self.persona.context_text(gid, 10, skip_ts=skip)
+                   or "（还没聊起来）")
+            if mode == "follow":
+                ok = self._judge_follow(gid, qq, p["nick"], text, ctx)
+            elif self.cfg.get("chatter.judge"):
+                ok = self.judge_chatter(gid, p["nick"], text)
+            else:
+                ok = True
+            if not ok:
+                return
+            # 判定通过才占额度。判不过却把额度吃掉，等于「越犹豫越说不出话」。
+            if mode == "follow":
+                self.persona.note_follow(gid, now)
+            else:
+                self.persona.note_chatter(gid, now)
+
+        sent = self.answer(gid, qq, p["nick"], text, p.get("reply_id") or "",
+                           mode, 0.0, p.get("wrote_mid"), ctx_skip=skip)
+        if not sent:
+            return
+        # 冷却只在「被叫」这条路上记。原来所有发言都记，于是它刚接了一句话，
+        # 那人紧接着 @ 它，就被 8 秒冷却挡回去——现场看是「@ 了不理人」。
+        if mode == "reply":
+            self.last_reply[(gid, qq)] = time.time()
+            self._conv_open(gid, qq)       # 被叫成功 → 开窗，接下来不 @ 也接着聊
+        elif mode == "follow":
+            self._conv_open(gid, qq, counted=True)
+
+    # ── 会话窗口：聊起来之后，不 @ 也接着判断 ──────────────
+    def _conv_get(self, gid: str, qq: str, now: float | None = None) -> dict | None:
+        if not self.cfg.get("follow.enabled", True):
+            return None
+        now = time.time() if now is None else now
+        key = (str(gid), str(qq))
+        c = self.conv.get(key)
+        if not c:
+            return None
+        win = float(self.cfg.get("follow.window_min", 10) or 0) * 60
+        if win > 0 and now - float(c.get("last") or 0) > win:
+            self.conv.pop(key, None)
+            return None
+        return c
+
+    def _conv_open(self, gid: str, qq: str, now: float | None = None,
+                   counted: bool = False) -> None:
+        """开窗或者续期。窗口过期后再开，就是新的一轮，计数归零。"""
+        if not self.cfg.get("follow.enabled", True):
+            return
+        now = time.time() if now is None else now
+        key = (str(gid), str(qq))
+        win = float(self.cfg.get("follow.window_min", 10) or 0) * 60
+        c = self.conv.get(key)
+        if not c or (win > 0 and now - float(c.get("last") or 0) > win):
+            c = {"round": int((c or {}).get("round") or 0) + 1, "replied": 0}
+            self.conv[key] = c
+            print(f"  [follow] 跟 {qq} 聊起来了（第 {c['round']} 轮）")
+        c["last"] = now
+        if counted:
+            c["replied"] = int(c.get("replied") or 0) + 1
+            print(f"  [follow] 本轮已连回 {c['replied']} 条"
+                  f"（上限 {self.cfg.get('follow.max_reply', 10)}）")
+
+    def _conv_touch(self, gid: str, qq: str, now: float | None = None) -> None:
+        """他在窗口里说了话 → 窗口往后顺延。
+
+        不新建窗口：没聊起来的人不该因为「他刚说了一句」就被开窗，
+        开窗只发生在「它真的回过他」之后。
+        """
+        c = self._conv_get(gid, qq, now)
+        if c:
+            c["last"] = time.time() if now is None else now
+
+    def _judge_follow(self, gid: str, qq: str, nick: str, text: str, ctx: str) -> bool:
+        """窗口内这句要不要接。
+
+        两个入口：还没到上限 → 问「这句该接吗」；到上限了 → 问「还该继续吗」。
+        后者单开一次调用是刻意的：前十条是聊得热，第十一条开始容易变成刷屏，
+        让模型自己说停，比在代码里写死数字更像人。
+
+        注意顺序：到顶之后的这一次判断**不受 follow.judge 开关约束**。
+        那个开关管的是「每条都问一句累不累」，到顶之后必须问——不然设了
+        judge=false 的人，一轮能无限聊下去，上限就白写了。
+        """
+        c = self._conv_get(gid, qq) or {}
+        replied = int(c.get("replied") or 0)
+        top = int(self.cfg.get("follow.max_reply", 10) or 0)
+        nick = nick or qq
+        over = top > 0 and replied >= top
+        if not over and not self.cfg.get("follow.judge", True):
+            return True
+        tpl = CONV_CONT if over else CONV_JUDGE
+        prompt = tpl.format(nick=nick, context=ctx, text=(text or "")[:200],
+                            n=replied)
+        try:
+            ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
+                         temperature=0.0, max_tokens=12)
+        except Exception as e:
+            print(f"  [follow] 判断失败，这次不接：{type(e).__name__}: {e}")
+            return False
+        s = (ans or "").strip()
+        if over:
+            yes = ("停" not in s) and ("继续" in s)
+            print(f"  [follow] 已连回 {replied} 条，模型回「{s[:8]}」"
+                  f"→ {'继续' if yes else '停'}")
+            if not yes:
+                self.conv.pop((str(gid), str(qq)), None)
+            return yes
+        yes = ("不回" not in s) and ("回" in s)
+        print(f"  [follow] 模型回「{s[:8]}」→ {'接' if yes else '不接'}")
+        return yes
 
     def maybe_consolidate(self, force: bool = False) -> None:
         """隔一段时间整理一次记忆：衰减 + 清理从没被用过的低价值条目。
@@ -646,6 +940,9 @@ class Bot:
             last = self.persona.ctx[str(gid)][-1][0]
             gap = now - last
             if gap < mins * 60 or gap > mins * 60 * 3:
+                continue
+            # 有人正在连发就别冒泡：冒泡本来就最讨嫌，赶上人家说话更糟
+            if self._pending_has(str(gid)):
                 continue
             ok, _ = self.persona.chatter_allowed(str(gid), now)
             if not ok:
@@ -722,16 +1019,21 @@ class Bot:
             print(f"  [api] {action} 调用失败: {e}")
             return None
 
-    def reply(self, gid: str, text: str, msg_id: str | None = None) -> str:
+    def reply(self, gid: str, text: str, msg_id: str | None = None,
+              quote: bool = True) -> str:
         """发群消息，返回 NapCat 给的 message_id（用作回写的幂等键）。
 
         返回空串 = **没发出去**。这个区分原来没有：不管成功失败都打印
         「[reply] 正文」，日志上看着发了，群里其实一条没有。排查「@ 了不回」
         时这种日志比没有日志更误导——它会让人去查模型和限流，而问题在网络或
         群禁言。现在失败打 [reply ✗] 并把 NapCat 的原始响应带出来。
+
+        quote 决定要不要带「引用那条消息」：老版本只要给了 msg_id 就带，
+        于是每条回复都是一块引用卡片。真人在群里聊起来不是这么说话的。
+        取舍规则在 _quote_on()，这里只负责执行。
         """
         segs = []
-        if msg_id:
+        if msg_id and quote:
             segs.append({"type": "reply", "data": {"id": str(msg_id)}})
         segs.append({"type": "text", "data": {"text": text}})
         resp = self.api_call("send_group_msg", group_id=int(gid), message=segs)
@@ -997,8 +1299,35 @@ class Bot:
 
         # 所有消息都进短期窗口，不只是被回的那些。「刚才在聊什么」要是只收
         # 自己的发言，串起来就是一段独角戏，插话必然接得莫名其妙。
+        #
+        # 顺序要紧：先记账（聊天记录 + 精力回血），再判断要不要说话。
+        # 精力按「群里有多少人在说话」恢复，和「有没有人投喂」无关——
+        # 这就是白饭与精力分家的落点。
         if text:
             self.persona.push_ctx(gid, nick_now or qq, text, ts)
+        self.persona.note_activity(gid, 1, ts)
+
+        # 这个人正在连发（合并槽里还有他的上一句）→ 这条并进去，不再重新判断。
+        # 不并的话，他补的第二句没 @，就会被当成「新话题」丢掉，
+        # 前面等的那两秒等于白等。
+        pkey = (str(gid), str(qq))
+        if pkey in self.pending and text and not fed:
+            prev = self.pending[pkey]
+            if at_me:
+                self._echo_break(gid)
+                self.detect_mood(gid, text, ts)
+                if self.profile:
+                    self.profile.note_at_bot(gid, qq)
+                n_at = self.persona.note_at(gid, ts)
+                if n_at >= 3:
+                    self.persona.bump(gid, dv=-0.22, da=0.18, now=ts,
+                                      reason=f"十分钟内被喊了{n_at}次")
+                    print(f"  [mood] 连着被喊 {n_at} 次，烦躁值上去了")
+            elif prev["mode"] == "follow":
+                self._conv_touch(gid, qq, ts)
+            self._pending_add(gid, qq, nick_now or qq, text, ts,
+                              "reply" if at_me else prev["mode"], reply_id, wrote_mid)
+            return
 
         if at_me:
             mode = "reply"
@@ -1017,32 +1346,47 @@ class Bot:
                                   reason=f"十分钟内被喊了{n_at}次")
                 print(f"  [mood] 连着被喊 {n_at} 次，烦躁值上去了")
         elif fed:
-            mode = "feed"
+            # 投喂即时回，不进合并槽：谢谢是即时的，等两秒反而显得迟钝。
             self._echo_break(gid)
+            if self.answer(gid, qq, nick_now, text, mid, "feed", fed, wrote_mid):
+                self.last_reply[(gid, qq)] = time.time()
+            return
         elif self.try_echo(gid, text, ts):
             # 复读是自成一路的发言：不发模型、不扣饭、不占主动额度，发完就结束
             return
+        elif self._pending_has(gid):
+            # 有人正在连发。这会儿插一句就是打断——「等他说完」这件事，
+            # 不只对被 @ 的那条生效，对自己想接话的每条都生效。
+            print(f"  [hold] 有人在连发，这条先不接（{qq}）")
+            return
         else:
-            if not self.should_chatter(gid, nick_now or qq, text, ts):
-                return
-            self.persona.note_chatter(gid, ts)
-            mode = "chatter"
+            conv = self._conv_get(gid, qq, ts)
+            if conv is not None:
+                self._conv_touch(gid, qq, ts)
+                replied = int(conv.get("replied") or 0)
+                abs_max = int(self.cfg.get("follow.abs_max", 30) or 0)
+                if abs_max > 0 and replied >= abs_max:
+                    print(f"  [follow] 本轮已连回 {replied} 条，收工")
+                    self.conv.pop(pkey, None)
+                    return
+                if self.cfg.get("follow.hard", True):
+                    mode = "follow"
+                else:
+                    # 软档：不走「每条都判断」，只把概率抬一截再抽。
+                    # 硬档容易显得每条都想接，软档像碰运气，各有各的场景。
+                    chance = float(self.cfg.get("follow.chance", 0.35) or 0)
+                    chance *= self.persona.energy_factor(gid, ts)
+                    if chance <= 0 or random.random() > chance:
+                        return
+                    mode = "follow"
+            else:
+                if not self.should_chatter(gid, nick_now or qq, text, ts):
+                    return
+                mode = "chatter"
 
-        # 冷却只约束「被人叫」。投喂是开心时刻不该被挡，主动接话有自己的限流。
-        cd_key = (gid, qq)
-        if mode == "reply":
-            now = time.time()
-            cooldown = float(self.cfg.get("reply.cooldown", 8.0) or 0.0)
-            gap = now - self.last_reply.get(cd_key, 0.0)
-            if gap < cooldown:
-                print(f"  [skip] {qq} 冷却中（{gap:.1f}s < {cooldown:g}s）")
-                return
-
-        if self.answer(gid, qq, nick_now, text, mid, mode, fed, wrote_mid):
-            # 只在真发出去之后才记冷却。原来写在 answer() 之前，于是发送失败
-            # （风控、超时、群禁言）也照样占掉 8 秒——用户连着叫两次，两次都
-            # 被挡，现场就是彻底的「@ 了不理人」，而日志里两条都是「发了」。
-            self.last_reply[cd_key] = time.time()
+        # 冷却、限流、模型判断全部推迟到真正发的时候（_dispatch）：
+        # 合并期间可能又来了两句，现在判一遍、两秒后再判一遍是白花钱。
+        self._pending_add(gid, qq, nick_now or qq, text, ts, mode, reply_id, wrote_mid)
 
     # ── 情绪识别（只认最明显的两类）─────────────────────
     def detect_mood(self, gid: str, text: str, now: float) -> None:
@@ -1178,10 +1522,10 @@ class Bot:
         if not ok:
             return False
         chance = float(self.cfg.get("chatter.chance", 0.08) or 0)
-        # 饿的时候不主动。这是白饭「有点用」的第二处落点：光在提示词里写
-        # 「饿得说不出话」，模型该接还是接；把概率压下去，饿才是真状态。
+        # 没精神的时候不主动。这是精力的第二个落点：光在提示词里写
+        # 「有点没劲」，模型该接还是接；把概率压下去，「累」才是真状态。
         try:
-            chance *= self.persona.hunger_factor(gid, now)
+            chance *= self.persona.energy_factor(gid, now)
         except Exception:
             pass
         if chance <= 0 or random.random() > chance:
@@ -1346,14 +1690,18 @@ class Bot:
                 break
         return "\n".join("- " + t for t in reversed(out))
 
-    # ── 生成并发送（三种来源共用）─────────────────────────
+    # ── 生成并发送（四种来源共用）─────────────────────────
     def answer(self, gid: str, qq: str, nick_now: str, text: str,
                mid: str = "", mode: str = "reply", fed: float = 0.0,
-               wrote_mid: str | None = None) -> bool:
-        """被叫 / 被投喂 / 自己插话 走同一条生成路径。
+               wrote_mid: str | None = None,
+               ctx_skip: set | None = None) -> bool:
+        """被叫 / 被投喂 / 自己插话 / 会话窗口跟进 走同一条生成路径。
 
         投喂和主动都不检索四年历史：投喂那句「#投喂」本身没有检索价值；自己
         插话靠的是【刚才在聊什么】，那在短期上下文里，不在旧档案里。
+
+        ctx_skip 是「连发合并」的那几条消息的时间戳：它们已经在 user 段里
+        逐行列出，上下文里再出现一遍，模型会当成讲了六遍。
 
         返回「这次到底有没有真的发出去」。调用方拿它决定要不要记发言冷却——
         返回 False 的几种情况（模型空回、发消息失败、dry-run）都不该占冷却。
@@ -1363,11 +1711,12 @@ class Bot:
         nick = ((who or {}).get("nick_last") or "") or nick_now or qq
         tag = f"{nick}({qq})" if nick and qq else (nick or "群里的人")
         label = {"reply": "被叫", "feed": "投喂", "chatter": "插话",
-                 "idle": "自己冒泡"}.get(mode, mode)
+                 "follow": "接着聊", "idle": "自己冒泡"}.get(mode, mode)
         print(f"\n[ask:{label}] {tag}: {(text or '')[:40]}")
 
         if mode == "reply" and not text:
-            return bool(self.reply(gid, "干嘛呀…", mid or None))
+            return bool(self.reply(gid, "干嘛呀…", mid or None,
+                                   quote=self._quote_on(mode, "干嘛呀…", gid)))
 
         memory = ""
         facts = ""
@@ -1411,8 +1760,13 @@ class Bot:
                       f"{M.est_tokens(memory)} token")
 
         # idle 是「群里安静很久了」，最后一条就是安静前那句，要保留；
-        # 其余三种情况最后一条就是正在回应的这一句，必须排掉。
-        context = self.persona.context_text(gid, exclude_last=(mode != "idle"))
+        # chatter 的最后一条就是触发它的那句，排掉；
+        # reply/follow 的那 N 条已经合并进 user 段了，按时间戳精确排掉
+        # （不能用「排最后一条」——合并的几条之间可能插了别人的话）。
+        if ctx_skip:
+            context = self.persona.context_text(gid, skip_ts=ctx_skip)
+        else:
+            context = self.persona.context_text(gid, exclude_last=(mode != "idle"))
         status = self.persona.status_line(gid)
         group = self.group_name(gid)
 
@@ -1421,6 +1775,9 @@ class Bot:
         elif mode == "chatter":
             user = (f"上面是群里刚在聊的。{tag} 刚说：{text}\n"
                     f"你被这句话吸引，自己冒出来接一句。")
+        elif mode == "follow":
+            user = (f"上面是你跟 {tag} 刚在聊的，他接着说：{text}\n"
+                    f"接着刚才的话头回一句，别重新开场。")
         elif mode == "idle":
             user = "群里安静好一会儿了，没人叫你。你自己冒个泡，一句话就行。"
         else:
@@ -1454,10 +1811,10 @@ class Bot:
             except Exception as e:
                 print(f"  [expression] 注入失败（忽略）: {type(e).__name__}: {e}")
 
-        # 真人原话示例。只在「被叫」时给：插话和冒泡本来就有上下文摆着，
-        # 再塞一段示例会把提示词撑长，而且那两种场合的语气本来就该更随意。
+        # 真人原话示例。只在「被叫 / 接着聊」时给：插话和冒泡本来就有上下文
+        # 摆着，再塞一段示例会把提示词撑长，而且那两种场合的语气本来就该更随意。
         examples = (self.examples_block(gid, drop_last=(mode in ("reply", "feed")))
-                    if mode in ("reply", "feed") else "")
+                    if mode in ("reply", "feed", "follow") else "")
 
         sys_p = system_prompt(max_chars, memory, context, status, group, about, tone,
                               facts=facts, examples=examples)
@@ -1478,7 +1835,9 @@ class Bot:
         except Exception as e:
             print(f"  [llm] 调用失败: {type(e).__name__}: {e}")
             if mode == "reply":
-                return bool(self.reply(gid, "脑子卡住了…等下再说。", mid or None))
+                txt = "脑子卡住了…等下再说。"
+                return bool(self.reply(gid, txt, mid or None,
+                                       quote=self._quote_on(mode, txt, gid)))
             return False
 
         ans_text = clean_reply(ans, max_chars)
@@ -1487,13 +1846,14 @@ class Bot:
             # 否则这句被拦之后 8 秒内再叫一次，会连兜底话都说不上。
             print("  [llm] 返回空文本，这次不发")
             return False
-        rid = self.reply(gid, ans_text, mid or None)
+        rid = self.reply(gid, ans_text, mid or None,
+                         quote=self._quote_on(mode, ans_text, gid))
         if not rid:
             # 没发出去：不记「回过他」、不扣饭、不写进上下文。否则画像里会多出
             # 一批「我回过他 N 次」，而群里根本没这句——统计和记忆同时失真。
             return False
         # 「我回过他几次」是判断亲近度的另一半：只说「喊过我几次」会把单方面
-        # 叨叨的人算成熟人，加上往返次数才准。
+        # 叨叨的人算熟人家，加上往返次数才准。
         if self.profile:
             self.profile.note_got(gid, qq)
 
@@ -1508,6 +1868,38 @@ class Bot:
         self.persona.save()
         return True
 
+    def _quote_on(self, mode: str, text: str, gid: str) -> bool:
+        """这条回复要不要带「引用原消息」。
+
+        三档由 reply.quote 决定，auto 的取舍逻辑：
+          · 主动接话 / 会话窗口跟进 → 不带（那本来就是插进正在进行的聊天）
+          · 排不进一句完整话的短句 → 不带（8 个字配一块引用卡片最像机器人）
+          · 回答得比较长 → 带（长内容需要「这是回哪句」的落脚点）
+          · 30 秒内两个人以上 @ 了我 → 带（多线并行，不带就不知道在答谁）
+        真人聊起来很少逐条引用，所以 auto 的默认是「不带」，只在需要锚点时带。
+        """
+        q = str(self.cfg.get("reply.quote", "auto") or "auto").lower()
+        if q == "always":
+            return True
+        if q == "never":
+            return False
+        if mode in ("chatter", "follow", "feed", "idle"):
+            return False
+        t = text or ""
+        if len(t) <= 10:
+            return False
+        if len(t) >= 40:
+            return True
+        try:
+            now = time.time()
+            st = self.persona.g(gid, now)
+            ts = [float(x) for x in (st.get("at_ts") or []) if now - float(x) < 30]
+            if len(ts) >= 2:
+                return True
+        except Exception:
+            pass
+        return False
+
     def charge_bowl(self, gid: str, fed: float = 0.0) -> float:
         """回完话结算白饭，返回结算后的余额。
 
@@ -1520,9 +1912,17 @@ class Bot:
         if fed > 0:
             bowl = self.persona.bowl_state(gid)[0]
             print(f"  [bowl] 投喂 +{fed:g} 那一轮不扣碗｜剩 {bowl:g} 碗")
-            return bowl
-        bowl = self.persona.spend(gid, float(self.cfg.get("persona.per_reply", 1)))
-        print(f"  [bowl] 剩 {bowl:g} 碗")
+        else:
+            bowl = self.persona.spend(gid, float(self.cfg.get("persona.per_reply", 1)))
+            print(f"  [bowl] 剩 {bowl:g} 碗")
+        # 精力也要扣：说话本身就费劲，和「有没有饭吃」无关。
+        # 两条轨分开之后，白饭是玩法（投喂才涨），精力是状态（聊天就回、
+        # 说话就掉）。不扣的话，一个健谈的群会把精力永远顶在满格。
+        try:
+            e = self.persona.spend_energy(gid)
+            print(f"  [energy] 剩 {e * 100:.0f}%")
+        except Exception:
+            pass
         return bowl
 
     def on_private(self, qq: str, line: str | None, mid: str):
@@ -1691,6 +2091,10 @@ def simulate(bot: Bot, text: str, private: bool = False):
             {"type": "text", "data": {"text": " " + text}},
         ]
     bot.handle(ev)
+    # 合并槽要在这里强制发掉：--simulate 是一次性进程，没有 worker 循环替它
+    # 等那两秒静默。不处理的话，本地验证会看起来像「@ 了没反应」。
+    if bot.pending:
+        bot._flush_pending(time.time() + 9999)
     if bot.live:
         bot.live.flush()
 

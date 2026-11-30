@@ -97,6 +97,17 @@ SET_KEYS = {
     "示例": "reply.few_shot", "原话": "reply.few_shot",
     # 白饭要不要真的影响话长短和主动性
     "饱腹": "persona.bowl_affects", "饿影响": "persona.bowl_affects",
+    # 连发合并：群友把一件事拆几条发，等他说完再一起看
+    "合并": "merge.enabled", "连发": "merge.enabled",
+    "合并等待": "merge.quiet_s", "等他说完": "merge.quiet_s",
+    "合并上限": "merge.max_wait_s", "最多等": "merge.max_wait_s",
+    # 会话窗口：聊起来之后不 @ 也接着判断要不要接
+    "跟聊": "follow.enabled", "接着聊": "follow.enabled",
+    "连回": "follow.max_reply", "连回上限": "follow.max_reply",
+    "窗口": "follow.window_min", "窗口分钟": "follow.window_min",
+    "跟聊频率": "follow.max_per_hour",
+    # 引用回复三档：auto / always / never
+    "引用": "reply.quote", "引用方式": "reply.quote",
     # 排查用：把每条群消息打一行（谁、有没有 @ 我、多少字），查完记得关
     "收信日志": "log.recv", "收信": "log.recv",
     # 画像三项。注意「画像」在这里是配置键（#设置 画像 关），
@@ -129,6 +140,7 @@ STR_KEYS = {
     "llm.model": ("模型名", False),
     "llm.embed_model": ("向量模型", False),
     "record.group": ("记忆库归属群", False),
+    "reply.quote": ("引用回复", False),
 }
 
 # 「清空」的几种说法：清掉后回落到环境变量 / 内置默认
@@ -155,10 +167,16 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #设置 字数 40    回复字数上限（默认 50；真人发言中位数只有 7 个字）
 #设置 示例 4    用群里最近几句真人发言当示例，0 = 不用（去掉会明显变「AI 味」）
 #设置 事实卡 关   关掉「问到我/问关系」时读事实卡，退回字面检索
-#设置 饱腹 关    白饭不再影响话长短和主动性（只留提示词里那句「饿」）
+#设置 饱腹 关    白饭不再影响提示词里的语气（行为已由「精力」决定，和投喂无关）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
 #设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
 #设置 复读 4      同一句话连着刷几次就跟着复读（不扣饭、不占主动额度；复读开关 关 可关闭）
+#设置 合并等待 2   群友连发短句时等几秒再一起看（0 = 不等，逐条回）
+#设置 合并 关      关掉连发合并
+#设置 连回上限 10  一轮聊起来最多连回几条（到顶后每条单独问模型还该不该继续）
+#设置 窗口 10     聊起来之后多少分钟内不 @ 也接着判断
+#设置 跟聊 关      关掉「聊起来后不 @ 也接话」
+#设置 引用 自动   回复要不要引用原消息：自动 / 总是 / 从不
 #设置 key sk-xxx   换模型 key（只能私聊发，回复只显示前后几位）
 #设置 url https://...  换接口地址
 #设置 模型 deepseek-flash
@@ -991,6 +1009,8 @@ class Admin:
                     f"复读（+1）：复读（连刷几次）、复读开关、复读间隔（分钟）、复读长度\n"
                     f"免打扰：静音起 / 静音止（钟点 0-23，默认 0 到 9 不冒）\n"
                     f"认人：引用算@（引用回复我算不算在叫我，默认开）、收信日志（每条群消息打一行，默认关）\n"
+                    f"说话节奏：合并等待（等几秒再一起看）、合并（开关）、连回上限（一轮最多连回几条）、窗口（几分钟内算同一轮）\n"
+                    f"引用方式：引用（自动 / 总是 / 从不）\n"
                     f"例：#设置 字数 150 / #设置 主动 关 / #设置 概率 0.03 / #设置 频率 4")
 
         key = args[0].lower()
@@ -1093,6 +1113,15 @@ class Admin:
 
         if val.lower() in CLEAR_WORDS:
             val = ""
+        elif path == "reply.quote":
+            # 中文说法直接收，别让人去记三个英文单词
+            alias = {"自动": "auto", "看情况": "auto",
+                     "总是": "always", "一直": "always", "每条": "always",
+                     "从不": "never", "不引用": "never", "关": "never"}
+            val = alias.get(val.lower(), val.lower())
+            if val not in ("auto", "always", "never"):
+                return ("引用方式只有三种：自动 / 总是 / 从不。\n"
+                        "自动 = 短句和插话不引用，像回答具体问题时才引用。")
         elif path == "llm.base_url" and not re.match(r"^https?://", val):
             return f"接口地址要以 http:// 或 https:// 开头，你给的是「{val}」"
         elif path == "llm.model" and any(c.isspace() for c in val):

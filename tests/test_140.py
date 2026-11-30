@@ -1,0 +1,218 @@
+# -*- coding: utf-8 -*-
+"""1.4.0 行为自测（不进更新包：pack.py 只收根目录的 *.py）
+
+跑法：python tests/test_140.py
+
+覆盖：连发合并 / 会话窗口 / 连回上限 / 引用三档 / 精力双轨。
+
+不连网、不连库：把 answer / reply / 模型判断全换成假实现，只看决策对不对。
+"""
+import os
+import sys
+import tempfile
+import time
+import types
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("QQ_TZ_OFFSET", "8")
+
+import bot_config as B
+import qq_chat as Q
+from persona import Persona
+
+GID = "751244359"
+SELF = "999999999"
+U1 = "111111112"
+U2 = "222222223"
+
+d = tempfile.mkdtemp()
+cfg = B.Config.load(os.path.join(d, "c.json"))
+cfg.put("groups", [GID])
+cfg.put("admins", ["100000001"])
+cfg.put("record.all", True)
+cfg.put("chatter.chance", 1.0)      # 测试里让抽签必中
+cfg.put("chatter.judge", False)
+cfg.put("follow.judge", True)
+cfg.put("merge.quiet_s", 2.0)
+cfg.put("merge.max_wait_s", 6.0)
+
+a = types.SimpleNamespace(self_id=SELF, napcat_api="http://127.0.0.1:1",
+                          scope="test", db=":memory:", dry_run=True)
+bot = Q.Bot(a, cfg)
+bot.persona = Persona(os.path.join(d, "persona.json"), cfg)
+bot.profile = None
+bot.expresson = None
+bot.store = None
+bot.idx = None
+bot.group_name = lambda gid: "测试群"
+
+SENT = []
+bot.answer = lambda gid, qq, nick, text, mid="", mode="reply", fed=0.0, wrote_mid=None, ctx_skip=None: (
+    SENT.append({"qq": qq, "text": text, "mode": mode, "skip": ctx_skip or set()}) or True)
+bot.reply = lambda gid, text, msg_id=None, quote=True: (
+    SENT.append({"qq": "", "text": text, "mode": "raw", "quote": quote}) or "mid-1")
+
+_mid_seq = [0]
+
+
+def ev(qq, segments, t=None):
+    _mid_seq[0] += 1
+    return {"post_type": "message", "message_type": "group", "group_id": GID,
+            "user_id": qq, "self_id": SELF, "message_id": f"m{_mid_seq[0]}",
+            "time": t or time.time(), "sender": {"card": f"人{qq[-2:]}"},
+            "message": segments}
+
+
+def txt(s, at=False):
+    segs = []
+    if at:
+        segs.append({"type": "at", "data": {"qq": SELF}})
+    segs.append({"type": "text", "data": {"text": s}})
+    return segs
+
+
+def ok(name, cond, extra=""):
+    print(f"{'✅' if cond else '❌'} {name}{('  ' + extra) if extra else ''}")
+    return bool(cond)
+
+
+print("\n══ 1. 连发合并：三条短句只答一次 ══")
+SENT.clear()
+bot.pending.clear(); bot.conv.clear(); bot.last_reply.clear()
+t0 = time.time()
+bot.handle(ev(U1, txt("这个料又断丝了", at=True), t0))
+bot.handle(ev(U1, txt("含水率是不是又超了"), t0 + 1))
+bot.handle(ev(U1, txt("上批也是"), t0 + 2))
+print(f"   待发槽 {len(bot.pending)} 条")
+ok("三条并成一个槽", len(bot.pending) == 1)
+ok("还没发", len(SENT) == 0)
+bot._flush_pending(t0 + 4.5)
+ok("合并成一次回答", len(SENT) == 1, str(SENT))
+ok("三段都带上了", SENT and SENT[0]["text"].count("\n") == 2)
+ok("mode 是 reply", SENT and SENT[0]["mode"] == "reply")
+ok("被 @ 的那句被排掉（skip 非空）", SENT and len(SENT[0]["skip"]) == 3)
+ok("聊起来后开了窗口", (GID, U1) in bot.conv, str(bot.conv.get((GID, U1))))
+
+print("\n══ 2. 中间不插话：有人连发时另一人不接 ══")
+SENT.clear()
+bot.pending.clear()
+bot.handle(ev(U1, txt("我先把参数发了", at=True), t0 + 10))
+ok("U1 正在连发", bot._pending_has(GID))
+before = len(SENT)
+bot.handle(ev(U2, txt("那我也说一句看看它接不接这个话", ), t0 + 10.5))
+ok("U2 这句没被接", len(SENT) == before)
+bot.pending.clear()
+
+print("\n══ 3. 会话窗口：不 @ 也接着判断 ══")
+Q.M.chat = lambda msgs, args, temperature=0.0, max_tokens=12: "回"
+SENT.clear()
+bot.conv.clear(); bot.last_reply.clear(); bot.pending.clear()
+bot.handle(ev(U1, txt("你在吗", at=True), t0 + 20))
+bot._flush_pending(t0 + 23)
+ok("第一轮答了", len(SENT) == 1, str(SENT[-1:]))
+SENT.clear()
+bot.handle(ev(U1, txt("刚才说到哪了"), t0 + 30))
+bot._flush_pending(t0 + 33)
+ok("不 @ 也接了（follow）", SENT and SENT[0]["mode"] == "follow", str(SENT))
+ok("本轮计数 +1", (bot.conv.get((GID, U1)) or {}).get("replied") == 1)
+
+print("\n══ 4. 连回上限 10 条：到顶后单独问模型 ══")
+bot.conv[(GID, U1)] = {"round": 1, "replied": 10, "last": time.time()}
+calls = []
+_real_chat = Q.M.chat
+def fake_chat(msgs, args, temperature=0.0, max_tokens=12):
+    calls.append(msgs[0]["content"])
+    return "继续" if "继续" in msgs[0]["content"] else "回"
+Q.M.chat = fake_chat
+SENT.clear()
+bot.handle(ev(U1, txt("还有一件事"), time.time()))
+bot._flush_pending(time.time() + 3)
+ok("到了 10 条也调了一次判断", len(calls) == 1)
+ok("用的是「还该继续」提示词", calls and "连着回了" in calls[0])
+ok("模型说继续就继续回", SENT and SENT[0]["mode"] == "follow", str(SENT))
+ok("计数变成 11", (bot.conv.get((GID, U1)) or {}).get("replied") == 11)
+
+calls.clear(); SENT.clear()
+bot.conv[(GID, U1)] = {"round": 1, "replied": 11, "last": time.time()}
+Q.M.chat = lambda msgs, args, temperature=0.0, max_tokens=12: (calls.append(1), "停")[1]
+bot.handle(ev(U1, txt("算了不说了"), time.time()))
+bot._flush_pending(time.time() + 3)
+ok("模型说停就不回", len(SENT) == 0)
+ok("说完停就关窗", (GID, U1) not in bot.conv)
+
+cfg.put("follow.judge", False)
+calls.clear(); SENT.clear()
+bot.conv[(GID, U1)] = {"round": 1, "replied": 10, "last": time.time()}
+Q.M.chat = lambda msgs, args, temperature=0.0, max_tokens=12: (calls.append(1), "继续")[1]
+bot.handle(ev(U1, txt("再说一句"), time.time()))
+bot._flush_pending(time.time() + 3)
+ok("judge 关着也照样问（到顶必须问）", len(calls) == 1)
+ok("继续就继续回", SENT and SENT[0]["mode"] == "follow")
+cfg.put("follow.judge", True)
+
+print("\n══ 5. 绝对上限：到 30 条连问都不问 ══")
+calls.clear(); SENT.clear()
+bot.conv[(GID, U1)] = {"round": 1, "replied": 30, "last": time.time()}
+bot.handle(ev(U1, txt("那我再说一句"), time.time()))
+bot._flush_pending(time.time() + 3)
+ok("abs_max 直接收工，不问模型", len(calls) == 0 and len(SENT) == 0)
+ok("窗口被清掉", (GID, U1) not in bot.conv)
+
+print("\n══ 6. 引用三档 ══")
+Q.M.chat = _real_chat
+cfg.put("reply.quote", "always")
+ok("always 短句也引用", bot._quote_on("reply", "嗯", GID) is True)
+cfg.put("reply.quote", "never")
+ok("never 长句也不引用", bot._quote_on("reply", "x" * 100, GID) is False)
+cfg.put("reply.quote", "auto")
+ok("auto 短句不引用", bot._quote_on("reply", "嗯对", GID) is False)
+ok("auto 长回复引用", bot._quote_on("reply", "x" * 50, GID) is True)
+ok("auto 插话不引用", bot._quote_on("chatter", "x" * 50, GID) is False)
+ok("auto 跟聊不引用", bot._quote_on("follow", "x" * 50, GID) is False)
+bot.persona.note_at(GID); bot.persona.note_at(GID)
+ok("auto 两人同时 @ 就引用", bot._quote_on("reply", "x" * 20, GID) is True)
+
+print("\n══ 7. 精力双轨：聊天回血、投喂不改精力 ══")
+bot.persona.g(GID)["energy"] = 0.1
+bot.persona.g(GID)["energy_at"] = time.time()
+e0 = bot.persona.energy(GID)
+for i in range(10):
+    bot.persona.note_activity(GID)
+e1 = bot.persona.energy(GID)
+ok("十句消息能把精力拉起来", e1 > e0 + 0.15, f"{e0:.2f}→{e1:.2f}")
+bot.persona.g(GID)["energy"] = 0.9
+bot.persona.g(GID)["energy_at"] = time.time()
+ok("精力高时系数 1.1", bot.persona.energy_factor(GID) > 1.0)
+bot.persona.spend_energy(GID)
+ok("说一句会扣精力", bot.persona.energy(GID) < 0.9)
+bot.persona.g(GID)["energy"] = 0.0
+ok("精力 0 时系数 0.45", bot.persona.energy_factor(GID) == 0.45)
+ok("精力 0 不拦回复（只影响语气）", bot.persona.verbosity(GID) >= 0.3)
+
+# 白饭见底不再拖垮行为：碗 0、精力满 → 系数仍是 1.1
+bot.persona.g(GID)["bowl"] = 0
+bot.persona.g(GID)["energy"] = 1.0
+ok("白饭 0 + 精力满 → 行为不受影响", bot.persona.energy_factor(GID) == 1.10)
+
+print("\n══ 8. 单条长消息不等待（即时感） ══")
+SENT.clear(); bot.pending.clear(); bot.last_reply.clear()
+bot.handle(ev(U2, txt("我想问一下上个月那批料的含水率检测报告还在吗谢谢", at=True), time.time()))
+ok("长句直接发，不进合并槽", len(bot.pending) == 0 and len(SENT) == 1, str(SENT))
+
+print("\n══ 9. 状态行同时报精力与白饭 ══")
+line = bot.persona.status_line(GID)
+print("   " + line)
+ok("状态行有精力", "精力" in line)
+ok("状态行有白饭", "白饭" in line)
+
+print("\n══ 10. 隔太久的不并进同一槽 ══")
+SENT.clear(); bot.pending.clear(); bot.conv.clear(); bot.last_reply.clear()
+Q.M.chat = lambda msgs, args, temperature=0.0, max_tokens=12: "回"
+t9 = time.time()
+bot.handle(ev(U2, txt("我这边有个问题", at=True), t9))
+bot.handle(ev(U2, txt("十分钟后我再说下半句", at=True), t9 + 30))
+ok("第一句先被发掉", len(SENT) == 1, str(SENT))
+ok("第二句进了新槽", len(bot.pending) == 1)
+bot.pending.clear()
+
+print("\n完成")

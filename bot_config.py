@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 11
+CONFIG_VERSION = 12
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -99,6 +99,48 @@ DEFAULTS = {
         # 白饭要不要真的影响行为（饿 → 话短、少主动）。不拦回复是底线，那会变成
         # 「饭没了就不理人」，最难查。关掉就退回「白饭只是个提示词文案」。
         "bowl_affects": True,
+    },
+    # 精力：和「白饭」分开的第二条轨。白饭是投喂玩法（谁喂谁有面子，影响的是
+    # 「讨不讨饭」这类话术），精力是行为参数（影响话长和主动概率）。
+    #
+    # 为什么要拆：原来两者都压在 bowl 上，于是「群里没人发投喂指令」这一件
+    # 纯玩法的事，会让行为参数永久踩地板——状态文件里碗是 0，它就一直话短、
+    # 不主动，看着像坏了。精力只跟「这个群到底有没有人在聊」有关：聊天多的群
+    # 精力自然满，冷群自然蔫。玩法的归玩法，状态的归状态。
+    "energy": {
+        "enabled": True,
+        "start": 0.7,          # 首次见到这个群时的精力
+        "per_msg": 0.02,       # 每条真人消息恢复多少（活跃群一小时 30 条 = +0.6）
+        "per_reply": 0.08,     # 自己说一句消耗多少
+        "decay_per_hour": 0.15,  # 没人说话时每小时自然下降
+        "low": 0.25,           # 低于这个算「累」
+        "high": 0.60,          # 高于这个算「精神」
+    },
+    # 连发合并：群友常把一件事拆成几条短句发。收到触发后先等一会儿，
+    # 期间他再发就并进同一轮，不再对半句话作答。
+    "merge": {
+        "enabled": True,
+        "quiet_s": 2.0,        # 静默这么多秒算「说完了」
+        "max_wait_s": 6.0,     # 从他第一句起最多等这么久（防一直打字）
+        # 一眼就看得出「这是一整句话」的消息不等待，直接回：
+        # 长度够，或者结尾是句末标点。单条 @ 的即时感靠这一条保住。
+        "fast_len": 20,
+    },
+    # 会话窗口：跟某个人聊起来之后，他不 @ 也接着判断要不要接。
+    # 真人聊天不会每条都 @，只认 @ 的话，他第一句不带 @，对话就断了。
+    "follow": {
+        "enabled": True,
+        # 硬判断 = 窗口内跳过「8% 抽签」，直接让模型决定接不接。
+        # 软判断 = 概率抬到 chance 再抽。先软后硬，硬了容易显得每条都想接。
+        "hard": True,
+        "chance": 0.35,        # hard=false 时窗口内的抽中概率
+        "window_min": 10,      # 他最后一次说话后多少分钟内还算在同一轮
+        # 单轮连续回复上限。到顶之后不再无条件接，每条都要单独问一次模型
+        # 「还该继续吗」——真人聊久了也会停，凭什么它不会。
+        "max_reply": 10,
+        "abs_max": 30,         # 绝对上限，问模型也必须停（防模型一直说继续）
+        "max_per_hour": 12,    # 窗口回复单独计数，和 chatter 的额度互不占
+        "judge": True,         # 窗口内是否让模型定夺（关掉就变成「每条都回」）
     },
     "chatter": {
         "enabled": True,     # 要不要主动接话
@@ -168,6 +210,13 @@ DEFAULTS = {
         # 发生，而且日志里一点痕迹都没有。默认算（这是明确的对话意图）；
         # 嫌吵就关掉，关了以后引用回复只在日志里留一行 [at?]。
         "quote_as_at": True,
+        # 回复要不要带「引用那条消息」。三档：
+        #   always  每条都引用（老行为，最清楚，也最像客服）
+        #   never   从不引用（最轻，最像群里插话）
+        #   auto    按场景挑：主动接话/会话窗口跟进/短句 不带；像回答具体问题
+        #           的长回复、或 30 秒内好几个人同时 @ 我 才带
+        # 真人在群里聊起来很少逐条引用，一句话配一块引用卡片是最像机器人的组合。
+        "quote": "auto",
         # 「我是谁 / 你还记得我吗 / 咱俩什么关系」这类问句，改读画像里的
         # 结构化事实（认识多久、喂过几次、他最近的原话），不再做字面检索。
         # 关掉就退回老做法——问人类问题会重新变成现编。
@@ -263,6 +312,20 @@ NUM_RULES = {
     "persona.feed_command": (int, 0, 99, "命令投喂加饭"),
     "persona.feed_text": (int, 0, 99, "随口投喂加饭"),
     "persona.feed_gap_s": (int, 0, 3600, "同一人投喂间隔秒"),
+    "energy.start": (float, 0.0, 1.0, "初始精力"),
+    "energy.per_msg": (float, 0.0, 1.0, "每条消息恢复的精力"),
+    "energy.per_reply": (float, 0.0, 2.0, "每句话消耗的精力"),
+    "energy.decay_per_hour": (float, 0.0, 5.0, "精力每小时自然下降"),
+    "energy.low": (float, 0.0, 1.0, "精力「累」的阈值"),
+    "energy.high": (float, 0.0, 1.0, "精力「精神」的阈值"),
+    "merge.quiet_s": (float, 0.0, 30.0, "连发合并的静默秒数"),
+    "merge.max_wait_s": (float, 0.0, 60.0, "连发合并最多等几秒"),
+    "merge.fast_len": (int, 0, 200, "直接回不用等待的字数"),
+    "follow.chance": (float, 0.0, 1.0, "会话窗口内的接话概率"),
+    "follow.window_min": (int, 1, 1440, "会话窗口有效分钟"),
+    "follow.max_reply": (int, 1, 100, "单轮连续回复上限"),
+    "follow.abs_max": (int, 1, 500, "单轮回复绝对上限"),
+    "follow.max_per_hour": (int, 0, 200, "窗口回复每小时上限"),
     "chatter.chance": (float, 0.0, 1.0, "主动接话概率"),
     "chatter.min_len": (int, 0, 200, "接话的最短消息字数"),
     "chatter.min_gap_min": (int, 0, 1440, "两次主动间隔分钟"),
@@ -289,10 +352,18 @@ NUM_RULES = {
     "expression.budget": (int, 0, 400, "表达注入字数预算"),
 }
 
+# 枚举项：(允许的取值)。values 里第一项是默认。
+# 和 NUM_RULES 一起构成「校验」这一层：配置文件写错时启动就报，不留到运行时。
+ENUM_RULES = {
+    "reply.quote": ("auto", "always", "never"),
+}
+
 BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
               "chatter.echo_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "persona.bowl_affects",
+              "energy.enabled", "merge.enabled",
+              "follow.enabled", "follow.hard", "follow.judge",
               "reply.embed", "reply.quote_as_at", "reply.person_facts",
               "log.recv", "log.at_probe",
               "expression.enabled", "expression.inject")
@@ -592,6 +663,22 @@ class Config:
             v = self.get(path)
             if not isinstance(v, bool):
                 errs.append(f"{path} 要填 true 或 false，现在是 {v!r}")
+
+        # 枚举项：写错直接报错，不悄悄退回默认。「我设了 never 怎么还在引用」
+        # 这种问题查起来要命，不如启动时就说清楚。
+        for path, allowed in ENUM_RULES.items():
+            v = self.get(path)
+            s = str(v).strip().lower() if v is not None else ""
+            if s not in allowed:
+                errs.append(f"{path} 只能是 {' / '.join(allowed)}，现在是 {v!r}")
+            else:
+                cur = d
+                for k in path.split(".")[:-1]:
+                    cur = cur.get(k) if isinstance(cur, dict) else None
+                    if cur is None:
+                        break
+                if isinstance(cur, dict):
+                    cur[path.split(".")[-1]] = s
 
         for path, (kind, lo, hi, label) in NUM_RULES.items():
             cur = d

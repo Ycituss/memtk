@@ -13,8 +13,14 @@
   · 出问题时用编辑器打开就能看懂，不用 sqlite3 敲命令
 
 白饭就是 token 的实体化：说一句话扣一碗，隔一段时间自然掉一碗，被人投喂能加。
-余额只影响「说话的语气和长度」，绝不真的拦截回复——真拦了会变成「饭没了就不
-理人」，那是最难查的一类问题（用户只会觉得机器人挂了）。
+1.4.0 起它只影响「嘴上怎么说」（想不想吃饭、讨不讨饭），不再影响话长和主动性
+——那是精力的活。余额绝不真的拦截回复：真拦了会变成「饭没了就不理人」，
+那是最难查的一类问题（用户只会觉得机器人挂了）。
+
+精力（energy）是第二条轨：群里有真人说话就回一点，自己说话就掉一点，没人说话
+按小时自然衰减。它才是行为参数——话长系数和主动概率都乘它。分开的原因很实在：
+白饭只有投喂能加，而「群里没人发投喂指令」是纯玩法的事，不该让行为状态永久
+踩在地板上。1.3.x 就是这么坏的：碗 0 → 字数系数 0.35 → 看着像它坏了。
 """
 
 import json
@@ -144,6 +150,14 @@ class Persona:
         st.setdefault("chatter_count", 0)
         st.setdefault("last_feed_by", {})
         st.setdefault("at_ts", [])
+        # 精力：和白饭分开的行为参数。首次见到这个群按配置给个起始值，
+        # 时间戳也一起补——不补的话第一次读会按「从未更新」算出一段巨大衰减。
+        st.setdefault("energy", float(self.cfg.get("energy.start", 0.7)))
+        st.setdefault("energy_at", now)
+        # 会话窗口回复的每小时计数。和 chatter_count 分开：两个通道各算各的，
+        # 否则窗口里刚回两句，主动插话的额度就没了。
+        st.setdefault("follow_hour", -1)
+        st.setdefault("follow_count", 0)
         gs[str(gid)] = st
         return st
 
@@ -305,12 +319,12 @@ class Persona:
         """当前情绪 → (给模型看的一句话, 触发原因)。"""
         now = time.time() if now is None else now
         st = self.g(gid, now)
-        b, _ = self.bowl_state(gid, now)
-        weak = float(self.cfg.get("persona.weak_below", 3))
         v, a = self._va(gid, now)
-        # 饿肚子盖过一切情绪：饿着还雀跃不合理
-        if b < weak:
-            return MOODS["sulky"][0] if b > 0 else MOODS["sleepy"][0], "白饭不够"
+        # 累瘫了盖过一切情绪：没力气还雀跃不合理。
+        # 1.4.0 起这一条看精力，不看白饭——白饭是玩法，饿了可以不高兴，
+        # 但不该因为「没人发投喂指令」就一整周都蔫着。
+        if self.energy(gid, now) <= 0.12:
+            return MOODS["sleepy"][0], "没什么精神"
         tag = self._mood_of(v, a)
         # 陈旧的情绪标签不能一直挂着：坐标已经回归静息点，标签就该跟着掉
         if st.get("mood") != tag:
@@ -336,14 +350,14 @@ class Persona:
         return s + "）"
 
     def verbosity(self, gid: str, now: float | None = None) -> float:
-        """情绪 + 饱腹 → 说话长短的系数。低落时话少，兴奋时话多一点，饿了话更少。
+        """情绪 + 精力 → 说话长短的系数。低落时话少，兴奋时话多一点，累了话更少。
 
         这是让情绪和状态「真的有用」的地方：只写进提示词，模型多半当背景音
         忽略；把上限一起调了，低落时才真的说不出长句。
 
-        白饭原来只影响提示词里那句「饿得说不出话」，实测一点用都没有——
-        刚被投喂过（va 上去了）就算 0 碗，字数系数还是 1.0，嘴上说饿、说着
-        长篇大论，这种不一致比完全不影响更伤角色。所以饿也进这个系数。
+        1.4.0 起系数里的「饿」换成「精力」：白饭是投喂玩法，精力才是行为参数。
+        混在一起的后果是「没人发投喂指令」这种纯玩法的事，把话长永久压到底，
+        看着像坏了。现在碗只影响它嘴上怎么说（status_line），不再掐长度。
         """
         now = time.time() if now is None else now
         v, a = self._va(gid, now)
@@ -355,26 +369,99 @@ class Persona:
             k = 1.10
         else:
             k = 1.0
-        return round(min(1.10, k * self.hunger_factor(gid, now)), 4)
+        return round(min(1.10, k * self.energy_factor(gid, now)), 4)
 
-    def hunger_factor(self, gid: str, now: float | None = None) -> float:
-        """饱腹对「话多话少 / 主不主动」的折减系数。1.0 = 不饿。
+    # ── 精力（和白饭分开的第二条轨）───────────────────────
+    def energy(self, gid: str, now: float | None = None) -> float:
+        """当前精力 0~1。读的时候按流逝时间折算衰减，和情绪坐标同一套做法。
 
-        0 碗不拦回复（那会变成「饭没了就不理人」，是最难查的故障），
-        只是让它话短一点、少主动一点——饿是语气，不是闸门。
+        为什么不放在 settle() 里按整周期扣：精力是连续的（一条消息 +0.02），
+        整周期取整会让「聊了半小时」和「一句话没说」算出一样的结果。
         """
-        if not self.cfg.get("persona.bowl_affects", True):
+        now = time.time() if now is None else now
+        st = self.g(gid, now)
+        if not self.cfg.get("energy.enabled", True):
             return 1.0
         try:
-            b, _desc = self.bowl_state(gid, now)
+            e = float(st.get("energy"))
+        except (TypeError, ValueError):
+            e = float(self.cfg.get("energy.start", 0.7))
+        at = float(st.get("energy_at") or now)
+        rate = float(self.cfg.get("energy.decay_per_hour", 0.15) or 0)
+        dt_h = max(0.0, now - at) / 3600.0
+        if rate > 0 and dt_h > 0:
+            e = max(0.0, e - rate * dt_h)
+        e = max(0.0, min(1.0, e))
+        # 只有真的变了才写脏标记：这个函数每条消息都会调，
+        # 每次都置 dirty 会让 save() 每 20 秒都在写盘。
+        if abs(e - float(st.get("energy") or 0)) > 1e-6:
+            self.dirty = True
+        st["energy"] = e
+        st["energy_at"] = now
+        return e
+
+    def note_activity(self, gid: str, n: int = 1, now: float | None = None) -> float:
+        """群里有真人说话 → 回一点精力。这是「聊天多的群不该一直蔫」的落点。"""
+        now = time.time() if now is None else now
+        if not self.cfg.get("energy.enabled", True):
+            return 1.0
+        e = self.energy(gid, now)
+        gain = float(self.cfg.get("energy.per_msg", 0.02) or 0) * max(1, int(n))
+        st = self.g(gid, now)
+        st["energy"] = max(0.0, min(1.0, e + gain))
+        st["energy_at"] = now
+        self.dirty = True
+        return st["energy"]
+
+    def spend_energy(self, gid: str, now: float | None = None) -> float:
+        """说一句扣精力。扣到 0 也不拦回复，只是话更短、更不主动。"""
+        now = time.time() if now is None else now
+        if not self.cfg.get("energy.enabled", True):
+            return 1.0
+        e = self.energy(gid, now)
+        cost = float(self.cfg.get("energy.per_reply", 0.08) or 0)
+        st = self.g(gid, now)
+        st["energy"] = max(0.0, e - cost)
+        st["energy_at"] = now
+        self.dirty = True
+        return st["energy"]
+
+    def energy_factor(self, gid: str, now: float | None = None) -> float:
+        """精力对「话多话少 / 主不主动」的折减系数。1.0 = 精神，0.45 = 累瘫。
+
+        分段而不是线性一道到底：0.25 以下才明显压，是因为「中等精力」的
+        表现本来就该和「精神」差不多——只在两端有差别，才像个状态而不是旋钮。
+        """
+        if not self.cfg.get("energy.enabled", True):
+            return 1.0
+        try:
+            e = self.energy(gid, now)
         except Exception:
             return 1.0
-        weak = float(self.cfg.get("persona.weak_below", 3) or 0)
-        if b <= 0:
-            return 0.35
-        if b < weak:
-            return 0.7
-        return 1.0
+        low = float(self.cfg.get("energy.low", 0.25) or 0)
+        high = float(self.cfg.get("energy.high", 0.60) or 0)
+        if e <= 0:
+            return 0.45
+        if e < low:
+            return round(0.45 + (e / low) * 0.45, 4)      # 0~0.25 → 0.45~0.90
+        if e < high:
+            span = max(1e-6, high - low)
+            return round(0.90 + ((e - low) / span) * 0.20, 4)   # 0.25~0.6 → 0.90~1.10
+        return 1.10
+
+    def energy_desc(self, gid: str, now: float | None = None) -> str:
+        """给提示词看的一句人话。模型看「精力 63%」没感觉，看「还算有劲」才演得出来。"""
+        e = self.energy(gid, now)
+        low = float(self.cfg.get("energy.low", 0.25) or 0)
+        high = float(self.cfg.get("energy.high", 0.60) or 0)
+        if e <= 0.05:
+            return "累得不想开口"
+        if e < low:
+            return "有点没劲，懒得说长句"
+        if e < high:
+            return "还算有劲"
+        return "精神头很足"
+
 
     def note_at(self, gid: str, now: float | None = None) -> int:
         """记一次「被 @ / 被使唤」，返回最近 10 分钟内的次数。
@@ -432,6 +519,35 @@ class Persona:
         st["chatter_count"] = int(st.get("chatter_count") or 0) + 1
         self.dirty = True
 
+    # ── 会话窗口回复的限流（和 chatter 各算各的）──────────
+    def follow_allowed(self, gid: str, now: float | None = None) -> tuple[bool, str]:
+        """窗口内回复能不能发。
+
+        为什么不复用 chatter_allowed：那边有 10 分钟最小间隔，是给「群里没人
+        叫它、它自己想插一句」用的。窗口内是接着聊，10 分钟间隔等于上来就掐断
+        对话——一个功能做了却不生效，比没做更糟。这里只留每小时一个总闸。
+        """
+        now = time.time() if now is None else now
+        st = self.g(gid, now)
+        cap = int(self.cfg.get("follow.max_per_hour", 12) or 0)
+        hour = int(now // 3600)
+        if st.get("follow_hour") != hour:
+            st["follow_hour"] = hour
+            st["follow_count"] = 0
+        if cap > 0 and int(st.get("follow_count") or 0) >= cap:
+            return False, f"这一小时跟着聊了 {cap} 次"
+        return True, ""
+
+    def note_follow(self, gid: str, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        st = self.g(gid, now)
+        hour = int(now // 3600)
+        if st.get("follow_hour") != hour:
+            st["follow_hour"] = hour
+            st["follow_count"] = 0
+        st["follow_count"] = int(st.get("follow_count") or 0) + 1
+        self.dirty = True
+
     # ── 短期上下文（只有内存，重启就忘，这没问题）──────────
     def push_ctx(self, gid: str, nick: str, text: str,
                  now: float | None = None, src: str = "human") -> None:
@@ -446,11 +562,16 @@ class Persona:
         dq.append((now, nick or "某人", text[:300], src))
 
     def context_text(self, gid: str, n: int | None = None,
-                     exclude_last: bool = False) -> str:
+                     exclude_last: bool = False,
+                     skip_ts: set | None = None) -> str:
         """最近 n 条群聊，拼成提示词里的一段。
 
         exclude_last 用于「正在回应的就是最后一条」的场合：不排掉的话，
         【刚才群里在聊】和「他刚说」会出现同一句话，模型会当成两个人各说了一遍。
+
+        skip_ts 是「连发合并」用的：一轮合并了三条消息，这三条都已经在
+        「他刚说」里逐行列出，上下文里再各出现一次，模型会以为讲了六遍。
+        按时间戳精确剔除，不用「排掉最后 N 条」——那 N 条之间可能插了别人的话。
         """
         dq = self.ctx.get(str(gid))
         if not dq:
@@ -459,6 +580,8 @@ class Persona:
         rows = list(dq)[-max(1, n):]
         if exclude_last and rows:
             rows = rows[:-1]
+        if skip_ts:
+            rows = [r for r in rows if r[0] not in skip_ts]
         out = []
         for ts, nick, text, src in rows:
             hhmm = datetime.fromtimestamp(ts, TZ).strftime("%H:%M")
@@ -468,12 +591,18 @@ class Persona:
 
     # ── 状态小结（给 #状态 用）────────────────────────────
     def status_line(self, gid: str, now: float | None = None) -> str:
-        """喂给提示词的一行状态。口语化，模型才好顺着它的语气说话。"""
+        """喂给提示词的一行状态。口语化，模型才好顺着它的语气说话。
+
+        1.4.0 起「精力」和「白饭」分开写：精力决定它说不说得动（行为），
+        白饭只决定它想不想吃饭（玩法）。原来只有白饭，于是没人喂就永久
+        「饿得说不出话」，而实际上群里聊得正欢——状态和行为自相矛盾。
+        """
         now = time.time() if now is None else now
-        b, desc = self.bowl_state(gid, now)
+        b, bdesc = self.bowl_state(gid, now)
         m, why = self.mood(gid, now)
-        cap = self.cfg.get("persona.bowl_max", 20)
-        s = f"白饭 {b:g} 碗（上限 {cap}，{desc}），心情：{m}"
+        e = self.energy(gid, now)
+        edesc = self.energy_desc(gid, now)
+        s = f"精力 {e * 100:.0f}%（{edesc}），白饭 {b:g} 碗（{bdesc}），心情：{m}"
         if why:
             s += f"（{why}）"
         return s
@@ -488,7 +617,9 @@ class Persona:
         反而容易在回复里把数字念出来。这个给人看，所以带上。
         """
         now = time.time() if now is None else now
-        b, desc = self.bowl_state(gid, now)
+        b, bdesc = self.bowl_state(gid, now)
         cap = self.cfg.get("persona.bowl_max", 20)
-        return (f"白饭 {b:g} 碗（上限 {cap}，{desc}）"
+        e = self.energy(gid, now)
+        return (f"精力 {e * 100:.0f}%（{self.energy_desc(gid, now)}）"
+                f"｜白饭 {b:g} 碗（上限 {cap}，{bdesc}）"
                 f"｜心情：{self.mood_detail(gid, now)}")
