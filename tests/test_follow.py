@@ -192,14 +192,48 @@ for k in range(1, 5):                      # 每 40 秒说一句，一共 160 �
 ok("聊了 160 秒还没散（盯着人不盯表）", alive)
 ok("已经是第 160 秒", bot._conv_get(GID, base + 160) is not None)
 
-print("\n══ 6. 主人物不说话、别人一直说：照样散场 ══")
+print("\n══ 6. 主人物沉默、别人接着说：换人，不散场 ══")
 reset()
 base = time.time()
 bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
                     last_lead=base)
-bot._conv_join_member(GID, U2, base + 50, "人23")   # 不是主人物，不给窗口续命
+bot._conv_join_member(GID, U2, base + 50, "人23")   # 不是主人物，但还在说
 ok("50 秒时还在", bot._conv_get(GID, base + 50) is not None)
-ok("61 秒时关了（U2 说话不算数）", bot._conv_get(GID, base + 61) is None)
+w = bot._conv_get(GID, base + 61)
+ok("61 秒时没散（有人接上话头）", w is not None)
+ok("主人物换成 U2", w and w.get("lead") == U2, str(w and w.get("lead")))
+ok("计时跟着 U2 的最后发言走",
+   w and abs(float(w["last_lead"]) - (base + 50)) < 0.01,
+   str(w and w.get("last_lead")))
+
+print("\n══ 6b. U2 连说十句、开窗那位一句不说 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
+                    last_lead=base)
+alive = True
+for k in range(1, 11):                    # 每 5 秒一句，一直说到第 50 秒
+    at = base + k * 5
+    if bot._conv_get(GID, at) is None:
+        alive = False
+        break
+    bot._conv_join_member(GID, U2, at, "人23")
+w = bot._conv_get(GID, base + 61)
+ok("十句说完窗口还活着", alive and w is not None)
+ok("U2 被认成主人物", w and w.get("lead") == U2, str(w and w.get("lead")))
+ok("U2 的话数记到 11", (w["members"].get(U2) or {}).get("n") == 11,
+   str((w["members"].get(U2) or {}).get("n")))
+ok("U2 也沉默 61 秒后才散场", bot._conv_get(GID, base + 50 + 61) is None)
+
+print("\n══ 6c. 主人物沉默超时后，谁开口谁接手（就地换，不等下一次） ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
+                    last_lead=base)
+bot._conv_join_member(GID, U2, base + 65, "人23")
+ok("U2 一开口就是主人物", bot.conv[GID].get("lead") == U2,
+   str(bot.conv[GID].get("lead")))
+ok("计时落到这次发言", abs(float(bot.conv[GID]["last_lead"]) - (base + 65)) < 0.01)
 
 print("\n══ 7. 兜底：一轮最长活多久 ══")
 reset()
@@ -234,6 +268,16 @@ ok("还是 U1", bot.conv[GID].get("lead") == U1)
 REPLIES["lead"] = "999999999"      # 不在名单里的号码
 bot._conv_lead(GID, bot.conv[GID], base + 6, force=True)
 ok("名单外的号码不采纳", bot.conv[GID].get("lead") == U1)
+
+print("\n══ 9b. 模型判出已经沉默的人：不采纳 ══")
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base - 100), U2: mem(U2, base, n=3)},
+                    lead=U2, last_lead=base)
+REPLIES["lead"] = U1           # 模型点了那个沉默 100 秒的（历史里他话最多）
+bot._conv_lead(GID, bot.conv[GID], base + 1, force=True)
+ok("还停在 U2（沉默的人当不了主人物）",
+   bot.conv[GID].get("lead") == U2, str(bot.conv[GID].get("lead")))
 
 print("\n══ 10. 插话关掉：别人一律让路（也不抽签） ══")
 reset()

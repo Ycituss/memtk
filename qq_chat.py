@@ -849,12 +849,14 @@ class Bot:
     def _conv_get(self, gid: str, now: float | None = None) -> dict | None:
         """取当前这一轮对话，顺手清理已经该散场的。
 
-        两条收尾条件，缺一不可：
-          · 主要逻辑人物 `lead_idle_s` 秒没吭声 → 这段其实散了。盯人不盯表：
-            固定 10 分钟的问题是话说完了它还赖着，反过来聊到一半 10 分钟一到
-            就哑了，两边都不像人。
-          · 整轮活了 `life_max_min` 分钟 → 兜底。防的是主人物被判错（比如一直
-            判成话最多的那个），窗口就永远关不掉了。
+        收尾的判断顺序很要紧，不能一上来就关：
+
+          1. 主人物 `lead_idle_s` 秒没吭声 → **先看有没有人接上话头**。
+             U2 连说十句、开窗那位一直不吭声，这就是换人不是散场——主人物
+             本来就是「谁在主导」的意思，主导权变了就该跟着变。只有整轮
+             没一个人还在说话，才算这段真的完了。
+          2. 整轮活了 `life_max_min` 分钟 → 兜底。防的是主人物被反复换人
+             导致窗口永远关不掉。
         """
         if not self.cfg.get("follow.enabled", True):
             return None
@@ -866,8 +868,21 @@ class Bot:
         idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
         lead_last = float(w.get("last_lead") or w.get("last") or 0)
         if idle > 0 and now - lead_last > idle:
-            self._conv_close(gid, f"主人物 {w.get('lead')} 有 {int(now - lead_last)} 秒没吭声")
-            return None
+            alt = self._conv_most_active(w, now, idle, exclude=str(w.get("lead") or ""))
+            if not alt:
+                self._conv_close(gid, f"主人物 {w.get('lead')} 有 "
+                                      f"{int(now - lead_last)} 秒没吭声，也没人接着说")
+                return None
+            old = w.get("lead")
+            w["lead"] = alt
+            w["last_lead"] = float((w.get("members") or {}).get(alt, {}).get("last") or now)
+            # 换人之后模型那套节流要作废，不然下一轮它可能又判回那个已经沉默的人
+            w["lead_key"] = None
+            print(f"  [follow] 主人物换人：{old} 沉默了 {int(now - lead_last)} 秒，"
+                  f"{alt} 在接着说")
+            if now - float(w["last_lead"]) > idle:
+                self._conv_close(gid, f"换了人也没人接着说")
+                return None
         cap = float(self.cfg.get("follow.life_max_min", 60) or 0) * 60
         if cap > 0 and now - float(w.get("started") or now) > cap:
             self._conv_close(gid, f"这一轮已经聊了 {int(cap / 60)} 分钟")
@@ -935,7 +950,39 @@ class Bot:
         # 主人物说话 = 这段对话还活着，超时计时从头开始。
         if qq == str(w.get("lead")):
             w["last_lead"] = now
+            return False
+        # 主人物已经沉默超时，而这位正在说话 → 主导权当场交给他。
+        # 不等 _conv_get 来判：那要等下一次消息进来，中间这段「谁在说话、
+        # 主人物却是个早就没声的人」会让模型判定和日志都对不上。
+        idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
+        if idle > 0 and now - float(w.get("last_lead") or 0) > idle:
+            print(f"  [follow] 主人物换人：{w.get('lead')} 沉默了 "
+                  f"{int(now - float(w.get('last_lead') or 0))} 秒，"
+                  f"{m.get('nick') or qq} 在接着说")
+            w["lead"] = qq
+            w["last_lead"] = now
+            w["lead_key"] = None
         return False
+
+    def _conv_most_active(self, w: dict, now: float, idle: float,
+                          exclude: str = "") -> str:
+        """还在说话的人里，说得最多的那个。没有就返回空串。
+
+        「还在说话」= idle 秒内开过口。这条线是硬性的：一个人沉默超过
+        lead_idle_s，就不该再被扶成主人物，否则窗口会用他的名字一直续着，
+        实际上他跟这段对话早没关系了。
+        """
+        best, best_key = "", None
+        for q, m in (w.get("members") or {}).items():
+            if q == str(exclude):
+                continue
+            last = float(m.get("last") or 0)
+            if idle > 0 and now - last > idle:
+                continue
+            k = (int(m.get("n") or 0), last)
+            if best_key is None or k > best_key:
+                best, best_key = q, k
+        return best
 
     def _conv_lead(self, gid: str, w: dict, now: float,
                    force: bool = False) -> None:
@@ -943,8 +990,10 @@ class Bot:
 
         为什么需要它：窗口里混着三四个人时，「谁 1 分钟没说话就关窗」得有个
         主语。用「最近说话最多的人」当兜底会偏向刷屏的那位，让模型看一眼对话
-        内容更准。判不出来、判出个不在名单里的号码，都保持原样——主人物判错
-        的后果是窗口提前关或者不关，两个都比「乱换人」轻。
+        内容更准。
+
+        只有「还在说话的人」能当主人物。判出个已经沉默很久的人（模型看到
+        历史里他话最多，就点了他），或者判出个不在名单里的号码，一律不采纳。
         """
         members = list(w.get("members") or {})
         if len(members) == 1:
@@ -954,6 +1003,12 @@ class Bot:
             return
         if len(members) < 2:
             return
+        idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
+        active = [q for q in members
+                  if idle <= 0 or now - float(
+                      (w["members"].get(q) or {}).get("last") or 0) <= idle]
+        if not active:
+            return          # 没人说话，交给 _conv_get 去关窗
         # 节流：只在「名单变了」或「又回了三条」时重判一次。每条都判等于
         # 每条回复多掏一次调用，而一轮对话里的人不会一句话换一个。
         key = (len(members), int(w.get("replied") or 0) // 3)
@@ -962,18 +1017,19 @@ class Bot:
         w["lead_key"] = key
         if not self.cfg.get("follow.lead_judge", True):
             # 关掉判定就用「最近开过口的那个人」，至少不会永远停在发起人身上。
-            latest = max(members, key=lambda q: float(
+            latest = max(active, key=lambda q: float(
                 (w["members"].get(q) or {}).get("last") or 0))
             if latest != str(w.get("lead")):
                 print(f"  [follow] 主人物换成 {latest}（最近开口的人）")
                 w["lead"] = latest
-                w["last_lead"] = now
+                w["last_lead"] = float(
+                    (w["members"].get(latest) or {}).get("last") or now)
             return
         try:
             ctx = self.persona.context_text(gid, 8) or "（还没聊起来）"
             names = "、".join(
                 f"{(w['members'].get(q) or {}).get('nick') or q}({q})"
-                for q in members)
+                for q in active)
             ans = M.chat([{"role": "user",
                            "content": CONV_LEAD.format(context=ctx, names=names)}],
                          self.llm_args, temperature=0.0, max_tokens=16)
@@ -981,7 +1037,7 @@ class Bot:
             print(f"  [follow] 主人物判定失败，保持原样：{type(e).__name__}: {e}")
             return
         for g in re.findall(r"\d{5,12}", ans or ""):
-            if g in members:
+            if g in active:
                 if g != str(w.get("lead")):
                     print(f"  [follow] 主人物换成 {g}")
                     w["lead"] = g
