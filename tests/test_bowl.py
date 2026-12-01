@@ -111,8 +111,13 @@ hi_avg = sum(bot.persona._snack_amount(26, 28, 3, 8) for _ in range(400)) / 400
 ok("空碗时平均吃得多", lo_avg > hi_avg + 1.0, f"{lo_avg:.2f} vs {hi_avg:.2f}")
 ok("空碗时平均 ≥ 6 碗", lo_avg >= 6.0, f"{lo_avg:.2f}")
 ok("快饱时平均 < 5 碗", hi_avg < 5.0, f"{hi_avg:.2f}")
-vals = {bot.persona._snack_amount(i, 28, 3, 8) for i in range(0, 28)}
-ok("整个区间都能抽到", vals == set(range(3, 9)), str(sorted(vals)))
+# 每个碗数只抽一次会漏掉尾巴：快饱时众数贴着 3，抽到 8 的概率本来就极低，
+# 断言写成「所有碗数各抽一次都得覆盖 3~8」会随机闪红。改成空碗附近多抽几次。
+vals = set()
+for i in range(6):
+    for _ in range(200):
+        vals.add(bot.persona._snack_amount(i, 28, 3, 8))
+ok("空碗附近整个区间都能抽到", vals == set(range(3, 9)), str(sorted(vals)))
 
 print("\n══ 6. 夜里不偷吃；到点的那顿重排到 10 点之后 ══")
 for hour in (1, 5, 9):
@@ -199,7 +204,7 @@ bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.maybe_snack()
 ok("20 分钟内不重复嘟囔", not SENT, str(SENT))
 
-print("\n══ 11. 台词池：30 条、抽哪条都不重样、句句看得出在偷嘴 ══")
+print("\n══ 11. 台词池：30 条、抽哪条都不重样、句句像人说的 ══")
 ok("池子至少十几条", len(Q.SNEAK_LINES) >= 15, f"{len(Q.SNEAK_LINES)} 条")
 ok("池子里没有重复句", len(set(Q.SNEAK_LINES)) == len(Q.SNEAK_LINES))
 bot._sneak_recent.clear()
@@ -215,6 +220,13 @@ dry = [x for x in Q.SNEAK_LINES if not any(a in x for a in Q.SNEAK_ANCHORS)]
 ok("每句都能让陌生人看出在吃东西", not dry, str(dry))
 long = [x for x in Q.SNEAK_LINES if len(x) > 20]
 ok("没有一句长得像小作文", not long, str(long))
+# 每条都写成「我偷吃了白饭」的完整声明就是 AI 味：句式齐、都在交代。真人
+# 被抓现行更多是半句、硬撑、边吃边说，所以要求有一定比例的括号动作句。
+acts = [x for x in Q.SNEAK_LINES if x.startswith("（")]
+ok("有一部分是边吃边说的括号动作", len(acts) >= 5, f"{len(acts)} 条")
+starts = [x for x in Q.SNEAK_LINES if x.startswith("我")]
+ok("不是每条都用「我」开头", len(starts) <= len(Q.SNEAK_LINES) // 3,
+   f"{len(starts)}/{len(Q.SNEAK_LINES)} 条")
 
 print("\n══ 12. 默认直发池子里的话，不走模型 ══")
 calls = []
