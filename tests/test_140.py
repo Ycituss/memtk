@@ -272,4 +272,70 @@ ok("已经是最新版：旧值原样保留", d3["reply"]["max_chars"] == 150
    and d3["persona"]["bowl_max"] == 20, str(d3["persona"]["bowl_max"]))
 ok("已经是最新版：不写盘（没留 .bak）", not os.path.exists(p3 + ".bak"))
 
+print("\n══ 12. 精力收支：聊得越热闹越有劲，冷下去才蔫 ══")
+# 旧数值是「收一句 +0.02、回一句 -0.08」，一比四。正常群就是「他一句我一句」，
+# 每轮净亏 0.06，加上每小时掉 0.15，无论多热闹都只会往下走；掉到 0 就锁死，
+# 因为从 0 起要真人连发四条而它一声不吭才回得来 —— 表现就是「一直在聊，
+# 精力一直 0%」。这里锁住「能回血」和「冷群会掉」两件事。
+from datetime import datetime as _dt
+from persona import TZ as _TZ
+
+P = bot.persona
+G2 = "751244359"
+
+
+def _at(y, m, d, h, mi=0):
+    return _dt(y, m, d, h, mi, tzinfo=_TZ).timestamp()
+
+
+def _set(e, ts):
+    st = P.g(G2, ts)
+    st["energy"] = e
+    st["energy_at"] = ts
+
+
+t = _at(2026, 12, 1, 14)                        # 白天，不受夜间回血影响
+_set(0.0, t)
+for _ in range(20):                             # 一呼一应 20 轮
+    P.note_activity(G2, 1, t)
+    P.spend_energy(G2, t)
+ok("一比一聊 20 轮，从 0 爬到 0.4 左右", 0.30 < P.energy(G2, t) < 0.50,
+   f"{P.energy(G2, t):.2f}")
+
+_set(0.0, t)
+for _ in range(10):                             # 真人 3 句、它回 1 句
+    for _ in range(3):
+        P.note_activity(G2, 1, t)
+    P.spend_energy(G2, t)
+ok("正常群（3:1）很快回满", P.energy(G2, t) > 0.85, f"{P.energy(G2, t):.2f}")
+
+_set(0.8, t)
+ok("冷群白天每小时掉 0.08", abs(P.energy(G2, t + 3600) - 0.72) < 1e-6,
+   f"{P.energy(G2, t + 3600):.2f}")
+
+n1 = _at(2026, 12, 2, 1)                        # 夜里 1 点，睡着的时段
+_set(0.2, n1)
+ok("夜里按小时回血", abs(P.energy(G2, n1 + 4 * 3600) - 0.40) < 1e-6,
+   f"{P.energy(G2, n1 + 4 * 3600):.2f}")
+_set(0.9, n1)
+ok("夜里回血到 1.0 封顶，不越界", P.energy(G2, n1 + 4 * 3600) == 1.0,
+   f"{P.energy(G2, n1 + 4 * 3600):.2f}")
+
+n2 = _at(2026, 12, 1, 23)                       # 23 点还是白天，照掉
+_set(0.5, n2)
+ok("23 点仍按白天算（掉，不回）", P.energy(G2, n2 + 3600) < 0.5,
+   f"{P.energy(G2, n2 + 3600):.2f}")
+
+_set(1.0, t)
+ok("满格时折减系数最高 1.10", P.energy_factor(G2, t) == 1.10, str(P.energy_factor(G2, t)))
+_set(0.0, t)
+ok("归零时折减到 0.45（还是能说话，只是短）",
+   P.energy_factor(G2, t) == 0.45, str(P.energy_factor(G2, t)))
+
+_set(0.9, t)
+st = P.g(G2, t)
+st["energy_at"] = 0.0                           # energy_at 是脏数据
+v = P.energy(G2, t)
+ok("energy_at 是 0 时按「刚初始化」处理，不崩也不卡", 0.0 <= v <= 1.0, str(v))
+
 print("\n完成")

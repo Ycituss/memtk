@@ -565,8 +565,12 @@ class Persona:
     def energy(self, gid: str, now: float | None = None) -> float:
         """当前精力 0~1。读的时候按流逝时间折算衰减，和情绪坐标同一套做法。
 
-        为什么不放在 settle() 里按整周期扣：精力是连续的（一条消息 +0.02），
+        为什么不放在 settle() 里按整周期扣：精力是连续的（一条消息 +0.05），
         整周期取整会让「聊了半小时」和「一句话没说」算出一样的结果。
+
+        为什么要一小时一小时推进、而不是一次乘出总衰减：白天是往下掉，夜里
+        是慢慢回血（睡着的那段本来就该缓过来）。不按钟点分段的话，一夜过去
+        照样扣 1.2、早上一起床就是 0 —— 那又回到「怎么聊都提不起劲」。
         """
         now = time.time() if now is None else now
         st = self.g(gid, now)
@@ -577,10 +581,22 @@ class Persona:
         except (TypeError, ValueError):
             e = float(self.cfg.get("energy.start", 0.7))
         at = float(st.get("energy_at") or now)
-        rate = float(self.cfg.get("energy.decay_per_hour", 0.15) or 0)
-        dt_h = max(0.0, now - at) / 3600.0
-        if rate > 0 and dt_h > 0:
-            e = max(0.0, e - rate * dt_h)
+        day = float(self.cfg.get("energy.decay_per_hour", 0.08) or 0)
+        night = float(self.cfg.get("energy.night_gain_per_hour", 0.05) or 0)
+        if now > at:
+            t = at
+            # 最多推一周：再长的空档两端早就撞到 0 / 1 了，继续算没有意义，
+            # 顺带防住 energy_at 是脏数据（比如 0）时在这里空转。
+            for _ in range(24 * 7):
+                if t >= now:
+                    break
+                step = min(3600.0, now - t)
+                h = step / 3600.0
+                if night > 0 and self._in_night(t):
+                    e = min(1.0, e + night * h)
+                elif day > 0:
+                    e = max(0.0, e - day * h)
+                t += step
         e = max(0.0, min(1.0, e))
         # 只有真的变了才写脏标记：这个函数每条消息都会调，
         # 每次都置 dirty 会让 save() 每 20 秒都在写盘。

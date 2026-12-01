@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 15
+CONFIG_VERSION = 16
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -129,12 +129,20 @@ DEFAULTS = {
     # 纯玩法的事，会让行为参数永久踩地板——状态文件里碗是 0，它就一直话短、
     # 不主动，看着像坏了。精力只跟「这个群到底有没有人在聊」有关：聊天多的群
     # 精力自然满，冷群自然蔫。玩法的归玩法，状态的归状态。
+    #
+    # 数值怎么配的（踩过坑）：旧版是「人话 +0.02、回一句 -0.08」，一比四。
+    # 一个正常群就是「他一句、我一句」，每轮净亏 0.06，加上每小时掉 0.15，
+    # 无论多热闹都只会往下走，掉到 0 就锁死——因为从 0 起，除非真人连发四条
+    # 而它一声不吭，否则永远回不去。表现就是「明明在聊，精力一直 0%」。
+    # 现在改成「回一句比收一句便宜一点」：一比一聊的时候小幅回血，真人比它
+    # 说得多（正常群都这样）才明显涨；冷下去照旧往下掉。
     "energy": {
         "enabled": True,
         "start": 0.7,          # 首次见到这个群时的精力
-        "per_msg": 0.02,       # 每条真人消息恢复多少（活跃群一小时 30 条 = +0.6）
-        "per_reply": 0.08,     # 自己说一句消耗多少
-        "decay_per_hour": 0.15,  # 没人说话时每小时自然下降
+        "per_msg": 0.05,       # 每条真人消息恢复多少
+        "per_reply": 0.03,     # 自己说一句消耗多少（必须小于 per_msg×回复比）
+        "decay_per_hour": 0.08,  # 白天没人说话时每小时往下掉多少
+        "night_gain_per_hour": 0.05,   # 夜里（night_from~night_to）每小时回多少
         "low": 0.25,           # 低于这个算「累」
         "high": 0.60,          # 高于这个算「精神」
     },
@@ -286,7 +294,7 @@ DEFAULTS = {
 #
 # 只改「当前值仍然等于旧默认值」的项：用户手动调过的不动，那是他的选择。
 # 布尔项不在此列——它们不存在「旧值恰好等于旧默认」的歧义。
-_UPGRADE_ON = 15
+_UPGRADE_ON = 16
 _UPGRADE_DEFAULTS = (
     ("reply.max_chars", 150, 50),      # 真人发言中位数 7 字，150 是「长文」量级
     ("reply.max_tokens", 800, 200),    # 上限留太多，模型一定会铺垫
@@ -304,6 +312,11 @@ _UPGRADE_DEFAULTS = (
     ("persona.snack_talk_chance", 0.5, 0.3),
     ("persona.feed_command", 5, 10),
     ("persona.feed_text", 1, 3),
+    # 1.5.9 精力收支重配：旧版「收一句 +0.02、回一句 -0.08」是一比四，
+    # 正常群「他一句我一句」每轮净亏 0.06，掉到 0 就再也起不来。
+    ("energy.per_msg", 0.02, 0.05),
+    ("energy.per_reply", 0.08, 0.03),
+    ("energy.decay_per_hour", 0.15, 0.08),
 )
 
 
@@ -377,6 +390,7 @@ NUM_RULES = {
     "energy.per_msg": (float, 0.0, 1.0, "每条消息恢复的精力"),
     "energy.per_reply": (float, 0.0, 2.0, "每句话消耗的精力"),
     "energy.decay_per_hour": (float, 0.0, 5.0, "精力每小时自然下降"),
+    "energy.night_gain_per_hour": (float, 0.0, 5.0, "夜里每小时恢复的精力"),
     "energy.low": (float, 0.0, 1.0, "精力「累」的阈值"),
     "energy.high": (float, 0.0, 1.0, "精力「精神」的阈值"),
     "merge.quiet_s": (float, 0.0, 30.0, "连发合并的静默秒数"),
