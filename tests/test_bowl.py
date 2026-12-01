@@ -183,7 +183,7 @@ bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.maybe_snack()
 ok("20 分钟内不重复嘟囔", not SENT, str(SENT))
 
-print("\n══ 11. 台词池：25 条、抽哪条都不重样 ══")
+print("\n══ 11. 台词池：30 条、抽哪条都不重样、句句看得出在偷嘴 ══")
 ok("池子至少十几条", len(Q.SNEAK_LINES) >= 15, f"{len(Q.SNEAK_LINES)} 条")
 ok("池子里没有重复句", len(set(Q.SNEAK_LINES)) == len(Q.SNEAK_LINES))
 bot._sneak_recent.clear()
@@ -193,6 +193,12 @@ ok("任何一句和之后 6 句都不撞",
    all(picked[i] not in picked[i + 1:i + 7] for i in range(len(picked))))
 ok("抽出来的都在池子里", all(x in Q.SNEAK_LINES for x in picked))
 ok("没有一句报碗数", all(not any(c.isdigit() for c in x) for x in picked))
+# 每句都得自带饭/碗/锅/嘴这类看得见的东西，不然不知道白饭玩法的人只看到
+# 群里突然冒一句没头没脑的心虚话，看不出他在偷嘴。
+dry = [x for x in Q.SNEAK_LINES if not any(a in x for a in Q.SNEAK_ANCHORS)]
+ok("每句都能让陌生人看出在吃东西", not dry, str(dry))
+long = [x for x in Q.SNEAK_LINES if len(x) > 20]
+ok("没有一句长得像小作文", not long, str(long))
 
 print("\n══ 12. 默认直发池子里的话，不走模型 ══")
 calls = []
