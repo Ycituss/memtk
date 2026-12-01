@@ -905,7 +905,8 @@ class Bot:
             self._conv_open(gid, qq, counted=True, nick=p["nick"])
 
     # ── 会话窗口：一轮对话一个窗口，可以是多人的 ──────────
-    def _conv_get(self, gid: str, now: float | None = None) -> dict | None:
+    def _conv_get(self, gid: str, now: float | None = None,
+                  speaker: str | None = None) -> dict | None:
         """取当前这一轮对话，顺手清理已经该散场的。
 
         收尾的判断顺序很要紧，不能一上来就关：
@@ -916,6 +917,11 @@ class Bot:
              没一个人还在说话，才算这段真的完了。
           2. 整轮活了 `life_max_min` 分钟 → 兜底。防的是主人物被反复换人
              导致窗口永远关不掉。
+
+        `speaker` 是「现在正要说话的那个人」。必须在判超时**之前**把他记成
+        刚开过口：last_lead / 成员 last 是判断窗口死活的唯一依据，晚一步就会
+        把「他这条消息刚进来」看成一屋子人都不吭声，窗口当场关掉重开。日志上
+        的表现是同一个人聊着聊着被切成第 2 轮、第 3 轮，成员和 replied 全清零。
         """
         if not self.cfg.get("follow.enabled", True):
             return None
@@ -924,6 +930,12 @@ class Bot:
         w = self.conv.get(gid)
         if not w:
             return None
+        if speaker:
+            sp = str(speaker)
+            if sp in (w.get("members") or {}):
+                w["members"][sp]["last"] = now
+            if str(w.get("lead") or "") == sp:
+                w["last_lead"] = now
         idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
         lead_last = float(w.get("last_lead") or w.get("last") or 0)
         if idle > 0 and now - lead_last > idle:
@@ -974,7 +986,7 @@ class Bot:
             return
         now = time.time() if now is None else now
         gid, qq = str(gid), str(qq)
-        w = self._conv_get(gid, now)
+        w = self._conv_get(gid, now, speaker=qq)
         if w is None:
             self._conv_round[gid] = int(self._conv_round.get(gid) or 0) + 1
             w = {"round": self._conv_round[gid], "opened_by": qq, "lead": qq,
@@ -1115,7 +1127,7 @@ class Bot:
 
     def _conv_member(self, gid: str, qq: str, now: float | None = None) -> bool:
         """这个人是不是当前这一轮的成员。顺带做过期清理。"""
-        w = self._conv_get(gid, now)
+        w = self._conv_get(gid, now, speaker=qq)
         return bool(w) and str(qq) in (w.get("members") or {})
 
     def _judge_join(self, gid: str, qq: str, nick: str, text: str,

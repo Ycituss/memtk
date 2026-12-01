@@ -235,6 +235,40 @@ ok("U2 一开口就是主人物", bot.conv[GID].get("lead") == U2,
    str(bot.conv[GID].get("lead")))
 ok("计时落到这次发言", abs(float(bot.conv[GID]["last_lead"]) - (base + 65)) < 0.01)
 
+print("\n══ 6d. 同一个人隔一两分钟接着说：还是同一轮，不关窗重开 ══")
+# 真实日志挖出来的坑：本人 @ 完一句，过三分钟再 @ 一句，会被判成「主人物
+# 沉默 179 秒」把窗口关掉重开——新窗口 replied 清零、成员清空，观感上同一段
+# 话被切成第 2 轮第 3 轮。判断窗口死活的依据里，必须先记上他这条消息。
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.conv[GID]["marker"] = "keep"
+bot._conv_open(GID, U1, now=base + 179, nick="人12")
+w = bot.conv.get(GID) or {}
+ok("本人隔 179 秒再说话，窗口没被关掉", w.get("marker") == "keep")
+ok("主人物还是同一个人", w.get("lead") == U1, str(w.get("lead")))
+ok("计时跟着这次发言走", abs(float(w.get("last_lead") or 0) - (base + 179)) < 0.01,
+   str(w.get("last_lead")))
+
+# 窗口里的另一个人隔 200 秒接一句：该换人接着聊，同样不该新开一轮
+reset()
+bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
+                    last_lead=base)
+bot.conv[GID]["marker"] = "keep"
+bot._conv_open(GID, U2, now=base + 200, nick="人23")
+w = bot.conv.get(GID) or {}
+ok("成员隔 200 秒接话，窗口还在", w.get("marker") == "keep")
+ok("主导权交给说话的人", w.get("lead") == U2, str(w.get("lead")))
+
+print("\n══ 6e. 窗口外的人隔很久 @：那是另一段，照旧开新窗 ══")
+reset()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.conv[GID]["marker"] = "keep"
+bot._conv_open(GID, U2, now=base + 200, nick="人23")
+w = bot.conv.get(GID) or {}
+ok("窗口外的人 @ 进来开新一轮", w.get("marker") != "keep")
+ok("新窗口的主人物是他", w.get("lead") == U2, str(w.get("lead")))
+
 print("\n══ 7. 兜底：一轮最长活多久 ══")
 reset()
 base = time.time()
