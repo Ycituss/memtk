@@ -191,6 +191,17 @@ class Persona:
             return frm <= h < to
         return h >= frm or h < to            # 跨零点
 
+    def _day_start(self, ts: float) -> float:
+        """ts 所在这一天的白天开始时刻（night_to 点，默认今早 10:00）。"""
+        to = int(self.cfg.get("persona.night_to", 10) or 0)
+        d = datetime.fromtimestamp(ts, TZ)
+        return d.replace(hour=to, minute=0, second=0, microsecond=0).timestamp()
+
+    def _day_break(self, ts: float) -> float:
+        """下一个白天开始时刻：夜里算今早 10:00，过了就是明早 10:00。"""
+        start = self._day_start(ts)
+        return start if start > ts else start + 86400
+
     def _cycle_hours(self, ts: float) -> float:
         """这一刻的自然消耗周期：白天 decay_hours，夜里 night_decay_hours。
 
@@ -251,6 +262,10 @@ class Persona:
           · 距上次被投喂 / 上次自己偷吃，已经过了随机间隔（默认 40–120 分钟）
           · 不在夜里 —— 半夜连偷吃都不许，早上再说
 
+        夜里到点的那一顿不会冻着等到 10 点整：一到 10 点闸门打开，冻着的计时
+        立刻满足，它就当场扑上来，跟定了闹钟一样。所以夜里到期时直接重排到
+        「10 点 + 新的随机间隔」，早上这顿和白天任何一顿一样，是等出来的。
+
         间隔和分量都随机是刻意的：定时定量会让「讨饭」变成可预测的表演，
         随机一点才像活物自己摸去厨房。间隔到了但饭已经够吃，就把计时清零，
         等它真掉下来再重新开始，不提前守着一个表。
@@ -268,9 +283,24 @@ class Persona:
         if bowl >= below:
             st["snack_at"] = 0.0             # 不饿就别惦记，等真掉下来再计时
             return 0.0
-        if self._in_night(now):
-            return 0.0                       # 夜里不偷吃，也不推进计时
         nxt = float(st.get("snack_at") or 0)
+        if self._in_night(now):
+            # 夜里不许吃。但欠着的这一顿不能留到早上：昨晚排的计时一到点就被
+            # 冻住，10 点整闸门一开它当场扑上来，像定了闹钟——用户报的就是
+            # 这个。所以夜里到期时把计时重排成「白天开始 + 新的随机间隔」，
+            # 让早上这顿跟白天任何一顿一样，是等出来的。
+            if nxt > 0 and now >= nxt:
+                st["snack_at"] = self._day_break(now) + self._snack_gap()
+                self.dirty = True
+                print(f"  [bowl] 夜里到点不许吃，重排到 "
+                      f"{int((st['snack_at'] - now) / 60)} 分钟后（10 点后）")
+            return 0.0
+        if nxt > 0 and now >= nxt and nxt < self._day_start(now):
+            # 停机跨夜：早上起来发现计时早过了（可能是昨晚排的、也可能是老
+            # 版本冻着的），同样不能一睁眼就吃，重新随机等一段。
+            st["snack_at"] = now + self._snack_gap()
+            self.dirty = True
+            return 0.0
         if nxt <= 0:
             st["snack_at"] = now + self._snack_gap()
             self.dirty = True
@@ -794,7 +824,10 @@ class Persona:
         elif nxt <= 0:
             s += "｜偷吃：饿着，等着排表"
         elif self._in_night(now):
-            s += "｜偷吃：夜里，不吃"
+            # 夜里的计时是排给「10 点之后」的，直接显示绝对值没意义，
+            # 换成「10 点后再等多久」，跟白天那句读法一致。
+            left = max(0, int((nxt - self._day_break(now)) / 60)) if nxt > 0 else 0
+            s += f"｜偷吃：夜里不吃，10 点后再等 {left} 分钟"
         else:
             s += f"｜偷吃：{max(0, int((nxt - now) / 60))} 分钟后"
         return s

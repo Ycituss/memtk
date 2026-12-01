@@ -114,17 +114,33 @@ ok("快饱时平均 < 5 碗", hi_avg < 5.0, f"{hi_avg:.2f}")
 vals = {bot.persona._snack_amount(i, 28, 3, 8) for i in range(0, 28)}
 ok("整个区间都能抽到", vals == set(range(3, 9)), str(sorted(vals)))
 
-print("\n══ 6. 夜里不偷吃（0-10 点） ══")
+print("\n══ 6. 夜里不偷吃；到点的那顿重排到 10 点之后 ══")
 for hour in (1, 5, 9):
     now = at(hour)
     g = st(5, settled=now, snack_at=now - 1)
     bot.persona.settle(GID, now)
     ok(f"{hour} 点不加饭", g["bowl"] == 5, f'{g["bowl"]:g} 碗')
-    ok(f"{hour} 点也不推进计时", g["snack_at"] == now - 1, str(g["snack_at"]))
+    # 昨天排的那顿到点了也不许冻着等闸门——否则 10 点一开就当场扑上来
+    gap = (g["snack_at"] - at(10)) / 60
+    ok(f"{hour} 点到点后重排到 10 点之后", g["snack_at"] > at(10), str(g["snack_at"]))
+    ok(f"{hour} 点排的是 10 点 + 随机 40~120 分钟",
+       40 <= gap <= 120, f"{gap:.0f} 分钟")
 now = at(10)
 g = st(5, settled=now, snack_at=now - 1)
 bot.persona.settle(GID, now)
-ok("10 点一到就吃了", g["bowl"] > 5, f'{g["bowl"]:g} 碗')
+ok("10 点整不再当场吃", g["bowl"] == 5, f'{g["bowl"]:g} 碗')
+ok("10 点整重新排表", 40 <= (g["snack_at"] - now) / 60 <= 120,
+   f'{(g["snack_at"] - now) / 60:.0f} 分钟后')
+g = st(5, settled=now, snack_at=now + 600)
+bot.persona.settle(GID, now + 601)
+ok("排到 10 点后的那一刻，照常吃", g["bowl"] > 5, f'{g["bowl"]:g} 碗')
+ok("吃完再排下一顿", g["snack_at"] > now + 601, str(g["snack_at"]))
+# 停机跨夜：下午才开机，发现计时早过了，也不能一睁眼就吃
+g = st(5, settled=at(10), snack_at=at(1))
+bot.persona.settle(GID, at(11))
+ok("停机跨夜不在 11 点当场吃", g["bowl"] == 5, f'{g["bowl"]:g} 碗')
+ok("停机跨夜也重新排表", 40 <= (g["snack_at"] - at(11)) / 60 <= 120,
+   f'{(g["snack_at"] - at(11)) / 60:.0f} 分钟后')
 
 print("\n══ 7. 白天 3 小时掉一碗，夜里 5 小时掉一碗 ══")
 g = st(16, settled=at(12), snack_at=0)
