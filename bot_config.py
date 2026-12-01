@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 14
+CONFIG_VERSION = 15
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -86,7 +86,7 @@ DEFAULTS = {
     # 角色状态：白饭（token 的实体化）、情绪、主动发言
     "persona": {
         "bowl_start": 10,    # 首次见到这个群时给几碗
-        "bowl_max": 20,      # 上限，投喂不会无限涨
+        "bowl_max": 40,      # 上限，投喂不会无限涨
         "weak_below": 3,     # 低于这个数就蔫了（不再真正拦回复，只影响语气）
         "decay_hours": 3,    # 每几小时自然掉一碗。0 = 关闭自然消耗
         # 夜里（night_from~night_to，默认 0-10 点）掉得慢：这段没人说话，
@@ -94,22 +94,26 @@ DEFAULTS = {
         "night_decay_hours": 5,
         "night_from": 0,
         "night_to": 10,
-        # 白饭自愈：饿着又没人喂的时候，隔 1~3 小时自己扒拉两口（1~3 碗）。
-        # 只补到 snack_cap（默认等于 snack_below，即「不饿就收手」），不会吃满，
-        # 投喂仍然是唯一能把它喂到上限的途径。夜里不偷吃。
+        # 白饭自愈：饿着又没人喂的时候，隔 40 分钟~2 小时自己扒拉几口（3~8 碗）。
+        # 只补到 snack_cap（28 碗）就收手，剩下的 12 碗只能靠人喂——投喂才
+        # 是把它喂到上限（40）的唯一途径，自愈只负责「别让它饿死」。
+        # 分量带偏置：碗越少越容易偷到多的（见 persona._snack_amount）。
         "snack_enabled": True,
-        "snack_below": 10,        # 低于这么多碗才开始自己找吃的
-        "snack_gap_min": 60,      # 两次偷吃的最小间隔（分钟）
-        "snack_gap_max": 180,     # 最大间隔（分钟），实际在这之间随机
-        "snack_amount_min": 1,    # 一次偷吃几碗（随机区间）
-        "snack_amount_max": 3,
-        "snack_cap": 10,          # 偷吃最多补到几碗，0 = 用 bowl_max
+        "snack_below": 28,        # 低于这么多碗才开始自己找吃的
+        "snack_gap_min": 40,      # 两次偷吃的最小间隔（分钟）
+        "snack_gap_max": 120,     # 最大间隔（分钟），实际在这之间随机
+        "snack_amount_min": 3,    # 一次偷吃几碗（随机区间）
+        "snack_amount_max": 8,
+        "snack_cap": 28,          # 偷吃最多补到几碗，0 = 用 bowl_max
         # 偷吃被撞见时的「小声嘟囔」：概率开口，且同一个群 20 分钟内最多一次。
-        "snack_talk_chance": 0.5,
+        # 默认从本地文案池随机抽一条直发（20 多条，会避开最近用过的），
+        # 不走模型——走模型十有八九每次都吐同一句，看过三次就没意思了。
+        "snack_talk_chance": 0.3,
         "snack_talk_gap_min": 20,
+        "snack_talk_llm": False,  # true = 让模型临场编一句（更活，但可能重复）
         "per_reply": 1,      # 每说一句扣几碗
-        "feed_command": 5,   # #投喂 加几碗
-        "feed_text": 1,      # 聊天里顺口提到投喂，加几碗
+        "feed_command": 10,  # #投喂 加几碗
+        "feed_text": 3,      # 聊天里顺口提到投喂，加几碗
         "feed_gap_s": 60,    # 同一人投喂的最小间隔秒，防连点刷饭
         # 情绪坐标（valence/arousal）回归静息点的半衰期。45 分钟意味着
         # 「被夸一下」大概一节课就淡掉，不会一整天都雀跃。0 = 不回归。
@@ -278,11 +282,24 @@ DEFAULTS = {
 #
 # 只改「当前值仍然等于旧默认值」的项：用户手动调过的不动，那是他的选择。
 # 布尔项不在此列——它们不存在「旧值恰好等于旧默认」的歧义。
-_UPGRADE_ON = 11
+_UPGRADE_ON = 15
 _UPGRADE_DEFAULTS = (
     ("reply.max_chars", 150, 50),      # 真人发言中位数 7 字，150 是「长文」量级
     ("reply.max_tokens", 800, 200),    # 上限留太多，模型一定会铺垫
     ("reply.temperature", 0.7, 0.9),   # 0.7 容易滑进「标准答案腔」
+    # 1.5.1 白饭数值整体放大：上限 20 → 40，投喂 5/1 → 10/3 碗，
+    # 偷吃从「1~3 碗补到 10」改成「3~8 碗补到 28」。旧值一律按「还是默认」
+    # 处理，用户手动改过的（不等于旧默认）一个字不动。
+    ("persona.bowl_max", 20, 40),
+    ("persona.snack_below", 10, 28),
+    ("persona.snack_cap", 10, 28),
+    ("persona.snack_gap_min", 60, 40),
+    ("persona.snack_gap_max", 180, 120),
+    ("persona.snack_amount_min", 1, 3),
+    ("persona.snack_amount_max", 3, 8),
+    ("persona.snack_talk_chance", 0.5, 0.3),
+    ("persona.feed_command", 5, 10),
+    ("persona.feed_text", 1, 3),
 )
 
 
@@ -403,6 +420,7 @@ BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge"
               "chatter.echo_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "persona.bowl_affects", "persona.snack_enabled",
+              "persona.snack_talk_llm",
               "energy.enabled", "merge.enabled",
               "follow.enabled", "follow.hard", "follow.judge",
               "follow.join", "follow.lead_judge",

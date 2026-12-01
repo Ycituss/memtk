@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""1.5.0 白饭自愈与昼夜节奏
+"""1.5.1 白饭数值与偷吃台词
 
 跑法：python tests/test_bowl.py
 
-四件事：
-  · 少于 10 碗、没人投喂时，隔 1~3 小时自己加 1~3 碗，最多补到 10 碗；
-  · 夜里（默认 0-10 点）不偷吃，自然消耗也从 3 小时一碗改成 5 小时一碗；
-  · 有人投喂就把「下一顿」往后推，不会刚喂完还去偷吃；
-  · 偷吃之后按概率在群里嘟囔一句，但只听群 / 免打扰 / 正在聊 / 有人在连发
-    这四种情况一律不出声。
+五件事：
+  · 白饭上限 40；低于 28 碗、没人投喂时，隔 40 分钟~2 小时自己加 3~8 碗，
+    最多补到 28 碗（剩下 12 碗只能靠人喂）；
+  · 分量带偏置：碗越少越容易偷到多的；夜里（默认 0-10 点）不偷吃，
+    自然消耗也从 3 小时一碗改成 5 小时一碗；
+  · 投喂：#投喂 10 碗，聊天里顺口提到 3 碗；喂完把「下一顿」往后推；
+  · 偷吃之后按 0.3 概率嘟囔一句，台词从 25 条池子里随机抽（避开最近用过的）；
+  · 只听群 / 免打扰 / 正在聊 / 有人在连发这四种情况一律不出声。
 """
 import os
 import sys
@@ -68,42 +70,51 @@ def st(bowl, settled=None, snack_at=None):
     return g
 
 
-print("\n══ 1. 饿着又没人喂：到点自己加 1~3 碗 ══")
+print("\n══ 1. 饿着又没人喂：到点自己加 3~8 碗 ══")
 now = at(14)
 g = st(5, settled=now, snack_at=now - 1)
 bot.persona.settle(GID, now)
 ok("加了饭", g["bowl"] > 5, f'{g["bowl"]:g} 碗')
-ok("加的量在 1~3 碗之间", 6 <= g["bowl"] <= 8, f'{g["bowl"]:g} 碗')
+ok("加的量在 3~8 碗之间", 8 <= g["bowl"] <= 13, f'{g["bowl"]:g} 碗')
 ok("记进待播报队列", len(bot.persona.pending_snacks) == 1,
    str(bot.persona.pending_snacks))
 nxt = g["snack_at"] - now
-ok("下一顿排在 1~3 小时后", 3600 <= nxt <= 10800, f"{nxt / 60:.0f} 分钟")
+ok("下一顿排在 40 分钟~2 小时后", 2400 <= nxt <= 7200, f"{nxt / 60:.0f} 分钟")
 
 print("\n══ 2. 刚掉到阈值以下：先排表，不立刻吃 ══")
 now = at(14)
-g = st(9, settled=now, snack_at=0)
+g = st(27, settled=now, snack_at=0)
 bot.persona.settle(GID, now)
-ok("没立刻加饭", g["bowl"] == 9, f'{g["bowl"]:g} 碗')
+ok("没立刻加饭", g["bowl"] == 27, f'{g["bowl"]:g} 碗')
 nxt = g["snack_at"] - now
-ok("排了 1~3 小时后的第一顿", 3600 <= nxt <= 10800, f"{nxt / 60:.0f} 分钟")
+ok("排了 40 分钟~2 小时后的第一顿", 2400 <= nxt <= 7200, f"{nxt / 60:.0f} 分钟")
 
 print("\n══ 3. 饭够吃就不惦记（计时清零） ══")
 now = at(14)
-g = st(12, settled=now, snack_at=now - 1)
+g = st(35, settled=now, snack_at=now - 1)
 bot.persona.settle(GID, now)
-ok("没加饭", g["bowl"] == 12, f'{g["bowl"]:g} 碗')
+ok("没加饭", g["bowl"] == 35, f'{g["bowl"]:g} 碗')
 ok("计时清零，等真掉下来再重新算", g["snack_at"] == 0.0, str(g["snack_at"]))
 
-print("\n══ 4. 偷吃最多补到 10 碗，不会吃满 ══")
+print("\n══ 4. 偷吃最多补到 28 碗，不会吃满 ══")
 for i in range(5):                       # 随机成分，多跑几次确认上限
     now = at(14)
-    g = st(9, settled=now, snack_at=now - 1)
+    g = st(27, settled=now, snack_at=now - 1)
     bot.persona.settle(GID, now)
-    if g["bowl"] != 10:
+    if g["bowl"] != 28:
         break
-ok("9 碗偷吃后停在 10 碗", g["bowl"] == 10, f'{g["bowl"]:g} 碗')
+ok("27 碗偷吃后停在 28 碗", g["bowl"] == 28, f'{g["bowl"]:g} 碗')
 
-print("\n══ 5. 夜里不偷吃（0-10 点） ══")
+print("\n══ 5. 分量偏置：碗越少越容易偷到多的 ══")
+lo_avg = sum(bot.persona._snack_amount(1, 28, 3, 8) for _ in range(400)) / 400
+hi_avg = sum(bot.persona._snack_amount(26, 28, 3, 8) for _ in range(400)) / 400
+ok("空碗时平均吃得多", lo_avg > hi_avg + 1.0, f"{lo_avg:.2f} vs {hi_avg:.2f}")
+ok("空碗时平均 ≥ 6 碗", lo_avg >= 6.0, f"{lo_avg:.2f}")
+ok("快饱时平均 < 5 碗", hi_avg < 5.0, f"{hi_avg:.2f}")
+vals = {bot.persona._snack_amount(i, 28, 3, 8) for i in range(0, 28)}
+ok("整个区间都能抽到", vals == set(range(3, 9)), str(sorted(vals)))
+
+print("\n══ 6. 夜里不偷吃（0-10 点） ══")
 for hour in (1, 5, 9):
     now = at(hour)
     g = st(5, settled=now, snack_at=now - 1)
@@ -115,7 +126,7 @@ g = st(5, settled=now, snack_at=now - 1)
 bot.persona.settle(GID, now)
 ok("10 点一到就吃了", g["bowl"] > 5, f'{g["bowl"]:g} 碗')
 
-print("\n══ 6. 白天 3 小时掉一碗，夜里 5 小时掉一碗 ══")
+print("\n══ 7. 白天 3 小时掉一碗，夜里 5 小时掉一碗 ══")
 g = st(16, settled=at(12), snack_at=0)
 bot.persona.settle(GID, at(21))
 ok("12 点到 21 点掉 3 碗", g["bowl"] == 13, f'{g["bowl"]:g} 碗')
@@ -123,19 +134,35 @@ g = st(16, settled=at(22), snack_at=0)
 bot.persona.settle(GID, at(8, day=1))
 ok("22 点到次日 8 点只掉 2 碗（5 小时一碗）", g["bowl"] == 14, f'{g["bowl"]:g} 碗')
 
-print("\n══ 7. 有人投喂：下一顿往后推 ══")
+print("\n══ 8. 投喂：#投喂 10 碗，随口提到 3 碗 ══")
 now = at(14)
 g = st(5, settled=now, snack_at=now - 1)
-bot.persona.feed(GID, 5, qq="100000001", now=now)
-ok("投喂加上去了", g["bowl"] >= 10, f'{g["bowl"]:g} 碗')
+bot.detect_feed(GID, "100000001", "老张", "#投喂", now)
+ok("#投喂 加 10 碗", g["bowl"] == 15, f'{g["bowl"]:g} 碗')
+now2 = now + 120
+g["settled_at"] = now2
+bot.detect_feed(GID, "100000001", "老张", "给你投喂了", now2)
+ok("随口提到加 3 碗", g["bowl"] == 18, f'{g["bowl"]:g} 碗')
+g["bowl"] = 38.0
+bot.detect_feed(GID, "100000002", "老李", "#投喂", now2 + 120)
+ok("封顶 40 碗", g["bowl"] == 40, f'{g["bowl"]:g} 碗')
+
+print("\n══ 9. 有人投喂：下一顿往后推 ══")
+now = at(14)
+g = st(5, settled=now, snack_at=now - 1)
+bot.persona.feed(GID, 3, qq="100000003", now=now)
+ok("投喂加上去了", g["bowl"] >= 8, f'{g["bowl"]:g} 碗')
 ok("记下最近投喂时刻", g["last_feed_at"] == now, str(g["last_feed_at"]))
 nxt = g["snack_at"] - now
-ok("下一顿重新排到 1~3 小时后", 3600 <= nxt <= 10800, f"{nxt / 60:.0f} 分钟")
+ok("下一顿重新排到 40 分钟~2 小时后", 2400 <= nxt <= 7200, f"{nxt / 60:.0f} 分钟")
 ok("投喂那一刻没顺手偷吃", not bot.persona.pending_snacks,
    str(bot.persona.pending_snacks))
 
-print("\n══ 8. 偷吃之后：按概率在群里嘟囔一句 ══")
+print("\n══ 10. 偷吃之后：按概率在群里嘟囔一句 ══")
 SENT = []
+REAL_SAY = bot.say_snack          # 第 12 组要换回来，验真实发信路径
+bot.say_snack = lambda gid, amount: (SENT.append({"gid": gid, "fed": amount,
+                                                  "mode": "sneak"}) or True)
 bot.answer = lambda gid, qq, nick, text, mid="", mode="reply", fed=0.0, \
     wrote_mid=None, ctx_skip=None: (SENT.append({"gid": gid, "mode": mode,
                                                  "fed": fed}) or True)
@@ -145,21 +172,60 @@ bot.pending.clear()
 now = time.time()
 bot.persona.g(GID)["snack_talk_at"] = 0.0
 cfg.put("persona.snack_talk_chance", 1.0)
-bot.persona.pending_snacks.append((GID, 2.0, now))
+bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.maybe_snack()
 ok("概率 100% 时说话了", len(SENT) == 1, str(SENT))
 ok("走的是偷吃这条路", SENT and SENT[0]["mode"] == "sneak", str(SENT))
-ok("带着这次吃掉的碗数（那一轮不扣饭）", SENT and SENT[0]["fed"] == 2.0, str(SENT))
+ok("带着这次吃掉的碗数（那一轮不扣饭）", SENT and SENT[0]["fed"] == 5.0, str(SENT))
 
 SENT.clear()
-bot.persona.pending_snacks.append((GID, 2.0, now))
+bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.maybe_snack()
 ok("20 分钟内不重复嘟囔", not SENT, str(SENT))
 
-print("\n══ 9. 四种情况一律不出声 ══")
+print("\n══ 11. 台词池：25 条、抽哪条都不重样 ══")
+ok("池子至少十几条", len(Q.SNEAK_LINES) >= 15, f"{len(Q.SNEAK_LINES)} 条")
+ok("池子里没有重复句", len(set(Q.SNEAK_LINES)) == len(Q.SNEAK_LINES))
+bot._sneak_recent.clear()
+picked = [bot.pick_sneak_line() for _ in range(12)]
+ok("前 6 次互不相同", len(set(picked[:6])) == 6, str(len(set(picked[:6]))))
+ok("任何一句和之后 6 句都不撞",
+   all(picked[i] not in picked[i + 1:i + 7] for i in range(len(picked))))
+ok("抽出来的都在池子里", all(x in Q.SNEAK_LINES for x in picked))
+ok("没有一句报碗数", all(not any(c.isdigit() for c in x) for x in picked))
+
+print("\n══ 12. 默认直发池子里的话，不走模型 ══")
+calls = []
+Q.M.chat = lambda *args, **kw: (calls.append(1), "模型编的")[1]
+cfg.put("persona.snack_talk_llm", False)
+sent_lines = []
+bot.say_snack = REAL_SAY          # 恢复真实实现：走 pick_sneak_line + reply
+bot.reply = lambda gid, text, msg_id=None, quote=True: (
+    sent_lines.append(text) or "mid-1")
+bot.safe_record = lambda *a, **k: True
+bot.persona.g(GID)["snack_talk_at"] = 0.0
+cfg.put("persona.snack_talk_chance", 1.0)
+bot.persona.pending_snacks.append((GID, 4.0, now))
+bot.maybe_snack()
+ok("发出去了", len(sent_lines) == 1, str(sent_lines))
+ok("发的是池子里的原话", sent_lines and sent_lines[0] in Q.SNEAK_LINES,
+   str(sent_lines))
+ok("没调模型", not calls, str(len(calls)))
+
+sent_lines.clear()
+calls.clear()
+cfg.put("persona.snack_talk_llm", True)
+bot.persona.g(GID)["snack_talk_at"] = 0.0
+bot.persona.pending_snacks.append((GID, 4.0, now))
+bot.maybe_snack()
+ok("开了「偷吃台词」走的是生成路径", SENT and SENT[-1]["mode"] == "sneak"
+   and SENT[-1]["fed"] == 4.0, str(SENT[-1] if SENT else None))
+cfg.put("persona.snack_talk_llm", False)
+
+print("\n══ 13. 四种情况一律不出声 ══")
 SENT.clear()
 bot.persona.g(GID)["snack_talk_at"] = 0.0
-bot.persona.pending_snacks.append((GID, 2.0, now))
+bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.conv[GID] = {"round": 1, "opened_by": "111111112", "lead": "111111112",
                  "members": {"111111112": {"last": now, "n": 1, "nick": "人12"}},
                  "replied": 0, "started": now, "last": now,
@@ -169,7 +235,7 @@ ok("正在跟人聊：不出声", not SENT)
 bot.conv.clear()
 
 bot.persona.g(GID)["snack_talk_at"] = 0.0
-bot.persona.pending_snacks.append((GID, 2.0, now))
+bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.pending[(GID, "111111112")] = {"gid": GID, "qq": "111111112", "nick": "人12",
                                    "texts": ["说一句"], "tss": [now],
                                    "first_ts": now, "last_ts": now,
@@ -181,7 +247,7 @@ bot.pending.clear()
 
 cfg.put("persona.snack_talk_chance", 0.0)
 bot.persona.g(GID)["snack_talk_at"] = 0.0
-bot.persona.pending_snacks.append((GID, 2.0, now))
+bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.maybe_snack()
 ok("概率 0：不出声", not SENT)
 cfg.put("persona.snack_talk_chance", 1.0)
@@ -189,13 +255,13 @@ cfg.put("persona.snack_talk_chance", 1.0)
 cfg.put("groups", [])
 cfg.put("listen_only", [GID])
 bot.persona.g(GID)["snack_talk_at"] = 0.0
-bot.persona.pending_snacks.append((GID, 2.0, now))
+bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.maybe_snack()
 ok("只听群：一个字都不说", not SENT)
 cfg.put("groups", [GID])
 cfg.put("listen_only", [])
 
-print("\n══ 10. 群里半天没人说话也能自愈（不靠消息触发） ══")
+print("\n══ 14. 群里半天没人说话也能自愈（不靠消息触发） ══")
 cfg.put("persona.snack_enabled", True)
 g = st(4, settled=time.time() - 300, snack_at=time.time() - 1)
 snack_at_before = g["snack_at"]

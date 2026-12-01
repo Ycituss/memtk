@@ -224,6 +224,40 @@ BLOCK_HEADER = ""
 FEED_CMD_RE = re.compile(r"^[#/／]\s*投喂\s*(?:白饭)?\s*\d*\s*$")
 FEED_WORD_RE = re.compile(r"投喂|喂饭|喂你饭|给你饭|给你白饭|吃白饭|投食|喂点饭")
 
+# 偷吃被撞见时的那一句（详见 Bot.say_snack）。
+#
+# 为什么写成固定池子而不是每次让模型编：提示词里给两句参考时，模型十次有
+# 八次吐同一句，看三天就没意思了——用户报的就是这个。池子够大 + 避开最近
+# 用过的，观感上「每次都不一样」是确定的，还不花一次调用。
+# 语气约束：心虚 + 偷着乐，不报数字，不说「我偷吃了」这种直白总结。
+SNEAK_LINES = (
+    "就吃一口…应该没人看见吧",
+    "刚才那两口不算数啊",
+    "咳，我什么都没干",
+    "这碗是自己滑到我面前的",
+    "谁把饭放这儿的…放着也是坏了",
+    "没人看见，那就等于没吃",
+    "我嘴上有饭粒吗，没有吧",
+    "我就闻闻…好吧我吃了",
+    "偷偷的不算偷",
+    "这顿先记在空气账上",
+    "刚才在打盹，梦里吃的",
+    "别问，问就是没吃",
+    "锅自己开的，不怪我",
+    "我就尝个咸淡",
+    "吃的时候没人，那就不算吃过",
+    "碗底那点我帮你们解决了",
+    "不是我，是另一个我",
+    "小声点，别让人知道",
+    "嗝…我刚才什么都没闻到",
+    "这算加餐吧，算我自己的",
+    "我就靠着锅坐一会儿…顺便",
+    "趁热…我是说趁没人",
+    "反正也没人喂我",
+    "两口而已，不算晚饭",
+    "谁看见的…没看见吧",
+)
+
 # 一句话「说完了」的收尾字符。连发合并靠它判断「这条一眼就是整句」——
 # 有收尾标点且不算太短的，不用等静默窗口，直接回。
 BURST_END = re.compile(r"[。！？!?…~～）)】」]$")
@@ -419,6 +453,9 @@ class Bot:
         self.group_names: dict[str, str] = {}   # 群号 → 群名，懒加载
         self._last_idle_check = 0.0
         self._last_snack_check = 0.0   # 上次替沉默的群推白饭时间
+        # 最近用过的偷吃台词（记原文，防池子被抽到重复）。池子 20 多条，
+        # 留住最近 6 条就能保证短时间内不会撞车。
+        self._sneak_recent: deque = deque(maxlen=6)
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
         # 多付一次 embeddings 调用，后者决定要不要跑衰减清理。
         self._vec_ready = False
@@ -1234,8 +1271,45 @@ class Bot:
                 continue
             st["snack_talk_at"] = now
             self.persona.dirty = True
-            print(f"  [snack] 自己吃了 {amount:g} 碗，小声嘟囔一句")
-            self.answer(gid, "", "", "", "", "sneak", amount)
+            if self.cfg.get("persona.snack_talk_llm", False):
+                print(f"  [snack] 自己吃了 {amount:g} 碗，让模型临场嘟囔一句")
+                self.answer(gid, "", "", "", "", "sneak", amount)
+            else:
+                self.say_snack(gid, amount)
+
+    def pick_sneak_line(self) -> str:
+        """从池子里抽一条没在最近用过的偷吃台词。
+
+        池子 25 条、只记最近 6 条，等于每 6 句之内必然不重复，而偷吃本身
+        一天也发生不了几次——观感上就是「每次都不太一样」。
+        """
+        pool = [line for line in SNEAK_LINES if line not in self._sneak_recent]
+        if not pool:                       # 池子被历史占满（改小了池子才会发生）
+            self._sneak_recent.clear()
+            pool = list(SNEAK_LINES)
+        line = random.choice(pool)
+        self._sneak_recent.append(line)
+        return line
+
+    def say_snack(self, gid: str, amount: float) -> bool:
+        """偷吃被撞见时，从池子里抽一句直发。返回是否发出去。
+
+        不走模型是刻意的：这条消息本身没有任何信息量（它刚偷吃完，不需要
+        理解谁说了什么），走模型只会多掏一次调用并稳定复读同一句。直接发
+        本地文案，可控、免费、不会重复。
+        """
+        text = self.pick_sneak_line()
+        rid = self.reply(gid, text)
+        if not rid:
+            print(f"  [snack] 嘟囔没发出去（{text}）")
+            return False
+        print(f"  [snack] 自己吃了 {amount:g} 碗，嘟囔：{text}")
+        self.persona.push_ctx(gid, "我", text, time.time(), "bot")
+        if self.safe_record(self.a.self_id, "", text, time.time(),
+                            rid, "bot"):
+            print("  [live] 这句偷吃也入库了")
+        self.persona.save()
+        return True
 
     def maybe_reload(self) -> bool:
         """配置文件被外部改过就读回来（热更新，不用重启也不用手动 #重载）。
@@ -1723,9 +1797,9 @@ class Bot:
         if not t:
             return 0.0
         if FEED_CMD_RE.match(t):
-            amount = float(self.cfg.get("persona.feed_command", 5))
+            amount = float(self.cfg.get("persona.feed_command", 10))
         elif FEED_WORD_RE.search(t) and len(t) <= 30:
-            amount = float(self.cfg.get("persona.feed_text", 1))
+            amount = float(self.cfg.get("persona.feed_text", 3))
         else:
             return 0.0
         if amount <= 0:
@@ -1734,7 +1808,7 @@ class Bot:
         if not ok:
             print(f"  [feed] {nick or qq} 投喂太急（60 秒内已喂过），忽略")
             return 0.0
-        print(f"  [feed] {nick or qq} 投喂 +{amount:g} 碗 → {bowl:g}/{self.cfg.get('persona.bowl_max', 20)}")
+        print(f"  [feed] {nick or qq} 投喂 +{amount:g} 碗 → {bowl:g}/{self.cfg.get('persona.bowl_max', 40)}")
         return amount
 
     # ── 复读（+1）────────────────────────────────────────
@@ -2092,11 +2166,17 @@ class Bot:
             # 偷吃是「没人喂、自己找吃的」这件事的可见部分。绝不能写成
             # 「我被投喂了」——那会把自愈机制暴露成一句谎话。也不告诉它加了几碗：
             # 碗数是后台设定，写进提示词它就爱念出来，跟「别报数字」自相矛盾。
+            #
+            # 参考例句每次从池子里随机抽三条：写死两句时模型十次有八次吐同一句，
+            # 用户报的就是这个。默认这条路根本不会走到（走 say_snack 直发池子），
+            # 只有 persona.snack_talk_llm=true 才进来。
+            refs = random.sample(SNEAK_LINES, 3)
             user = (f"你刚才饿得不行，趁没人注意偷偷扒拉了两口白饭。{status}。\n"
                     f"没人叫你，你就是有点心虚、又有点偷着乐的满足，想在群里"
-                    f"小声嘟囔一句。参考这种语气：「就吃一口…应该没人看见吧」"
-                    f"「刚才那两口不算数啊」。一两句、十来个字，别报数字，"
-                    f"别说「我偷吃了」这种直白的话。")
+                    f"小声嘟囔一句。\n"
+                    f"语气参考（**换一种说法，别照抄**）："
+                    f"「{refs[0]}」「{refs[1]}」「{refs[2]}」。\n"
+                    f"一两句、十来个字，别报数字，别说「我偷吃了」这种直白的话。")
         else:
             user = f"{tag} 问你：{text}"
 

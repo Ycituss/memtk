@@ -17,9 +17,10 @@
 ——那是精力的活。余额绝不真的拦截回复：真拦了会变成「饭没了就不理人」，
 那是最难查的一类问题（用户只会觉得机器人挂了）。
 
-1.5.0 起白饭会自己找吃的：低于 10 碗又没人喂，隔 1~3 小时自己加 1~3 碗（只补到
-不饿为止，吃不满），夜里（0-10 点）不吃，这段时间掉饭也从 3 小时一碗改成 5 小时
-一碗。加饭这件事可以「被看见」——Bot 那边会按概率让它小声嘟囔一句偷吃的话。
+1.5.0 起白饭会自己找吃的：低于 28 碗又没人喂，隔 40 分钟~2 小时自己加 3~8 碗
+（只补到 28 碗，剩下 12 碗得靠人喂），碗越少越容易偷到多的；夜里（0-10 点）
+不吃，这段时间掉饭也从 3 小时一碗改成 5 小时一碗。加饭这件事可以「被看见」——
+Bot 那边会按概率让它小声嘟囔一句偷吃的话（台词从 25 条池子里随机抽）。
 
 精力（energy）是第二条轨：群里有真人说话就回一点，自己说话就掉一点，没人说话
 按小时自然衰减。它才是行为参数——话长系数和主动概率都乘它。分开的原因很实在：
@@ -246,20 +247,21 @@ class Persona:
         四个条件缺一不可：
 
           · `persona.snack_enabled` 开着
-          · 碗数 < `snack_below`（默认 10，也就是「不算饱」）
-          · 距上次被投喂 / 上次自己偷吃，已经过了随机间隔（默认 60–180 分钟）
+          · 碗数 < `snack_below`（默认 28，也就是「不到偷吃上限」）
+          · 距上次被投喂 / 上次自己偷吃，已经过了随机间隔（默认 40–120 分钟）
           · 不在夜里 —— 半夜连偷吃都不许，早上再说
 
         间隔和分量都随机是刻意的：定时定量会让「讨饭」变成可预测的表演，
         随机一点才像活物自己摸去厨房。间隔到了但饭已经够吃，就把计时清零，
         等它真掉下来再重新开始，不提前守着一个表。
 
-        偷吃只补到 `snack_cap`（默认就是 snack_below，即「不饿就收手」），
-        不会一路吃到上限——不然一个周末过去，投喂这个玩法就没意义了。
+        偷吃只补到 `snack_cap`（默认 28），不会一路吃到 bowl_max（40）——
+        那 12 碗的空档就是「投喂」这个玩法的位置：自愈负责别饿死，喂饭负责
+        喂到饱。分量见 `_snack_amount`：碗越少，偷到多的概率越大。
         """
         if not self.cfg.get("persona.snack_enabled", True):
             return 0.0
-        below = float(self.cfg.get("persona.snack_below", 10) or 0)
+        below = float(self.cfg.get("persona.snack_below", 28) or 0)
         if below <= 0:
             return 0.0
         bowl = float(st.get("bowl") or 0)
@@ -275,14 +277,14 @@ class Persona:
             return 0.0
         if now < nxt:
             return 0.0
-        lo = int(self.cfg.get("persona.snack_amount_min", 1) or 1)
-        hi = int(self.cfg.get("persona.snack_amount_max", 3) or 3)
+        lo = int(self.cfg.get("persona.snack_amount_min", 3) or 3)
+        hi = int(self.cfg.get("persona.snack_amount_max", 8) or 8)
         if hi < lo:
             hi = lo
-        add = float(random.randint(max(1, lo), max(1, hi)))
         cap = float(self.cfg.get("persona.snack_cap", below) or 0)
         if cap <= 0:
-            cap = float(self.cfg.get("persona.bowl_max", 20))
+            cap = float(self.cfg.get("persona.bowl_max", 40))
+        add = self._snack_amount(bowl, cap, lo, hi)
         st["bowl"] = min(cap, bowl + add)
         got = float(st["bowl"]) - bowl
         st["snack_at"] = now + self._snack_gap()
@@ -295,10 +297,30 @@ class Persona:
                   f" → {st['bowl']:g} 碗｜下一顿 {int((st['snack_at'] - now) / 60)} 分钟后")
         return got
 
+    def _snack_amount(self, bowl: float, cap: float, lo: int, hi: int) -> float:
+        """这次偷吃几碗。碗越少，越容易偷到多的。
+
+        为什么不是均匀随机：均匀随机会出现「饿到 1 碗，只扒了两口变 3 碗」，
+        下一顿还得等 40 分钟——饿的时候反而吃得更少，观感是它不紧不慢。
+        真人饿狠了一次吃得多，快饱的时候才挑两口，所以用三角分布把众数按
+        「离吃饱还有多远」插值：空碗时众数贴着 hi，快到时贴着 lo。
+
+        ±0.5 是为了让两端的整数也真能抽到（不加的话 triangular 的端点
+        密度趋近 0，3 碗和 8 碗几乎不出现）。
+        """
+        lo = max(1, lo)
+        hi = max(lo, hi)
+        if hi == lo or cap <= 0:
+            return float(lo)
+        ratio = max(0.0, min(1.0, bowl / cap))      # 0 = 空碗，1 = 已经到偷吃上限
+        mode = hi - (hi - lo) * ratio
+        n = int(round(random.triangular(lo - 0.5, hi + 0.5, mode)))
+        return float(max(lo, min(hi, n)))
+
     def _snack_gap(self) -> float:
-        """下次允许偷吃的间隔（秒）。60~180 分钟之间随机。"""
-        lo = float(self.cfg.get("persona.snack_gap_min", 60) or 60) * 60
-        hi = float(self.cfg.get("persona.snack_gap_max", 180) or 180) * 60
+        """下次允许偷吃的间隔（秒）。40~120 分钟之间随机。"""
+        lo = float(self.cfg.get("persona.snack_gap_min", 40) or 40) * 60
+        hi = float(self.cfg.get("persona.snack_gap_max", 120) or 120) * 60
         if hi < lo:
             hi = lo
         return random.uniform(lo, hi)
@@ -337,7 +359,7 @@ class Persona:
         by = st.get("last_feed_by") or {}
         if qq and gap > 0 and now - float(by.get(qq, 0)) < gap:
             return float(st["bowl"]), False
-        cap = float(self.cfg.get("persona.bowl_max", 20))
+        cap = float(self.cfg.get("persona.bowl_max", 40))
         st["bowl"] = min(cap, float(st["bowl"]) + float(amount))
         # 有人喂了，下一顿自然往后推：「没人投喂才自己找吃的」是靠这条成立的。
         # 不重置的话，刚被喂完照样按旧表去偷吃，看着就像它贪得无厌。
@@ -756,7 +778,7 @@ class Persona:
         """
         now = time.time() if now is None else now
         b, bdesc = self.bowl_state(gid, now)
-        cap = self.cfg.get("persona.bowl_max", 20)
+        cap = self.cfg.get("persona.bowl_max", 40)
         e = self.energy(gid, now)
         s = (f"精力 {e * 100:.0f}%（{self.energy_desc(gid, now)}）"
              f"｜白饭 {b:g} 碗（上限 {cap}，{bdesc}）"
@@ -767,7 +789,7 @@ class Persona:
         nxt = float(st.get("snack_at") or 0)
         if not self.cfg.get("persona.snack_enabled", True):
             s += "｜偷吃：关"
-        elif b >= float(self.cfg.get("persona.snack_below", 10) or 0):
+        elif b >= float(self.cfg.get("persona.snack_below", 28) or 0):
             s += "｜偷吃：不饿，没排表"
         elif nxt <= 0:
             s += "｜偷吃：饿着，等着排表"
