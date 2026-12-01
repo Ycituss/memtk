@@ -174,6 +174,10 @@ DEFAULTS = {
         "join": True,
         # 有多人时判一个「主要逻辑人物」，超时关窗看的是他而不是所有人。
         "lead_judge": True,
+        # 被 @ 时判一次「跟当前这段接不接得上」的门槛：这一轮已经连回了这么多
+        # 条才开始判。0 = 每次 @ 都判；调高 = 只维护聊得深的那段，短对话一律
+        # 并进去，省调用也少打断。
+        "join_min_reply": 5,
     },
     "chatter": {
         "enabled": True,     # 要不要主动接话
@@ -384,6 +388,7 @@ NUM_RULES = {
     "follow.max_reply": (int, 1, 100, "单轮连续回复上限"),
     "follow.abs_max": (int, 1, 500, "单轮回复绝对上限"),
     "follow.max_per_hour": (int, 0, 200, "窗口回复每小时上限"),
+    "follow.join_min_reply": (int, 0, 100, "连回几条之后才判 @ 关联（0=每次都判）"),
     "chatter.chance": (float, 0.0, 1.0, "主动接话概率"),
     "chatter.min_len": (int, 0, 200, "接话的最短消息字数"),
     "chatter.min_gap_min": (int, 0, 1440, "两次主动间隔分钟"),

@@ -990,13 +990,19 @@ class Bot:
         这段另开一段。一律并会让 A 的话头被 B 一句无关的 @ 顶掉；一律另开
         则是同一件事两个人轮流 @，一晚上能开出七八段，成员和 reply 计数全
         被切碎。
+
+        但只在**这一轮已经聊了 `follow.join_min_reply` 条（默认 5）之后**才判：
+        刚聊两句的短对话没什么好维护的，直接并进去更自然，也省一次调用；
+        聊深了才值得为「不被打断」花这个钱。
         """
         if not self.cfg.get("follow.enabled", True):
             return
         now = time.time() if now is None else now
         gid, qq = str(gid), str(qq)
         w = self._conv_get(gid, now, speaker=qq)
-        if w is not None and at_me and qq not in (w.get("members") or {}):
+        guard = int(self.cfg.get("follow.join_min_reply", 5) or 0)
+        if (w is not None and at_me and qq not in (w.get("members") or {})
+                and int(w.get("replied") or 0) >= guard):
             # 判关联的上下文要排掉机器人刚回的那条：它本身就是回应这个人，
             # 留着等于自己给自己作证「接得上」。
             ctx = (self.persona.context_text(gid, 10, exclude_last=True)

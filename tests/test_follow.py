@@ -380,7 +380,7 @@ print("\n══ 15. 被 @ 时先判关联：接得上就并进这一轮 ══")
 # 一律另开则是同一件事两个人轮流 @，一晚上开出七八段。
 reset()
 base = time.time()
-bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base, replied=5)
 bot.conv[GID]["marker"] = "keep"
 REPLIES["join"] = "接"
 bot._conv_open(GID, U2, now=base + 5, nick="人23",
@@ -393,7 +393,7 @@ ok("确实问了模型", "join" in CALLS, str(CALLS))
 
 print("\n══ 15b. 接不上：关掉这段，另开一段 ══")
 reset()
-bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base, replied=6)
 bot.conv[GID]["marker"] = "keep"
 REPLIES["join"] = "不接"
 bot._conv_open(GID, U2, now=base + 5, nick="人23",
@@ -406,7 +406,7 @@ ok("老成员没跟过来", list(w.get("members") or {}) == [U2],
 
 print("\n══ 15c. 模型判不出来：话已经回了，保守并进去 ══")
 reset()
-bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base, replied=7)
 bot.conv[GID]["marker"] = "keep"
 Q.M.chat = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("超时"))
 bot._conv_open(GID, U2, now=base + 5, nick="人23", text="嗯", at_me=True)
@@ -417,11 +417,33 @@ Q.M.chat = fake_chat
 print("\n══ 15d. 窗口里已有的成员再 @：不问关联，直接续 ══")
 reset()
 bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
-                    last_lead=base)
+                    last_lead=base, replied=8)
 bot.conv[GID]["marker"] = "keep"
 bot._conv_open(GID, U2, now=base + 5, nick="人23", text="接着刚才那事", at_me=True)
 w = bot.conv.get(GID) or {}
 ok("没多问一次模型", "join" not in CALLS, str(CALLS))
 ok("窗口还是原来那个", w.get("marker") == "keep")
+
+print("\n══ 15e. 只聊了两三句的短对话：不判关联，直接并进去 ══")
+# 门槛默认 5：短对话没什么好维护的，为「不被打断」花一次调用不划算。
+reset()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base, replied=2)
+bot.conv[GID]["marker"] = "keep"
+REPLIES["join"] = "不接"          # 就算模型会说「不接」，这一步都不该问
+bot._conv_open(GID, U2, now=base + 5, nick="人23", text="今晚吃什么", at_me=True)
+w = bot.conv.get(GID) or {}
+ok("没问模型", "join" not in CALLS, str(CALLS))
+ok("直接并进来了", w.get("marker") == "keep" and U2 in (w.get("members") or {}),
+   str(list(w.get("members") or {})))
+
+print("\n══ 15f. 门槛可调：#设置 判关联 0 = 每次 @ 都判 ══")
+reset()
+cfg.put("follow.join_min_reply", 0)
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base, replied=0)
+bot.conv[GID]["marker"] = "keep"
+REPLIES["join"] = "接"
+bot._conv_open(GID, U2, now=base + 5, nick="人23", text="插一句", at_me=True)
+ok("门槛 0 时短对话也判", "join" in CALLS, str(CALLS))
+cfg.put("follow.join_min_reply", 5)
 
 print("\n完成")
