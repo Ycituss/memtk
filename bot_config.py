@@ -515,6 +515,10 @@ class Config:
             raise ConfigError(f"{path} 顶层必须是一个 JSON 对象")
 
         raw.pop("_readme", None)
+        try:
+            old_ver = int(raw.get("version") or 0)
+        except (TypeError, ValueError):
+            old_ver = 0
         data = copy.deepcopy(DEFAULTS)
         _merge(data, raw)
         _upgrade_defaults(data, raw)
@@ -524,6 +528,17 @@ class Config:
         data["version"] = CONFIG_VERSION
         cfg = cls(path, data)
         cfg.validate()
+        # 迁移只改了内存，磁盘上还写着老版本号：不落盘的话每次启动都重跑一遍
+        # （幂等，只是刷日志），用户打开配置文件看到的也还是旧值，会以为「升级
+        # 没生效」。跳版本升级（比如 13 直接到 15）尤其明显——一次迁移十几项，
+        # 全在内存里，文件一个字没变。写不回不影响启动，内存里已经是新值了。
+        if old_ver != CONFIG_VERSION:
+            try:
+                cfg.save()
+                print(f"[config] 配置已按 {old_ver} → {CONFIG_VERSION} 重写"
+                      f"（旧文件留在 {os.path.basename(path)}.bak）")
+            except (OSError, ConfigError) as e:
+                print(f"[config] 迁移结果写盘失败，内存中已生效：{e}")
         return cfg
 
     def save(self) -> None:

@@ -223,4 +223,53 @@ ok("第一句先被发掉", len(SENT) == 1, str(SENT))
 ok("第二句进了新槽", len(bot.pending) == 1)
 bot.pending.clear()
 
+print("\n══ 11. 跳版本升级：13 直接到 15，一次改完并落盘 ══")
+# 用户就是跳版本升的（1.5.4 → 1.5.7），所以这里锁死「不靠中间版本过桥」：
+# 迁移表是一张平表，老值对得上就改，一次全改完；改完必须写回磁盘，否则每次
+# 启动都重跑一遍、用户打开文件看到的还是旧值。
+import json
+
+
+def old_cfg(ver, **over):
+    raw = {"version": ver, "_readme": "x", "我的自留地": {"a": 1},
+           "reply": {"max_chars": 150, "max_tokens": 800, "temperature": 0.7},
+           "persona": {"bowl_max": 20, "snack_below": 10, "snack_cap": 10,
+                       "snack_gap_min": 60, "snack_gap_max": 180,
+                       "snack_amount_min": 1, "snack_amount_max": 3,
+                       "snack_talk_chance": 0.5, "feed_command": 5,
+                       "feed_text": 1}}
+    for path, val in over.items():
+        a, b = path.split(".")
+        raw[a][b] = val
+    p = os.path.join(tempfile.mkdtemp(), "c.json")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(raw, f, ensure_ascii=False)
+    return p
+
+
+p1 = old_cfg(13)
+c1 = B.Config.load(p1)
+disk = json.load(open(p1, encoding="utf-8"))
+ok("内存里升到当前版本", c1.get("version") == B.CONFIG_VERSION, str(c1.get("version")))
+ok("磁盘也跟着改了版本号", disk.get("version") == B.CONFIG_VERSION, str(disk.get("version")))
+ok("字数上限跟着升", disk["reply"]["max_chars"] == 50, str(disk["reply"]["max_chars"]))
+ok("偷吃线跟着升", disk["persona"]["snack_below"] == 28, str(disk["persona"]["snack_below"]))
+ok("新加的配置项补进文件", disk.get("follow", {}).get("join_min_reply") == 5,
+   str(disk.get("follow", {}).get("join_min_reply")))
+ok("不认识的键不被吞掉", disk.get("我的自留地") == {"a": 1}, str(disk.get("我的自留地")))
+ok("留了 .bak", os.path.exists(p1 + ".bak"))
+
+p2 = old_cfg(13, **{"persona.bowl_max": 25})
+B.Config.load(p2)
+d2 = json.load(open(p2, encoding="utf-8"))
+ok("手改过的值不动", d2["persona"]["bowl_max"] == 25, str(d2["persona"]["bowl_max"]))
+ok("没手改的照升", d2["persona"]["feed_command"] == 10, str(d2["persona"]["feed_command"]))
+
+p3 = old_cfg(B.CONFIG_VERSION)
+B.Config.load(p3)
+d3 = json.load(open(p3, encoding="utf-8"))
+ok("已经是最新版：旧值原样保留", d3["reply"]["max_chars"] == 150
+   and d3["persona"]["bowl_max"] == 20, str(d3["persona"]["bowl_max"]))
+ok("已经是最新版：不写盘（没留 .bak）", not os.path.exists(p3 + ".bak"))
+
 print("\n完成")
