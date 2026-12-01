@@ -900,7 +900,9 @@ class Bot:
         # 那人紧接着 @ 它，就被 8 秒冷却挡回去——现场看是「@ 了不理人」。
         if mode == "reply":
             self.last_reply[(gid, qq)] = time.time()
-            self._conv_open(gid, qq, nick=p["nick"])   # 被叫成功 → 开窗
+            # 被叫成功 → 开窗。带上原话和 at_me 标记：当前正聊着别人时，
+            # 这句 @ 得先判一下是不是同一件事（见 _conv_open）。
+            self._conv_open(gid, qq, nick=p["nick"], text=text, at_me=True)
         elif mode in ("follow", "join"):
             self._conv_open(gid, qq, counted=True, nick=p["nick"])
 
@@ -970,7 +972,8 @@ class Bot:
         return w
 
     def _conv_open(self, gid: str, qq: str, now: float | None = None,
-                   counted: bool = False, nick: str = "") -> None:
+                   counted: bool = False, nick: str = "",
+                   text: str = "", at_me: bool = False) -> None:
         """开窗 / 续期 / 加人。counted=True 表示这是一次「跟聊」的回复。
 
         已经有一轮开着就并进去，不新开——不然 A 被 @ 一次开一个，B 被 @ 一次
@@ -981,12 +984,28 @@ class Bot:
         还在聊，接着用它的 replied 计数、started 时间和一屋子老成员——新的一轮
         刚开张就带着上一轮的欠账，最典型的表现是「@ 完刚聊一句，窗口就撞
         life_max_min 散场」。取的时候顺手判死，才是对的。
+
+        被 @ 进来的（at_me）多一道关：正跟别人聊着、而他不是这一轮的人时，
+        先判这句跟当前话题有没有关联。接得上就并进来一起聊，接不上才关掉
+        这段另开一段。一律并会让 A 的话头被 B 一句无关的 @ 顶掉；一律另开
+        则是同一件事两个人轮流 @，一晚上能开出七八段，成员和 reply 计数全
+        被切碎。
         """
         if not self.cfg.get("follow.enabled", True):
             return
         now = time.time() if now is None else now
         gid, qq = str(gid), str(qq)
         w = self._conv_get(gid, now, speaker=qq)
+        if w is not None and at_me and qq not in (w.get("members") or {}):
+            # 判关联的上下文要排掉机器人刚回的那条：它本身就是回应这个人，
+            # 留着等于自己给自己作证「接得上」。
+            ctx = (self.persona.context_text(gid, 10, exclude_last=True)
+                   or "（还没聊起来）")
+            if self._judge_join(gid, qq, nick, text, ctx, fallback=True):
+                print(f"  [follow] {nick or qq} 这句接得上，并进当前这一轮")
+            else:
+                self._conv_close(gid, f"{nick or qq} @ 的是另一件事")
+                w = None
         if w is None:
             self._conv_round[gid] = int(self._conv_round.get(gid) or 0) + 1
             w = {"round": self._conv_round[gid], "opened_by": qq, "lead": qq,
@@ -1131,12 +1150,16 @@ class Bot:
         return bool(w) and str(qq) in (w.get("members") or {})
 
     def _judge_join(self, gid: str, qq: str, nick: str, text: str,
-                    ctx: str) -> bool:
+                    ctx: str, fallback: bool = False) -> bool:
         """窗口外的人插一句：跟正在聊的是不是同一件事。
 
         原来这种情况走 8% 随机接话——A 正跟它聊着，B 一开口就有概率把它拽走，
         A 的话头断得莫名其妙，而且日志里只是一行「[chatter] 初筛通过」。
         现在是硬判断：有关联才接，接了就并进这一轮，无关就一声不吭。
+
+        fallback 是「判不出来时算接不接」。闲聊插话默认不接（还没回话，
+        判错最多少说一句）；被 @ 的那条传 True——话都已经发出去了，这时候
+        把原来那段关掉、另开一段，代价比并进去大得多。
         """
         nick = nick or qq
         prompt = CONV_JOIN.format(nick=nick, context=ctx, text=(text or "")[:200])
@@ -1144,8 +1167,9 @@ class Bot:
             ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
                          temperature=0.0, max_tokens=12)
         except Exception as e:
-            print(f"  [join] 判断失败，这次不接：{type(e).__name__}: {e}")
-            return False
+            print(f"  [join] 判断失败，这次{'按接得上处理' if fallback else '不接'}"
+                  f"：{type(e).__name__}: {e}")
+            return fallback
         s = (ans or "").strip()
         yes = ("不接" not in s) and ("接" in s)
         print(f"  [join] {nick}({qq}) 插话，模型回「{s[:8]}」"

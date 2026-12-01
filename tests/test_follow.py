@@ -375,4 +375,53 @@ ok("老成员没跟过来", list(w.get("members") or {}) == [U2], str(list(w.get
 ok("started 是现在", abs(float(w.get("started") or 0) - time.time()) < 5)
 ok("紧接着能接着聊（不会被兜底时长当场关掉）", bot._conv_get(GID) is not None)
 
+print("\n══ 15. 被 @ 时先判关联：接得上就并进这一轮 ══")
+# 原来 @ 一律并入或一律另开：一律并会让 A 的话头被 B 一句无关的 @ 顶掉，
+# 一律另开则是同一件事两个人轮流 @，一晚上开出七八段。
+reset()
+base = time.time()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.conv[GID]["marker"] = "keep"
+REPLIES["join"] = "接"
+bot._conv_open(GID, U2, now=base + 5, nick="人23",
+               text="那这个料是不是也断丝", at_me=True)
+w = bot.conv.get(GID) or {}
+ok("窗口还是原来那个", w.get("marker") == "keep")
+ok("U2 成了这一轮的人", U2 in (w.get("members") or {}),
+   str(list(w.get("members") or {})))
+ok("确实问了模型", "join" in CALLS, str(CALLS))
+
+print("\n══ 15b. 接不上：关掉这段，另开一段 ══")
+reset()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.conv[GID]["marker"] = "keep"
+REPLIES["join"] = "不接"
+bot._conv_open(GID, U2, now=base + 5, nick="人23",
+               text="今晚吃什么", at_me=True)
+w = bot.conv.get(GID) or {}
+ok("换成了新窗口", w.get("marker") != "keep")
+ok("新一段的主人物是 @ 的人", w.get("lead") == U2, str(w.get("lead")))
+ok("老成员没跟过来", list(w.get("members") or {}) == [U2],
+   str(list(w.get("members") or {})))
+
+print("\n══ 15c. 模型判不出来：话已经回了，保守并进去 ══")
+reset()
+bot.conv[GID] = win({U1: mem(U1, base)}, lead=U1, last_lead=base)
+bot.conv[GID]["marker"] = "keep"
+Q.M.chat = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("超时"))
+bot._conv_open(GID, U2, now=base + 5, nick="人23", text="嗯", at_me=True)
+w = bot.conv.get(GID) or {}
+ok("窗口保住了（不因为一次超时把对话切断）", w.get("marker") == "keep")
+Q.M.chat = fake_chat
+
+print("\n══ 15d. 窗口里已有的成员再 @：不问关联，直接续 ══")
+reset()
+bot.conv[GID] = win({U1: mem(U1, base), U2: mem(U2, base)}, lead=U1,
+                    last_lead=base)
+bot.conv[GID]["marker"] = "keep"
+bot._conv_open(GID, U2, now=base + 5, nick="人23", text="接着刚才那事", at_me=True)
+w = bot.conv.get(GID) or {}
+ok("没多问一次模型", "join" not in CALLS, str(CALLS))
+ok("窗口还是原来那个", w.get("marker") == "keep")
+
 print("\n完成")
