@@ -1740,7 +1740,9 @@ class Bot:
                     self.profile.note_at_bot(gid, qq)
                 n_at = self.persona.note_at(gid, ts)
                 if n_at >= 3:
-                    self.persona.bump(gid, dv=-0.22, da=0.18, now=ts,
+                    # 幅度要能跨过「闹小脾气」的门槛（v ≤ -0.30），否则日志喊着
+                    # 「烦躁值上去了」，`#状态` 里却还是「平常 v=-0.22」。
+                    self.persona.bump(gid, dv=-0.34, da=0.18, now=ts,
                                       reason=f"十分钟内被喊了{n_at}次")
                     print(f"  [mood] 连着被喊 {n_at} 次，烦躁值上去了")
             elif prev["mode"] == "follow":
@@ -1764,8 +1766,9 @@ class Bot:
             if n_at >= 3:
                 # 规则里「讨厌被使唤、被一直催」要在状态上真体现，否则只是句空话。
                 # 用 bump 而不是 set_mood：被催的烦躁是叠上去的，不该把原本
-                # 「有点高兴」整个抹成「闹脾气」。
-                self.persona.bump(gid, dv=-0.22, da=0.18, now=ts,
+                # 「有点高兴」整个抹成「闹脾气」。幅度 −0.34 是为了从静息点一步
+                # 跨过 −0.30 的门槛，−0.22 那版根本触发不了「闹小脾气」。
+                self.persona.bump(gid, dv=-0.34, da=0.18, now=ts,
                                   reason=f"十分钟内被喊了{n_at}次")
                 print(f"  [mood] 连着被喊 {n_at} 次，烦躁值上去了")
         elif fed:
@@ -1842,8 +1845,10 @@ class Bot:
             self.persona.bump(gid, dv=+0.22, da=+0.04, now=now, reason="被夸了")
             print("  [mood] 被夸，愉悦度 +0.22")
         elif TEASE_RE.search(t):
-            self.persona.bump(gid, dv=-0.26, da=-0.08, now=now, reason="被欺负了")
-            print("  [mood] 被说了一句，愉悦度 -0.26")
+            # 同理：−0.26 差 0.02 到「委屈」的门槛（v ≤ −0.28），单次被说一句
+            # 会显示成「平常」，只剩一句 reason 挂在那儿。
+            self.persona.bump(gid, dv=-0.34, da=-0.08, now=now, reason="被欺负了")
+            print("  [mood] 被说了一句，愉悦度 -0.34")
 
     # ── 投喂白饭 ─────────────────────────────────────────
     def detect_feed(self, gid: str, qq: str, nick: str, text: str,

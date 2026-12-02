@@ -338,4 +338,51 @@ st["energy_at"] = 0.0                           # energy_at 是脏数据
 v = P.energy(G2, t)
 ok("energy_at 是 0 时按「刚初始化」处理，不崩也不卡", 0.0 <= v <= 1.0, str(v))
 
+print("\n══ 13. 心情坐标：静息点、被夸、被欺负、被连喊 ══")
+# 存的是 (v 愉悦度, a 唤醒度) 两个连续值，标签由坐标推出来。静息点就是
+# (0.00, 0.35)，所以「心情：平常（v=+0.00 a=0.35）」= 此刻没有情绪在生效。
+P = bot.persona
+_ts = _at(2026, 12, 1, 15)
+
+
+def _va_reset(v=0.0, a=0.35):
+    st = P.g(G2, _ts)
+    st["va"] = [v, a]
+    st["va_at"] = _ts
+    st["mood_reason"] = ""
+
+
+_va_reset()
+v, a = P._va(G2, _ts)
+ok("静息点就是 (0.00, 0.35)", v == 0.0 and a == 0.35, f"{v:+.2f}/{a:.2f}")
+ok("静息点显示「平常」", P.mood_detail(G2, _ts).startswith("平常"),
+   P.mood_detail(G2, _ts))
+
+_va_reset()
+bot.detect_mood(G2, "你也太可爱了吧", _ts)
+ok("被夸 → 愉悦度上去", P._va(G2, _ts)[0] > 0.2, str(P._va(G2, _ts)))
+ok("被夸 → 说法是害羞", "害羞" in P.mood(G2, _ts)[0], P.mood(G2, _ts)[0])
+
+_va_reset()
+bot.detect_mood(G2, "你这笨鱼", _ts)
+ok("被欺负 → 愉悦度下来", P._va(G2, _ts)[0] < -0.3, str(P._va(G2, _ts)))
+# 这条是本次修的：−0.26 差 0.02 到 −0.28 的门槛，单次被说一句会显示「平常」
+ok("被欺负 → 说法是委屈（不是平常）", "委屈" in P.mood(G2, _ts)[0],
+   P.mood(G2, _ts)[0])
+
+_va_reset()
+now_real = time.time()
+P.g(G2, now_real)["at_ts"] = []          # 前面的用例已经 @ 过，计数从这重新开始
+for _ in range(3):
+    bot.handle(ev(U1, txt("在吗", at=True), now_real))
+ok("十分钟内被喊 3 次 → 闹小脾气", "脾气" in P.mood(G2, now_real)[0],
+   P.mood(G2, now_real)[0])
+bot.pending.clear()
+SENT.clear()
+
+_va_reset()
+P.bump(G2, dv=-0.34, da=-0.08, now=_ts, reason="被欺负了")
+ok("半小时后自己缓过来", "平常" in P.mood(G2, _ts + 30 * 60)[0],
+   P.mood(G2, _ts + 30 * 60)[0])
+
 print("\n完成")
