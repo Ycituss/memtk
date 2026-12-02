@@ -385,4 +385,48 @@ P.bump(G2, dv=-0.34, da=-0.08, now=_ts, reason="被欺负了")
 ok("半小时后自己缓过来", "平常" in P.mood(G2, _ts + 30 * 60)[0],
    P.mood(G2, _ts + 30 * 60)[0])
 
+print("\n══ 14. 引用回复不算「被连喊」，一个窗口只罚一次 ══")
+# 现场：群里正常引用着聊，七条下来心情变成 v=-0.99。两个原因叠在一起——
+# 引用回复被判成 @（正常对话全算成使唤），而且 n≥3 之后每条都再叠一份
+# -0.34，七条就是 -2.38，坐标当场撞底。
+now14 = time.time()
+bot.my_mids["mid-1"] = now14
+
+
+def _quote(t):
+    return ev(U1, [{"type": "reply", "data": {"id": "mid-1"}},
+                   {"type": "text", "data": {"text": "所以呢"}}], t)
+
+
+def _mood_reset(base):
+    P.g(G2, base).update({"va": [0.0, 0.35], "va_at": base,
+                          "at_ts": [], "at_fined": False, "mood_reason": ""})
+    bot.pending.clear()
+    bot.conv.clear()
+
+
+_mood_reset(now14)
+for i in range(7):
+    bot.handle(_quote(now14 + i * 20))
+ok("引用 7 条不计入连喊", len(P.g(G2, now14 + 200)["at_ts"]) == 0,
+   str(len(P.g(G2, now14 + 200)["at_ts"])))
+ok("引用 7 条之后还是平常", "平常" in P.mood(G2, now14 + 200)[0],
+   P.mood(G2, now14 + 200)[0])
+
+_mood_reset(now14)
+for i in range(7):
+    bot.handle(ev(U1, txt("在吗", at=True), now14 + i * 20))
+v14 = P._va(G2, now14 + 200)[0]
+ok("7 条真 @ 只罚一次（不是撞底）", -0.45 < v14 < -0.25, f"v={v14:+.2f}")
+ok("罚了就该显示闹脾气", "脾气" in P.mood(G2, now14 + 200)[0],
+   P.mood(G2, now14 + 200)[0])
+
+_mood_reset(now14)
+for i in range(3):
+    bot.handle(ev(U1, txt("在吗", at=True), now14 + 900 + i * 20))
+ok("上一轮滑过去之后，再连喊还能再罚一次",
+   P._va(G2, now14 + 1000)[0] < -0.25, f"{P._va(G2, now14 + 1000)[0]:+.2f}")
+bot.pending.clear()
+SENT.clear()
+
 print("\n完成")

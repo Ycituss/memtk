@@ -160,6 +160,9 @@ class Persona:
         st.setdefault("chatter_count", 0)
         st.setdefault("last_feed_by", {})
         st.setdefault("at_ts", [])
+        # 这一轮「被连喊」是否已经罚过。10 分钟窗口只罚第一次，否则每条
+        # 消息都叠一份 -0.34，情绪会当场撞底。
+        st.setdefault("at_fined", False)
         # 最近一次被投喂的时刻。自愈要判「多久没人喂了」，没有这个字段就只能
         # 从 last_feed_by 里取最大值——那个人删了就丢了，还会被「同一个人」
         # 的间隔误伤。
@@ -669,18 +672,42 @@ class Persona:
         return "精神头很足"
 
 
-    def note_at(self, gid: str, now: float | None = None) -> int:
+    def note_at(self, gid: str, now: float | None = None,
+                real: bool = True) -> int:
         """记一次「被 @ / 被使唤」，返回最近 10 分钟内的次数。
 
         连着被使唤三次以上就该闹脾气了——规则里明确说了讨厌被命令、被催。
+
+        `real=False` 是引用回复：那是「接着这句话往下说」，不是使唤。算进去的
+        后果很直接——一晚上正常引用着聊，计数一路涨到 7、每条都罚一次，v 被按
+        到 -0.99，看着像坏了。引用该回，但不该算进「烦」的账上。
         """
         now = time.time() if now is None else now
         st = self.g(gid, now)
         ts = [t for t in (st.get("at_ts") or []) if now - float(t) < 600]
-        ts.append(now)
+        if real:
+            ts.append(now)
         st["at_ts"] = ts[-10:]
+        # 窗口滑回门槛以下 = 这一轮「被连喊」过去了，下次跨过才能再罚一次
+        if len(ts) < 3:
+            st["at_fined"] = False
         self.dirty = True
         return len(ts)
+
+    def at_fine_due(self, gid: str, n: int, now: float | None = None) -> bool:
+        """这一轮「被连喊」该不该罚一次。同一个 10 分钟窗口里只罚第一次。
+
+        原来的写法是「n ≥ 3 就每条消息叠一次 -0.34」，一分钟七条就是 -2.38，
+        情绪坐标当场撞底 —— 撞底之后半衰期都救不回来，一次热闹的晚上能把
+        它按死在「闹小脾气」。烦躁是「被连着使唤」这件事本身，不是每条消息
+        各罚一笔。
+        """
+        st = self.g(gid, now)
+        if n < 3 or st.get("at_fined"):
+            return False
+        st["at_fined"] = True
+        self.dirty = True
+        return True
 
     # ── 免打扰时段 ────────────────────────────────────────
     def in_quiet_hours(self, now: float | None = None) -> bool:

@@ -1647,6 +1647,9 @@ class Bot:
         # 的号带全角数字或前导零时 == 比不过。两者的表现完全一样——群里明明
         # 在叫我，日志里一行都没有——只能靠猜。
         raw_at = raw_at_qqs(ev.get("message"))
+        # 真的 @（at 段里就是我）和「引用回复」要分开记：前者是使唤，后者只是
+        # 接着这句话往下说。混在一起，正常引用聊一晚上会被判成被连喊到七次。
+        real_at = at_me
         if not at_me and reply_id and reply_id in self.my_mids:
             if self.cfg.get("reply.quote_as_at", True):
                 at_me = True
@@ -1738,8 +1741,8 @@ class Bot:
                 self.detect_mood(gid, text, ts)
                 if self.profile:
                     self.profile.note_at_bot(gid, qq)
-                n_at = self.persona.note_at(gid, ts)
-                if n_at >= 3:
+                n_at = self.persona.note_at(gid, ts, real=real_at)
+                if self.persona.at_fine_due(gid, n_at, ts):
                     # 幅度要能跨过「闹小脾气」的门槛（v ≤ -0.30），否则日志喊着
                     # 「烦躁值上去了」，`#状态` 里却还是「平常 v=-0.22」。
                     self.persona.bump(gid, dv=-0.34, da=0.18, now=ts,
@@ -1762,8 +1765,8 @@ class Bot:
             self.detect_mood(gid, text, ts)
             if self.profile:
                 self.profile.note_at_bot(gid, qq)
-            n_at = self.persona.note_at(gid, ts)
-            if n_at >= 3:
+            n_at = self.persona.note_at(gid, ts, real=real_at)
+            if self.persona.at_fine_due(gid, n_at, ts):
                 # 规则里「讨厌被使唤、被一直催」要在状态上真体现，否则只是句空话。
                 # 用 bump 而不是 set_mood：被催的烦躁是叠上去的，不该把原本
                 # 「有点高兴」整个抹成「闹脾气」。幅度 −0.34 是为了从静息点一步
