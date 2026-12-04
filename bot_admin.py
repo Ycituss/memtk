@@ -44,6 +44,8 @@ VERBS = {
     "画像": "portrait", "portrait": "portrait",
     # 表达：这个群的句式习惯，命令行离线学，这里只查看
     "表达": "expression", "expression": "expression", "语气": "expression",
+    # 性格档：注意不能叫「style」——那个词已经归「说法/口头禅」了，两回事
+    "性格": "persona", "脾气": "persona", "persona": "persona",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -196,7 +198,8 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #设置 精力消耗 0.03  自己说一句扣多少（默认 0.03，要比「精力恢复」小，否则聊得越勤越蔫）
 #设置 精力衰减 0.08  白天没人说话时每小时掉多少（夜里换成回血，见「夜里精力」）
 #设置 夜里精力 0.05  夜里每小时恢复多少（默认 0.05，睡一觉回到一半以上）
-#设置 性格 乖巧   换性格档：乖巧（默认，软软的、被夸就认）/ 傲娇（嘴硬、别扭）
+#性格          看现在什么性格、能换成哪档；#性格 傲娇 直接换（乖巧/傲娇两档）
+#设置 性格 乖巧   同上（性格档也能当普通配置项改，两处是同一个开关）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
 #设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
 #设置 复读 4      同一句话连着刷几次就跟着复读（不扣饭、不占主动额度；复读开关 关 可关闭）
@@ -337,6 +340,8 @@ class Admin:
             return HELP
         if verb == "status":
             return self._status(gid)
+        if verb == "persona":
+            return self._persona(args)
         if verb == "group":
             return self._group(args)
         if verb == "record":
@@ -777,6 +782,7 @@ class Admin:
             f"（{'全部消息' if self.cfg.get('record.all') else '仅 @ 我的'}）",
             f"检索：{r.get('k')} 条 / 注入 {r.get('budget')} token / 冷却 {r.get('cooldown')}s",
             f"回复：{r.get('max_chars')} 字以内 / 生成上限 {r.get('max_tokens')} token",
+            f"性格：{self._style_label()}（发 #性格 傲娇 / #性格 乖巧 换）",
         ]
         # 主动接话的频率原先不显示，改了配置也没处核对，只能上服务器 grep
         c = self.cfg.get("chatter") or {}
@@ -1029,6 +1035,68 @@ class Admin:
                 self.on_llm()
             except Exception as e:
                 print(f"  [admin] 同步接口参数失败: {e}")
+
+    # ── 性格档 ───────────────────────────────────────────
+    def _style_table(self) -> dict:
+        """取 qq_chat 里那张档位表。
+
+        延迟导入是为了避开循环引用（qq_chat 在模块级就 import 了本文件）。
+        取不到就退回只有默认档的表：命令还能回话，不至于抛异常。
+        """
+        try:
+            from qq_chat import DEFAULT_STYLE, STYLES
+            return {"default": DEFAULT_STYLE, "styles": STYLES}
+        except Exception as e:
+            print(f"  [admin] 取性格档失败：{e}")
+            return {"default": "cute", "styles": {}}
+
+    def _style_label(self) -> str:
+        cur = str(self.cfg.get("persona.style") or "cute").strip().lower()
+        st = self._style_table()["styles"].get(cur) or {}
+        return st.get("label", cur)
+
+    def _persona(self, args: list[str]) -> str:
+        """#性格 —— 看现在什么脾气；#性格 傲娇 / 乖巧 —— 换。
+
+        为什么单独给一条命令而不是让人记「#设置 性格 x」：性格是群里天天被
+        感受到的东西，也是最常改的一项；一个词能看能改，比记「设置 + 字段名」
+        顺手得多。
+        """
+        tb = self._style_table()
+        styles = tb["styles"]
+        cur = str(self.cfg.get("persona.style") or tb["default"]).strip().lower()
+        cur_label = (styles.get(cur) or {}).get("label", cur)
+
+        if not args:
+            lines = [f"性格：{cur_label}（{cur}）"]
+            body = (styles.get(cur) or {}).get("rules", "")
+            if body:
+                lines += [x.strip("- ").strip() for x in body.splitlines()]
+            others = [(k, v) for k, v in styles.items() if k != cur]
+            if others:
+                lines.append("可以换成：" + "、".join(f"{v['label']}（{k}）"
+                                                for k, v in others))
+                # 例子用中文档名：发英文也能改，但没人愿意去记 cute/tsundere
+                lines.append(f"例：#性格 {others[0][1]['label']}")
+            return "\n".join(lines)
+
+        alias = {"乖巧": "cute", "可爱": "cute", "软萌": "cute", "乖": "cute",
+                 "黏人": "cute", "傲娇": "tsundere", "嘴硬": "tsundere"}
+        want = alias.get(args[0].strip(), args[0].strip().lower())
+        if want not in styles:
+            return ("性格只有两档：乖巧（cute）/ 傲娇（tsundere）。\n"
+                    f"现在是「{cur_label}」。")
+
+        old_label = cur_label
+        new_label = styles[want]["label"]
+
+        def fn():
+            self.cfg.put("persona.style", want)
+            return (f"性格：{old_label} → {new_label}\n"
+                    f"下一句话就按新的来（外形、记忆、话长规则都没变）。\n"
+                    f"已经聊过的旧话还在记忆里，头两天可能偶尔冒出一点旧腔调。")
+
+        return self._apply(fn)
 
     # ── 参数 ─────────────────────────────────────────────
     def _set(self, args: list[str], private: bool = False) -> str:

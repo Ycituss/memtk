@@ -466,4 +466,34 @@ ok("被拒之后档位没被改坏",
    str(bot.cfg.get("persona.style")))
 bot.cfg.put("persona.style", "cute")
 
+print("\n══ 16. #性格：看一眼、换一档 ══")
+ADM16 = "100000001"
+bot.cfg.put("persona.style", "cute")
+
+r16 = bot.admin.run(ADM16, "#性格", private=True)
+ok("#性格 说得出当前档", "乖巧" in r16, r16.splitlines()[0])
+ok("#性格 顺带说怎么换", "例：#性格" in r16, r16.splitlines()[-1])
+
+r16 = bot.admin.run(ADM16, "#性格 傲娇", private=True)
+ok("一条命令就能换档", bot.cfg.get("persona.style") == "tsundere",
+   str(bot.cfg.get("persona.style")))
+ok("换档有回执", "傲娇" in r16, r16.splitlines()[0])
+
+r16 = bot.admin.run(ADM16, "#性格 乖巧", private=True)
+ok("能换回来", bot.cfg.get("persona.style") == "cute",
+   str(bot.cfg.get("persona.style")))
+
+r16 = bot.admin.run(ADM16, "#性格 温柔", private=True)
+ok("乱填的档位被拒", "两档" in r16, r16)
+ok("被拒之后没改坏", bot.cfg.get("persona.style") == "cute",
+   str(bot.cfg.get("persona.style")))
+
+r16 = bot.admin.run(ADM16, "#状态", private=True)
+ok("#状态 里能看到性格", "性格：" in r16,
+   str([x for x in r16.splitlines() if "性格" in x]))
+ok("非管理号发 #性格 一律静默",
+   bot.admin.run("123456789", "#性格 傲娇", private=True) is None)
+ok("「说法」那条命令还在（别把 style 这个动词占了）",
+   "#说法" in bot.admin.run(ADM16, "#帮助", private=True))
+
 print("\n完成")
