@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 16
+CONFIG_VERSION = 17
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -121,6 +121,11 @@ DEFAULTS = {
         # 白饭要不要真的影响行为（饿 → 话短、少主动）。不拦回复是底线，那会变成
         # 「饭没了就不理人」，最难查。关掉就退回「白饭只是个提示词文案」。
         "bowl_affects": True,
+        # 性格档：cute = 乖乖可爱（默认），tsundere = 傲娇嘴硬。
+        # 换的是提示词里那几行脾气 + 心情的说法，外形/记忆/话长规则不变。
+        # 为什么做成档：性格是群友最直接感受到、也最容易改主意的一项，
+        # 写死就得改代码重新打包；做成档，群里一句「#设置 性格 傲娇」就换。
+        "style": "cute",
     },
     # 精力：和「白饭」分开的第二条轨。白饭是投喂玩法（谁喂谁有面子，影响的是
     # 「讨不讨饭」这类话术），精力是行为参数（影响话长和主动概率）。
@@ -294,7 +299,7 @@ DEFAULTS = {
 #
 # 只改「当前值仍然等于旧默认值」的项：用户手动调过的不动，那是他的选择。
 # 布尔项不在此列——它们不存在「旧值恰好等于旧默认」的歧义。
-_UPGRADE_ON = 16
+_UPGRADE_ON = 17
 _UPGRADE_DEFAULTS = (
     ("reply.max_chars", 150, 50),      # 真人发言中位数 7 字，150 是「长文」量级
     ("reply.max_tokens", 800, 200),    # 上限留太多，模型一定会铺垫
@@ -433,6 +438,7 @@ NUM_RULES = {
 # 和 NUM_RULES 一起构成「校验」这一层：配置文件写错时启动就报，不留到运行时。
 ENUM_RULES = {
     "reply.quote": ("auto", "always", "never"),
+    "persona.style": ("cute", "tsundere"),
 }
 
 BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",

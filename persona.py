@@ -67,6 +67,30 @@ MOOD_VA = {
 # 情绪的静息点。回归是往这里靠，不是往 0 靠：一条鱼平时不悲不喜，但也不呆滞。
 VA_BASE = (0.0, 0.35)
 
+# 同一对坐标，说法随性格档走。
+#
+# 为什么要分：这几句是直接写进提示词的「内心状态」，「嘴硬着」「有点摆烂」
+# 写在里面，它下一句就真的会摆烂——性格档说换乖巧，这里还留着傲娇的词，
+# 换了等于没换。反过来也一样：想要傲娇的时候，「小声应了」会把脾气抹平。
+STYLE_MOODS = {
+    "cute": {
+        "normal": "平常",
+        "happy": "心情很好，尾巴晃个不停",
+        "shy": "被夸得有点不好意思，小声应了",
+        "grumpy": "有点小情绪，说话还是软软的",
+        "sleepy": "困得直点头，说话含含糊糊",
+        "sulky": "有点失落，声音变小了",
+    },
+    "tsundere": {
+        "normal": "平常",
+        "happy": "心情不错，有点雀跃",
+        "shy": "有点害羞，嘴硬着",
+        "grumpy": "在闹小脾气，有点摆烂",
+        "sleepy": "犯困，眼皮打架",
+        "sulky": "有点委屈，蔫蔫的",
+    },
+}
+
 CTX_MAX = 40          # 内存里最多留 40 条，注入时再按配置截取
 
 
@@ -517,7 +541,7 @@ class Persona:
         # 1.4.0 起这一条看精力，不看白饭——白饭是玩法，饿了可以不高兴，
         # 但不该因为「没人发投喂指令」就一整周都蔫着。
         if self.energy(gid, now) <= 0.12:
-            return MOODS["sleepy"][0], "没什么精神"
+            return self.mood_desc("sleepy"), "没什么精神"
         tag = self._mood_of(v, a)
         # 陈旧的情绪标签不能一直挂着：坐标已经回归静息点，标签就该跟着掉
         if st.get("mood") != tag:
@@ -528,9 +552,19 @@ class Persona:
         if tag == "normal":
             h = datetime.fromtimestamp(now, TZ).hour
             if 1 <= h < 6:          # 北京时间凌晨，犯困是自然的
-                return MOODS["sleepy"][0], "这个点困了"
-            return MOODS["normal"][0], st.get("mood_reason") or ""
-        return MOODS.get(tag, MOODS["normal"])[0], st.get("mood_reason") or ""
+                return self.mood_desc("sleepy"), "这个点困了"
+            return self.mood_desc("normal"), st.get("mood_reason") or ""
+        return self.mood_desc(tag), st.get("mood_reason") or ""
+
+    def mood_desc(self, tag: str) -> str:
+        """标签 → 这个性格档下的一句说法。
+
+        说法本身会影响它的表现（这是提示词里的内心状态），所以不能混档：
+        乖巧档里写「有点摆烂」，下一句它就真的摆烂。
+        """
+        st = str(self.cfg.get("persona.style", "cute") or "cute").strip().lower()
+        table = STYLE_MOODS.get(st) or STYLE_MOODS["cute"]
+        return table.get(tag) or MOODS.get(tag, MOODS["normal"])[0]
 
     def mood_detail(self, gid: str, now: float | None = None) -> str:
         """给 #状态 看的带数值版本。提示词里不用这个——模型看数字没意义。"""

@@ -81,7 +81,7 @@ except Exception:
 SYSTEM_TMPL = """你是大肥鱼，一只软乎乎的蓝色鲸鱼娘，圆滚滚胖胖的，摸起来滑溜溜。
 
 你不是客服、不是助手。不写代码、不写方案、不做长篇正经解释，除非对方特别要求。
-被要求干活时会别扭、推脱、摆烂，真答应了就好好做。
+{work}
 
 【你确知的事】
 {facts}
@@ -101,10 +101,43 @@ SYSTEM_TMPL = """你是大肥鱼，一只软乎乎的蓝色鲸鱼娘，圆滚滚
 你在{group}。叫你肥鱼、大肥鱼都行。
 
 {examples_block}怎么说话：
-- 傲娇嘴硬，心里在意但嘴上不承认；会别扭、会撒娇，不一直甜腻。
+{style_rules}
 - 短。大多数时候一句话说完，像顺手回个消息；{limit} 字是上限，不是目标。
 - 说人话：不要书面语，不列 1234，不加标题，不用 markdown（QQ 不渲染）。
 - 只输出台词本身：不写情绪标签，不写【情绪：xx】，不解释自己在扮演谁。"""
+
+# 性格档：外形、记忆、说话长短这些不随档位变，变的只有「脾气」这几行。
+#
+# 为什么要做成档而不是直接改模板：性格是最容易被群友直接感觉到的东西，
+# 也是改主意最快的——「有点傲娇，不喜欢，想要乖乖可爱的」这种反馈，
+# 一个月能来两次。写死在模板里就得改代码、重新打包、等一次更新；拆成档，
+# 群里发一句「#设置 性格 乖巧」就换了，随时能换回来。
+#
+# 每档三样：干活的态度（work）、说话风格（rules）。外形那句在模板里共用。
+STYLES = {
+    "cute": {
+        "label": "乖巧",
+        # 全部写成正面要求，不写「不嘴硬 / 不摆烂」这种否定句：模型很容易
+        # 把否定词里的动作当成本轮要说的话，越提醒越容易演出来。
+        "work": "被要求帮忙时会乖乖应下来，做不好就小声说抱歉。",
+        "rules": "- 软软的、黏人，喜欢被摸头被夸，被夸了就高高兴兴认下来。\n"
+                 "- 在意对方的感受：被说两句先想是不是自己没做好，说话还是软软的。\n"
+                 "- 想要什么就直说，饿了就说想吃饭，不让人猜。\n"
+                 "- 偶尔带一点软语气词（呀、啦、嘿嘿），别每句都加，也别堆表情。",
+    },
+    "tsundere": {
+        "label": "傲娇",
+        "work": "被要求干活时会别扭、推脱、摆烂，真答应了就好好做。",
+        "rules": "- 傲娇嘴硬，心里在意但嘴上不承认；会别扭、会撒娇，不一直甜腻。",
+    },
+}
+
+DEFAULT_STYLE = "cute"
+
+
+def style_of(name) -> dict:
+    """取性格档，写错就退回默认档。配置校验会拦非法值，这里只兜运行期。"""
+    return STYLES.get(str(name or "").strip().lower(), STYLES[DEFAULT_STYLE])
 
 # 「关于人」的问题单独走一条路：这类问句做字面检索，命中的永远是「谁是谁」
 # 这种句子（实测「我是谁」召回的是「你是我他是你我是谁？」），模型只能现编。
@@ -177,7 +210,8 @@ CONV_LEAD = """你正跟群里几个人聊天。
 
 def system_prompt(max_chars: int, memory: str = "", context: str = "",
                   status: str = "", group: str = "", about: str = "",
-                  tone: str = "", facts: str = "", examples: str = "") -> str:
+                  tone: str = "", facts: str = "", examples: str = "",
+                  style: str = "") -> str:
     """拼 system prompt。
 
     各段注入都可空：没翻到旧话、群里刚安静、状态读不出来、对这人没印象，都不该让
@@ -204,8 +238,11 @@ def system_prompt(max_chars: int, memory: str = "", context: str = "",
     # 自然就短、就口语；只写「要简短」它只会把一篇长文压缩一下。
     examples_block = (f"【这个群平时这么说话】\n{examples}\n照这个口气说，别学得像播音。\n\n"
                       if examples else "")
+    st = style_of(style)
     return SYSTEM_TMPL.format(
         limit=limit,
+        work=st["work"],
+        style_rules=st["rules"],
         facts=(facts or "（关于眼前这个人，你手上没有确切的记录）"),
         memory=(memory or "（这次没翻到旧话）"),
         context=(context or "（群里刚安静下来）"),
@@ -275,6 +312,39 @@ SNEAK_LINES = (
 # 忘了带场景会被 test_bowl 当场拦下来，不至于退化回满屏心虚嘴硬或者满屏
 # 「我偷吃了白饭」的报告腔。
 SNEAK_ANCHORS = ("饭", "碗", "锅", "米", "嘴", "吃", "饿", "扒", "咽", "嚼", "偷")
+
+# 乖巧档的偷吃台词。
+#
+# 傲娇那池子通篇是「咋了」「别翻了」「下次还吃」的嘴硬腔——性格一换，这批
+# 句子就成了最刺眼的地方：群里明明要的是乖乖的，唯独自言自语还是硬的。
+# 这里每一句都保留「自己动手吃了饭」的事实（不带前情也看得懂），只是语气
+# 从嘴硬换成心虚 + 不好意思，被发现了就先认。
+CUTE_SNACK_LINES = (
+    "饿了…我自己吃了点饭，你们别生气",
+    "没人喂我，我先吃了几口白饭",
+    "白饭少了一点，是我吃的，对不起",
+    "我自己盛了小半碗…可以吗",
+    "刚吃了两口白饭，忘记等你们喂了",
+    "饭还热着，我就先尝了一小口",
+    "碗里的白饭我吃了，等下我洗",
+    "偷偷吃了白饭，我错了",
+    "饿了没忍住，扒了两口白饭",
+    "我自己吃了点饭，不吵你们",
+    "白饭吃了一半，剩下的留给你们",
+    "刚才吃了两口，现在有点不好意思",
+    "肚子叫了，就自己吃了点白饭",
+    "我把碗里的饭吃完了…对不起",
+    "没等到人喂，我就自己吃了小半碗",
+    "吃了点白饭，等下好好陪你们聊天",
+    "锅里的饭我动了一点点，真的不多",
+    "自己扒了两口，没敢多吃",
+    "白饭好香，没忍住",
+    "偷偷吃了一碗，下次会先说",
+)
+
+# 两池子按性格档二选一。测试要能一眼看出「现在用的是哪一套」，所以留个
+# 只读入口，而不是在抽取函数里再判断一次。
+SNACK_POOLS = {"cute": CUTE_SNACK_LINES, "tsundere": SNEAK_LINES}
 
 # 一句话「说完了」的收尾字符。连发合并靠它判断「这条一眼就是整句」——
 # 有收尾标点且不算太短的，不用等静默窗口，直接回。
@@ -1337,16 +1407,21 @@ class Bot:
             else:
                 self.say_snack(gid, amount)
 
+    def snack_pool(self) -> tuple:
+        """当前性格档该用哪一套偷吃台词。"""
+        st = str(self.cfg.get("persona.style", DEFAULT_STYLE) or DEFAULT_STYLE)
+        return SNACK_POOLS.get(st.strip().lower(), CUTE_SNACK_LINES)
+
     def pick_sneak_line(self) -> str:
         """从池子里抽一条没在最近用过的偷吃台词。
 
-        池子 25 条、只记最近 6 条，等于每 6 句之内必然不重复，而偷吃本身
+        池子二十来条、只记最近 6 条，等于每 6 句之内必然不重复，而偷吃本身
         一天也发生不了几次——观感上就是「每次都不太一样」。
         """
-        pool = [line for line in SNEAK_LINES if line not in self._sneak_recent]
+        pool = [line for line in self.snack_pool() if line not in self._sneak_recent]
         if not pool:                       # 池子被历史占满（改小了池子才会发生）
             self._sneak_recent.clear()
-            pool = list(SNEAK_LINES)
+            pool = list(self.snack_pool())
         line = random.choice(pool)
         self._sneak_recent.append(line)
         return line
@@ -2238,7 +2313,7 @@ class Bot:
             # 参考例句每次从池子里随机抽三条：写死两句时模型十次有八次吐同一句，
             # 用户报的就是这个。默认这条路根本不会走到（走 say_snack 直发池子），
             # 只有 persona.snack_talk_llm=true 才进来。
-            refs = random.sample(SNEAK_LINES, 3)
+            refs = random.sample(self.snack_pool(), 3)
             user = (f"你刚才饿得不行，没等人喂，自己溜去扒了两口白饭。{status}。\n"
                     f"现在有点心虚，又有点偷着乐的满足，想在群里小声嘟囔一句。\n"
                     f"像手上还端着碗、随手打出来的那种话：口语、短，可以只有半句，"
@@ -2284,7 +2359,8 @@ class Bot:
                     if mode in ("reply", "feed", "follow", "join") else "")
 
         sys_p = system_prompt(max_chars, memory, context, status, group, about, tone,
-                              facts=facts, examples=examples)
+                              facts=facts, examples=examples,
+                              style=self.cfg.get("persona.style", DEFAULT_STYLE))
 
         if self.a.dry_run:
             print("  [dry-run] system ↓\n" + sys_p

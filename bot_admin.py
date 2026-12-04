@@ -108,6 +108,8 @@ SET_KEYS = {
     "精力": "energy.enabled", "精力开关": "energy.enabled",
     "精力恢复": "energy.per_msg", "精力消耗": "energy.per_reply",
     "精力衰减": "energy.decay_per_hour", "夜里精力": "energy.night_gain_per_hour",
+    # 性格档：说的是提示词里那几行脾气，外形和记忆不变
+    "性格": "persona.style", "人格": "persona.style", "脾气": "persona.style",
     # 连发合并：群友把一件事拆几条发，等他说完再一起看
     "合并": "merge.enabled", "连发": "merge.enabled",
     "合并等待": "merge.quiet_s", "等他说完": "merge.quiet_s",
@@ -156,6 +158,7 @@ STR_KEYS = {
     "llm.embed_model": ("向量模型", False),
     "record.group": ("记忆库归属群", False),
     "reply.quote": ("引用回复", False),
+    "persona.style": ("性格档", False),
 }
 
 # 「清空」的几种说法：清掉后回落到环境变量 / 内置默认
@@ -193,6 +196,7 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #设置 精力消耗 0.03  自己说一句扣多少（默认 0.03，要比「精力恢复」小，否则聊得越勤越蔫）
 #设置 精力衰减 0.08  白天没人说话时每小时掉多少（夜里换成回血，见「夜里精力」）
 #设置 夜里精力 0.05  夜里每小时恢复多少（默认 0.05，睡一觉回到一半以上）
+#设置 性格 乖巧   换性格档：乖巧（默认，软软的、被夸就认）/ 傲娇（嘴硬、别扭）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
 #设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
 #设置 复读 4      同一句话连着刷几次就跟着复读（不扣饭、不占主动额度；复读开关 关 可关闭）
@@ -1150,6 +1154,14 @@ class Admin:
             if val not in ("auto", "always", "never"):
                 return ("引用方式只有三种：自动 / 总是 / 从不。\n"
                         "自动 = 短句和插话不引用，像回答具体问题时才引用。")
+        elif path == "persona.style":
+            # 中文说法直接收，别让人去记英文档名
+            alias = {"乖巧": "cute", "可爱": "cute", "软萌": "cute", "乖": "cute",
+                     "黏人": "cute", "傲娇": "tsundere", "嘴硬": "tsundere"}
+            val = alias.get(val, val.lower())
+            if val not in ("cute", "tsundere"):
+                return ("性格只有两档：乖巧（cute）/ 傲娇（tsundere）。\n"
+                        "乖巧 = 软软的、被夸就认、被说先反省；傲娇 = 嘴硬、别扭。")
         elif path == "llm.base_url" and not re.match(r"^https?://", val):
             return f"接口地址要以 http:// 或 https:// 开头，你给的是「{val}」"
         elif path == "llm.model" and any(c.isspace() for c in val):

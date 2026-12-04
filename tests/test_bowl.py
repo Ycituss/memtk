@@ -204,22 +204,41 @@ bot.persona.pending_snacks.append((GID, 5.0, now))
 bot.maybe_snack()
 ok("20 分钟内不重复嘟囔", not SENT, str(SENT))
 
-print("\n══ 11. 台词池：30 条、抽哪条都不重样、句句像人说的 ══")
-ok("池子至少十几条", len(Q.SNEAK_LINES) >= 15, f"{len(Q.SNEAK_LINES)} 条")
-ok("池子里没有重复句", len(set(Q.SNEAK_LINES)) == len(Q.SNEAK_LINES))
+print("\n══ 11. 台词池：两套按性格档走、抽哪条都不重样、句句像人说的 ══")
+# 台词分成两套：乖巧档（默认）和傲娇档。抽哪套看 persona.style，
+# 用错套是最刺眼的地方——群里要乖乖的，唯独自言自语还是嘴硬腔。
+ok("两套池子都有十几条",
+   all(len(pool) >= 15 for pool in Q.SNACK_POOLS.values()),
+   str({k: len(v) for k, v in Q.SNACK_POOLS.items()}))
+ok("默认档抽的是乖巧那套", bot.snack_pool() is Q.CUTE_SNACK_LINES,
+   bot.cfg.get("persona.style"))
+bot.cfg.put("persona.style", "tsundere")
+ok("切到傲娇档就抽嘴硬那套", bot.snack_pool() is Q.SNEAK_LINES)
+bot.cfg.put("persona.style", "cute")
+for _name, _pool in Q.SNACK_POOLS.items():
+    ok(f"{_name} 池子里没有重复句", len(set(_pool)) == len(_pool))
+    ok(f"{_name} 池子每句都看得出在吃东西",
+       not [x for x in _pool if not any(a in x for a in Q.SNEAK_ANCHORS)],
+       str([x for x in _pool if not any(a in x for a in Q.SNEAK_ANCHORS)]))
+    ok(f"{_name} 池子没有小作文", not [x for x in _pool if len(x) > 20],
+       str([x for x in _pool if len(x) > 20]))
 bot._sneak_recent.clear()
 picked = [bot.pick_sneak_line() for _ in range(12)]
 ok("前 6 次互不相同", len(set(picked[:6])) == 6, str(len(set(picked[:6]))))
 ok("任何一句和之后 6 句都不撞",
    all(picked[i] not in picked[i + 1:i + 7] for i in range(len(picked))))
-ok("抽出来的都在池子里", all(x in Q.SNEAK_LINES for x in picked))
+ok("抽出来的都在当前那套池子里", all(x in bot.snack_pool() for x in picked))
 ok("没有一句报碗数", all(not any(c.isdigit() for c in x) for x in picked))
 # 每句都得自带饭/碗/锅/嘴这类看得见的东西，不然不知道白饭玩法的人只看到
 # 群里突然冒一句没头没脑的心虚话，看不出他在偷嘴。
 dry = [x for x in Q.SNEAK_LINES if not any(a in x for a in Q.SNEAK_ANCHORS)]
-ok("每句都能让陌生人看出在吃东西", not dry, str(dry))
+ok("傲娇池每句都能让陌生人看出在吃东西", not dry, str(dry))
 long = [x for x in Q.SNEAK_LINES if len(x) > 20]
-ok("没有一句长得像小作文", not long, str(long))
+ok("傲娇池没有一句长得像小作文", not long, str(long))
+harsh = ("咋了", "别翻了", "认", "还吃", "算偷")
+ok("乖巧池不出现傲娇腔的硬话",
+   not [x for x in Q.CUTE_SNACK_LINES if any(h in x for h in harsh)],
+   str([x for x in Q.CUTE_SNACK_LINES if any(h in x for h in harsh)]))
 # 每条都写成「我偷吃了白饭」的完整声明就是 AI 味：句式齐、都在交代。真人
 # 被抓现行更多是半句、硬撑、边吃边说，所以要求有一定比例的括号动作句。
 acts = [x for x in Q.SNEAK_LINES if x.startswith("（")]
@@ -242,7 +261,7 @@ cfg.put("persona.snack_talk_chance", 1.0)
 bot.persona.pending_snacks.append((GID, 4.0, now))
 bot.maybe_snack()
 ok("发出去了", len(sent_lines) == 1, str(sent_lines))
-ok("发的是池子里的原话", sent_lines and sent_lines[0] in Q.SNEAK_LINES,
+ok("发的是当前那套池子里的原话", sent_lines and sent_lines[0] in bot.snack_pool(),
    str(sent_lines))
 ok("没调模型", not calls, str(len(calls)))
 

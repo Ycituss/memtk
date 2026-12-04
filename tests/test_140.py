@@ -361,22 +361,26 @@ ok("静息点显示「平常」", P.mood_detail(G2, _ts).startswith("平常"),
 _va_reset()
 bot.detect_mood(G2, "你也太可爱了吧", _ts)
 ok("被夸 → 愉悦度上去", P._va(G2, _ts)[0] > 0.2, str(P._va(G2, _ts)))
-ok("被夸 → 说法是害羞", "害羞" in P.mood(G2, _ts)[0], P.mood(G2, _ts)[0])
+# 断言标签而不是具体措辞：措辞随性格档变，标签不随——这一组测的是坐标，
+# 措辞在 15 组里单独测。
+ok("被夸 → 标签是害羞",
+   P._mood_of(*P._va(G2, _ts)) == "shy", str(P._mood_of(*P._va(G2, _ts))))
 
 _va_reset()
 bot.detect_mood(G2, "你这笨鱼", _ts)
 ok("被欺负 → 愉悦度下来", P._va(G2, _ts)[0] < -0.3, str(P._va(G2, _ts)))
 # 这条是本次修的：−0.26 差 0.02 到 −0.28 的门槛，单次被说一句会显示「平常」
-ok("被欺负 → 说法是委屈（不是平常）", "委屈" in P.mood(G2, _ts)[0],
-   P.mood(G2, _ts)[0])
+ok("被欺负 → 标签是委屈（不是平常）",
+   P._mood_of(*P._va(G2, _ts)) == "sulky", str(P._mood_of(*P._va(G2, _ts))))
 
 _va_reset()
 now_real = time.time()
 P.g(G2, now_real)["at_ts"] = []          # 前面的用例已经 @ 过，计数从这重新开始
 for _ in range(3):
     bot.handle(ev(U1, txt("在吗", at=True), now_real))
-ok("十分钟内被喊 3 次 → 闹小脾气", "脾气" in P.mood(G2, now_real)[0],
-   P.mood(G2, now_real)[0])
+ok("十分钟内被喊 3 次 → 标签是闹脾气",
+   P._mood_of(*P._va(G2, now_real)) == "grumpy",
+   str(P._mood_of(*P._va(G2, now_real))))
 bot.pending.clear()
 SENT.clear()
 
@@ -418,8 +422,9 @@ for i in range(7):
     bot.handle(ev(U1, txt("在吗", at=True), now14 + i * 20))
 v14 = P._va(G2, now14 + 200)[0]
 ok("7 条真 @ 只罚一次（不是撞底）", -0.45 < v14 < -0.25, f"v={v14:+.2f}")
-ok("罚了就该显示闹脾气", "脾气" in P.mood(G2, now14 + 200)[0],
-   P.mood(G2, now14 + 200)[0])
+ok("罚了就该是闹脾气这个标签",
+   P._mood_of(*P._va(G2, now14 + 200)) == "grumpy",
+   str(P._mood_of(*P._va(G2, now14 + 200))))
 
 _mood_reset(now14)
 for i in range(3):
@@ -428,5 +433,37 @@ ok("上一轮滑过去之后，再连喊还能再罚一次",
    P._va(G2, now14 + 1000)[0] < -0.25, f"{P._va(G2, now14 + 1000)[0]:+.2f}")
 bot.pending.clear()
 SENT.clear()
+
+print("\n══ 15. 性格档：乖巧（默认）/ 傲娇 ══")
+# 群友反馈「有点傲娇，不喜欢，想要乖一点的」——脾气这几行原本写死在模板里，
+# 现在拆成档：换档只换提示词里的脾气和心情说法，外形/记忆/话长规则不动。
+sp_cute = Q.system_prompt(50, style="cute")
+sp_ts = Q.system_prompt(50, style="tsundere")
+ok("默认档的提示词里没有「傲娇」", "傲娇" not in sp_cute)
+ok("默认档要求乖乖应下来", "乖乖应下来" in sp_cute)
+# 否定句会反向暗示：「不摆烂」写进提示词，模型更容易把「摆烂」演出来
+ok("默认档不用否定句写脾气",
+   not any(w in sp_cute for w in ("摆烂", "嘴硬", "别扭")), sp_cute[:0])
+ok("傲娇档还留着嘴硬", "傲娇嘴硬" in sp_ts)
+ok("两档的提示词确实不同", sp_cute != sp_ts)
+
+bot.cfg.put("persona.style", "cute")
+st15 = P.g(GID, time.time())
+st15["va"] = [-0.5, 0.6]
+st15["va_at"] = time.time()
+st15["energy"] = 0.8
+st15["energy_at"] = time.time()
+ok("乖巧档闹情绪也不说「摆烂」", "摆烂" not in P.mood(GID)[0], P.mood(GID)[0])
+bot.cfg.put("persona.style", "tsundere")
+ok("傲娇档才说摆烂", "摆烂" in P.mood(GID)[0], P.mood(GID)[0])
+
+msg15 = bot.admin._set(["性格", "乖巧"], private=True)
+ok("命令能把档切回来", "cute" in msg15, msg15)
+msg15b = bot.admin._set(["性格", "温柔"], private=True)
+ok("乱填的档位被拒并说明两档", "两档" in msg15b, msg15b)
+ok("被拒之后档位没被改坏",
+   bot.cfg.get("persona.style") in ("cute", "tsundere"),
+   str(bot.cfg.get("persona.style")))
+bot.cfg.put("persona.style", "cute")
 
 print("\n完成")
