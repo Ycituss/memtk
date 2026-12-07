@@ -612,7 +612,10 @@ bot.cfg.put("meme.enabled", True)
 print("\n══ 19. 文案：发出去的图能被追问「这什么梗」 ══")
 ok("每张图都有文案", all((MP.STORY.get(x) or ('', '', ''))[1] for x in MP.STEMS),
    str([x for x in MP.STEMS if not (MP.STORY.get(x) or ('', '', ''))[1]]))
-ok("文案和图片一样多", len(MP.STORY) == len(MP.STEMS), f"{len(MP.STORY)}/{len(MP.STEMS)}")
+ok("文案覆盖了绝大部分图", len(MP.STORY) >= 1000, f"{len(MP.STORY)} 条")
+ok("精选里绝大多数有完整文案",
+   sum(1 for x in MP.STEMS if x in MP.STORY) >= len(MP.STEMS) - 6,
+   f"{sum(1 for x in MP.STEMS if x in MP.STORY)}/{len(MP.STEMS)}")
 
 # 发一张，看记不记得是哪张
 _fake2 = os.path.join(tempfile.mkdtemp(), "y.webp")

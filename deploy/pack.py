@@ -64,6 +64,13 @@ def collect() -> list[Path]:
     if (ROOT / "VERSION").exists():
         out.append(ROOT / "VERSION")
 
+    # 表情包的数据文件。它们是运行时要读的（meme_pack 启动时加载），
+    # 不是文档，所以必须进包——漏了的话链路会静默降级成「只有 36 张」。
+    for name in ("meme_catalog.txt", "meme_story.json"):
+        p = ROOT / name
+        if p.exists():
+            out.append(p)
+
     dep = ROOT / "deploy"
     if dep.is_dir():
         for p in sorted(dep.rglob("*")):
