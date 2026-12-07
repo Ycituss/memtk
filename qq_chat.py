@@ -555,6 +555,17 @@ class Bot:
         self._meme_last_sent: dict[str, str] = {}
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
         # 多付一次 embeddings 调用，后者决定要不要跑衰减清理。
+        # 运行状态：给 /health 和看门狗用。这几项存在的唯一目的，是让
+        # 「进程还在、对话停了」这种状态一眼看得出是哪一层断了。
+        self.boot_ok = False
+        self.started_at = time.time()
+        self.t_evt = 0.0          # 最后一条事件进队列的时刻
+        self.t_handle = 0.0       # 最后一条事件处理完的时刻
+        self.t_reply = 0.0        # 最后一次成功发出去的时刻
+        self.err_n = 0            # 累计处理异常条数
+        self.loop_n = 0           # 工作线程跑过多少轮（看它到底在不在转）
+        self.revives = 0          # 被看门狗救活过几次
+        self.stopping = False     # 正常退出中，看门狗别再复活它
         self._vec_ready = False
         self._last_consolidate = 0.0
         # 管理命令：所有 DB 访问都在 worker 线程，所以 stats 用回调而不是提前查
@@ -767,38 +778,70 @@ class Bot:
             print("[live] 回写已关闭：只读历史，新消息不入库")
         return self.live.enabled
 
+    def pre_steps(self) -> int:
+        """工作线程每轮开头那几步，逐个兜住异常。
+
+        这几步原来裸奔在 while 里：_flush_pending 走的就是「答话」那条路，
+        它抛一次异常，线程就没了，而进程、端口、healthcheck 全都正常——
+        群里表现为「一直不回话」，日志里只有一行 threading 的 traceback。
+        现在一步失败只丢这一轮，返回这轮失败了几步。
+        """
+        failed = 0
+        for step, fn in (("热更新", self.maybe_reload),
+                         ("记忆整理", self.maybe_consolidate),
+                         ("补发连发", self._flush_pending),
+                         ("白饭自愈", self.maybe_snack)):
+            try:
+                fn()
+            except Exception as e:
+                failed += 1
+                self.err_n += 1
+                print(f"[err] {step} 失败（不影响继续）：{type(e).__name__}: {e}")
+        return failed
+
     def worker(self):
-        """所有 DB / 模型调用只发生在这个线程里"""
+        """所有 DB / 模型调用只发生在这个线程里。
+
+        这个线程一死，表现是「进程还在、群里不说话了」：HTTP 端口还开着、
+        /health 还回 200，但没有任何人消费队列。所以这里有两道保险：
+          · boot 失败也要把原因打全（原来只 catch ScopeError，其他异常静默
+            带走线程，日志里只有一行 threading 的 traceback）；
+          · 循环顶部那几步（热更新/整理/补发/自愈）也各自兜住——它们原来
+            裸露在外，一个配置读错就能让整条对话链停摆。
+        """
         try:
             self.boot()
+            self.boot_ok = True
         except ScopeError as e:
             print(f"[fatal] {e}")
             return
+        except Exception as e:
+            import traceback
+            print(f"[fatal] 启动失败，工作线程退出：{type(e).__name__}: {e}")
+            traceback.print_exc()
+            return
         while True:
-            # 配置文件被外面改过就热更新。放循环顶部：每条消息处理前都看一眼，
-            # 改完立刻生效，不用等下班消息。
-            self.maybe_reload()
-            # 记忆整理：内部先判断「离上次够不够久」，平时就是一次浮点比较，
-            # 不占什么。放在这里而不是定时线程里，是因为 DB 只能这个线程碰。
-            self.maybe_consolidate()
-            # 攒着的连发到点了就发。放在取消息之前：前一条消息刚处理完
-            # （可能跑了十秒模型），这里正好是它到期的时刻。
-            self._flush_pending()
-            # 白饭自愈是在 settle() 里发生的（每条消息都会触发），但「说不说」
-            # 得在这儿定：要判群在不在应答、是不是免打扰、有没有人在连发。
-            self.maybe_snack()
+            self.loop_n += 1
+            self.pre_steps()
             try:
                 ev = self.q.get(timeout=self._wait_timeout())
             except queue.Empty:
                 # 空闲时也每 2 秒醒一次，改完文件静置也能生效
-                self.maybe_idle()
+                try:
+                    self.maybe_idle()
+                except Exception as e:
+                    self.err_n += 1
+                    print(f"[err] 空闲任务失败（不影响继续）：{type(e).__name__}: {e}")
                 continue
             if ev is None:
                 break
+            self.t_evt = time.time()
             try:
                 self.handle(ev)
             except Exception as e:
+                self.err_n += 1
                 print(f"[err] 处理事件失败: {type(e).__name__}: {e}")
+            self.t_handle = time.time()
             # 处理完一条也要看一眼：合并槽可能在他打字的时候已经到期了。
             # 只在队列空转时看的话，前面堵着消息就永远轮不到它。
             self._flush_pending()
@@ -1525,6 +1568,7 @@ class Bot:
             print(f"  [meme ✗] 没发出去（{resp}）：{stem}")
             return False
         print(f"  [meme] 发了 #{stem}（{MEME.NOTE_OF.get(stem, '')}）")
+        self.t_reply = time.time()
         return True
 
     def pick_meme(self, scene: str) -> str:
@@ -1704,7 +1748,56 @@ class Bot:
                   f"改 {self.cfg.path} 补一个号即可，会自动读到")
         return True
 
+    def health(self) -> dict:
+        """运行状态。给 /health 和看门狗用，全部是内存里的计数，不碰 DB。
+
+        存在的理由很具体：进程活着、端口在答，不代表对话还通——工作线程死了
+        就是「群消息全进队列没人管」。这几个数能一眼分清是哪一层断了。
+        """
+        now = time.time()
+        return {
+            "worker": bool(self.boot_ok),
+            "loop": int(self.loop_n),
+            "queue": self.q.qsize(),
+            "idle_evt_s": int(now - self.t_evt) if self.t_evt else -1,
+            "idle_handle_s": int(now - self.t_handle) if self.t_handle else -1,
+            "idle_reply_s": int(now - self.t_reply) if self.t_reply else -1,
+            "errors": int(self.err_n),
+            "revives": int(self.revives),
+            "up_s": int(now - self.started_at),
+        }
+
+    def health_text(self) -> str:
+        h = self.health()
+        up = h["up_s"]
+        up_txt = (f"{up // 3600} 小时 {(up % 3600) // 60} 分" if up >= 3600
+                  else f"{up // 60} 分 {up % 60} 秒")
+
+        def ago(n: int) -> str:
+            if n < 0:
+                return "还没有"
+            if n < 90:
+                return f"{n} 秒前"
+            if n < 5400:
+                return f"{n // 60} 分钟前"
+            return f"{n // 3600} 小时前"
+
+        lines = [
+            "qq_chat alive",
+            f"版本：{read_version()}｜已运行 {up_txt}",
+            ("工作线程：在跑（第 %d 轮）" % h["loop"]) if h["worker"]
+            else "工作线程：❌ 没起来（对话不会有人处理）",
+            f"队列积压：{h['queue']} 条"
+            + ("（一直不降说明没人消费）" if h["queue"] > 20 else ""),
+            f"上次收到事件：{ago(h['idle_evt_s'])}"
+            f"｜上次处理完：{ago(h['idle_handle_s'])}"
+            f"｜上次发言：{ago(h['idle_reply_s'])}",
+            f"处理异常累计 {h['errors']} 次｜被看门狗重启 {h['revives']} 次",
+        ]
+        return "\n".join(lines)
+
     def stop(self):
+        self.stopping = True
         try:
             self.q.put_nowait(None)
         except queue.Full:
@@ -1761,6 +1854,8 @@ class Bot:
         # 一定带 id。这是唯一能和「被风控拦下」区分开的信号。
         mid = str(((resp or {}).get("data") or {}).get("message_id") or "") \
             if isinstance(resp, dict) else ""
+        if mid:
+            self.t_reply = time.time()
         if not mid:
             print(f"  [reply ✗] 没发出去（{resp}）：{text[:60]}")
             return ""
@@ -2828,10 +2923,22 @@ class Handler(BaseHTTPRequestHandler):
             self.bot.submit(ev)
 
     def do_GET(self):
+        """健康检查。
+
+        第一行永远是 `qq_chat alive`——容器 healthcheck 只探活端口，改掉它
+        会让编排以为服务挂了。后面几行是给人看的：工作线程还在不在、队列有
+        没有积压、上次发言是多久之前。「进程活着但对话停了」就是靠这几行
+        区分出来的（原来看不出任何差别）。
+        """
+        bot = Handler.bot
+        try:
+            body = bot.health_text() if bot else "qq_chat alive（还没初始化）"
+        except Exception as e:
+            body = f"qq_chat alive（健康信息取失败：{type(e).__name__}: {e}）"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"qq_chat alive")
+        self.wfile.write(body.encode("utf-8"))
 
     def log_message(self, *a):
         pass
@@ -3027,6 +3134,32 @@ def main():
 
     worker = threading.Thread(target=bot.worker, daemon=True)
     worker.start()
+
+    def watch():
+        """工作线程的看门狗。
+
+        为什么需要：这个线程一死，进程和端口都还正常，群里却一个字都不回；
+        没人看日志的话，能一直拖着以为「网络问题」。这里每 10 秒看一眼，
+        死了就重开一个（最多 3 次），并把次数暴露到 /health 里。
+        """
+        cur = {"t": worker, "n": 0}
+        while True:
+            time.sleep(10)
+            if bot.stopping:
+                return
+            if cur["t"].is_alive():
+                continue
+            if cur["n"] >= 3:
+                print("[watchdog] 工作线程连续 3 次退出，不再重启，请查日志")
+                return
+            cur["n"] += 1
+            bot.revives = cur["n"]
+            print(f"[watchdog] 工作线程已退出，第 {cur['n']} 次重启")
+            nt = threading.Thread(target=bot.worker, daemon=True)
+            cur["t"] = nt
+            nt.start()
+
+    threading.Thread(target=watch, daemon=True).start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     Handler.bot = bot
     signal.signal(signal.SIGTERM, _on_term)

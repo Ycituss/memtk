@@ -645,4 +645,42 @@ ok("#梗 查不到时说清楚", "没找到" in r19c, r19c.splitlines()[0])
 r19d = bot.admin.run(ADM16, "#梗", private=True)
 ok("#梗 不带参数给用法", "按编号查" in r19d, r19d.splitlines()[0])
 
+print("\n══ 20. 进程还在、对话停了：能自己看出来、也不会再静默死掉 ══")
+# 症状：容器活着、端口 200、群里一个字不回。原因是工作线程死了而没人知道。
+# 这里锁三件事：单步异常不带走线程、健康信息能说明白、正常退出不被看门狗复活。
+
+bot.maybe_reload = lambda: None
+bot.maybe_consolidate = lambda: None
+bot.maybe_snack = lambda: None
+_dummy_flush = bot._flush_pending
+bot._flush_pending = lambda: (_ for _ in ()).throw(RuntimeError("模拟配置读错"))
+_err0 = bot.err_n
+_failed = bot.pre_steps()
+bot._flush_pending = _dummy_flush
+ok("某一步炸了，这一轮只算失败、不抛出去", _failed == 1, str(_failed))
+ok("异常计数 +1", bot.err_n == _err0 + 1, str(bot.err_n))
+
+_h = bot.health()
+for k in ("worker", "loop", "queue", "idle_evt_s", "idle_reply_s",
+          "errors", "revives", "up_s"):
+    if k not in _h:
+        break
+ok("健康信息字段齐全", k in _h if _h else False, str(sorted(_h)))
+txt20 = bot.health_text()
+ok("第一行仍是容器探活要的那句", txt20.splitlines()[0] == "qq_chat alive",
+   txt20.splitlines()[0])
+ok("说得出工作线程在不在", ("在跑" in txt20) or ("没起来" in txt20),
+   txt20.splitlines()[2])
+ok("说得出队列积压和上次发言", "队列积压" in txt20 and "上次发言" in txt20)
+
+bot.boot_ok = False
+ok("线程没起来时直接说「对话不会有人处理」",
+   "对话不会有人处理" in bot.health_text())
+bot.boot_ok = True
+
+ok("默认不在退出状态（看门狗才会守）", bot.stopping is False)
+bot.stop()
+ok("stop() 之后看门狗不再复活它", bot.stopping is True)
+bot.stopping = False
+
 print("\n完成")
