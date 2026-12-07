@@ -119,21 +119,22 @@ def codes_line(crops: list[dict]) -> str:
 
 
 def to_text(crops: list[dict], now: float | None = None) -> str:
-    """纯文字版（画不出图时用，也是发图时的兜底）。"""
+    """纯文字版（画不出图时用，也是发图时的兜底）。
+
+    故意不写「更新 HH:MM」：RSS 里的 pubDate 是提醒生成时刻，跟菜价的刷新点
+    对不上（菜价每日 12:00 / 20:00 清零，提醒却可能在两次刷新之间任意时刻
+    生成）。写一个错的时间比不写更误导，所以只写口径。
+    """
     if not crops:
         return "今日菜价：订阅里这段时间没有任何价格提醒。"
-    ts = latest(crops) or (now or 0)
-    head = "今日菜价"
-    if ts:
-        head += f"（更新 {datetime.fromtimestamp(ts, TZ):%m-%d %H:%M}）"
-    lines = [head]
+    lines = ["今日菜价"]
     for c in crops:
         # 阈值（大于 20 / 等于 24）不进正文：用户明确说它是无效信息。
         # 数据里仍然留着，只是不展示——排查「为什么提醒我」时还查得到。
         rule = ""   # noqa: F841  （保留变量说明口径，别用又删）
         code = f"  星空码 {c['code']}" if c.get("code") else ""
         lines.append(f"{c['crop']}  {_fmt_price(c['price'])} 元{code}")
-    lines.append(f"共 {len(crops)} 种 · 每种取最高价 · 来源 xbgd.sanha2333.cn")
+    lines.append(f"共 {len(crops)} 种 · 每种取最高价 · 每日 12:00 / 20:00 清零")
     return "\n".join(lines)
 
 
@@ -148,12 +149,10 @@ def render(crops: list[dict], now: float | None = None) -> bytes:
     H = header_h + rows_h + footer_h
     c = C.Canvas(W, H)
 
-    # 顶部：标题 + 更新时间（右对齐）
+    # 顶部：只放标题。原来右上角写「更新 MM-DD HH:MM」，用的是 RSS 的
+    # pubDate——那是提醒生成的时刻，与菜价刷新点（每日 12:00 / 20:00 清零）
+    # 对不上，写出来是错的，索性不写。
     c.text(PAD, 62, "今日菜价", (28, 28, 31), bold=True)
-    ts = latest(crops) or (now or 0)
-    if ts:
-        when = datetime.fromtimestamp(ts, TZ).strftime("更新 %m-%d %H:%M")
-        c.text(W - PAD - c.width(when), 62, when, (140, 138, 132))
     c.fill(PAD, 78, W - PAD * 2, 2, (226, 224, 218))
 
     if not crops:
@@ -180,6 +179,6 @@ def render(crops: list[dict], now: float | None = None) -> bytes:
     # 穿过，跟页脚文字挤在一起），文字再往下 44px。
     y_end = header_h + rows_h
     c.fill(PAD, y_end + 8, W - PAD * 2, 1, (226, 224, 218))
-    foot = f"共 {len(crops)} 种 · 每种取最高价 · 来源 xbgd.sanha2333.cn"
+    foot = f"共 {len(crops)} 种 · 每种取最高价 · 每日 12:00 / 20:00 清零"
     c.text(PAD, y_end + 52, foot, (150, 148, 143))
     return c.png()

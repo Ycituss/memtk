@@ -900,7 +900,7 @@ ok("每种取最高价", {c["crop"]: c["price"] for c in _crops}
    == {"辣椒": 24.0, "小麦": 31.0, "水稻": 12.0},
    str({c["crop"]: c["price"] for c in _crops}))
 ok("按价格降序", _crops[0]["crop"] == "小麦", _crops[0]["crop"])
-ok("留着阈值（为什么提醒我）",
+ok("阈值只留在数据里备查（不展示）",
    any(c["rule"] == "大于 20" for c in _crops), str([c["rule"] for c in _crops]))
 ok("优先级：最高价那条的阈值",
    [c for c in _crops if c["crop"] == "辣椒"][0]["rule"] == "大于 20")
@@ -912,6 +912,11 @@ _txt25 = RP.to_text(_crops)
 ok("文字版带星空码（方便复制）", "星空码" in _txt25 and "GUHKGJBJ" in _txt25, _txt25[:40])
 ok("文字版不带阈值（用户说那是无效信息）",
    "大于" not in _txt25 and "等于" not in _txt25, _txt25.replace("\n", " | "))
+# pubDate 是「提醒生成时刻」，跟菜价刷新点（每日 12:00 / 20:00 清零）对不上，
+# 写出来是错的——宁可不写。
+ok("不写更新时间", "更新" not in _txt25 and ":" not in _txt25.splitlines()[0],
+   _txt25.splitlines()[0])
+ok("写清查零口径", "清零" in _txt25, _txt25.splitlines()[-1])
 _png25 = RP.render(_crops)
 ok("画出的是合法 PNG", _png25[:8] == b"\x89PNG\r\n\x1a\n", str(_png25[:8]))
 import struct as _st
@@ -942,6 +947,8 @@ def _ev25(qq, text25, at=False, mtype="group"):
 
 _ctx25 = len(bot.persona.ctx.get(GID, []))
 _at25 = len(bot.persona.g(GID).get("at_ts") or [])
+_conv25 = len(bot.conv)
+_lr25 = len(bot.last_reply)
 
 _got25.clear()
 _U25 = "1592375385"
@@ -961,6 +968,9 @@ if _got25:
 ok("不进上下文", len(bot.persona.ctx.get(GID, [])) == _ctx25,
    str(len(bot.persona.ctx.get(GID, []))))
 ok("不算「被喊」", len(bot.persona.g(GID).get("at_ts") or []) == _at25)
+ok("不开关窗口", len(bot.conv) == _conv25, f"{_conv25} → {len(bot.conv)}")
+ok("不写回「回过他」的冷却", len(bot.last_reply) == _lr25,
+   f"{_lr25} → {len(bot.last_reply)}")
 
 _got25.clear()
 bot.handle(_ev25(_U25, "今日菜价", mtype="private"))
