@@ -561,6 +561,10 @@ class Bot:
         # 解除屏蔽就能立刻恢复，不用重新下载。
         self._blocked: set[str] = set()
         self._load_blocked()
+        # 线上更新：正在跑吗、这次从站上补进来几张
+        self._meme_refreshing = False
+        self._meme_extra_n = 0
+        self.reload_meme_catalog()
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
         # 多付一次 embeddings 调用，后者决定要不要跑衰减清理。
         # 运行状态：给 /health 和看门狗用。这几项存在的唯一目的，是让
@@ -587,7 +591,8 @@ class Bot:
                            resolver=self.resolve_name,
                            nicks=self.nick_history,
                            meme_info=self.meme_stats,
-                           meme_story=self.meme_story)
+                           meme_story=self.meme_story,
+                           meme_refresh=self.update_meme_catalog)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -1591,6 +1596,144 @@ class Bot:
         self.t_reply = time.time()
         return True
 
+    ARCHIVE = "https://aigengtu.com/archive"
+
+    def extra_catalog_path(self) -> str:
+        return os.path.join(self.meme_dir(), "catalog_extra.txt")
+
+    def reload_meme_catalog(self) -> int:
+        """把线上更新下来的补充目录并进内存（启动时也走这里）。"""
+        path = self.extra_catalog_path()
+        try:
+            n = MEME.load_extra(path)
+        except Exception as e:
+            print(f"  [meme] 合并线上目录失败：{type(e).__name__}: {e}")
+            return 0
+        # 计数按文件里有多少行算，不按「这次新加了几条」：重启后模块是新的，
+        # 会重新加一遍；同一个进程里再调一次则是 0 条新增——两种情况下
+        # 「线上补了多少张」都该是同一个数。
+        try:
+            with open(path, encoding="utf-8") as f:
+                self._meme_extra_n = len({
+                    line.split("|", 1)[0].strip()
+                    for line in f if line.strip()
+                })
+        except OSError:
+            self._meme_extra_n = 0
+        if n:
+            print(f"  [meme] 线上目录合并 {n} 张，现在共 {len(MEME.ALL_STEMS)} 张")
+        return n
+
+    def _archive_page(self, page: int) -> str:
+        url = self.ARCHIVE if page == 1 else f"{self.ARCHIVE}?p={page}"
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (memtk)", "Accept-Language": "zh-CN"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.read().decode("utf-8", "ignore")
+        except Exception as e:
+            print(f"  [meme] 档案页 {page} 抓取失败：{type(e).__name__}: {e}")
+            return ""
+
+    def fetch_archive_catalog(self) -> dict:
+        """抓档案馆的全部页，返回 {编号: 标题}。
+
+        只抓列表页（每页 60 张、约 200KB），**不抓详情页**：文案在运行时按需
+        抓并缓存，一次更新只需要知道「有哪些新编号、标题是什么」。
+        """
+        first = self._archive_page(1)
+        if not first:
+            return {}
+        total = 1
+        m = re.search(r"第\s*\d+\s*/\s*(\d+)\s*页", first)
+        if m:
+            total = max(1, min(int(m.group(1)), 200))
+        pages = {1: first}
+        if total > 1:
+            import concurrent.futures as _cf
+            with _cf.ThreadPoolExecutor(max_workers=6) as ex:
+                for p, txt in zip(range(2, total + 1),
+                                  ex.map(self._archive_page, range(2, total + 1))):
+                    if txt:
+                        pages[p] = txt
+
+        out = {}
+        pat = re.compile(r'data-stem="(\d+)"[^>]*?data-alt="([^"]*)"')
+        import html as _html
+        for txt in pages.values():
+            for mm in pat.finditer(txt):
+                out[mm.group(1)] = _html.unescape(mm.group(2))
+        print(f"  [meme] 档案抓完：{len(pages)}/{total} 页，{len(out)} 条")
+        return out
+
+    def update_meme_catalog(self, notify_qq: str = "") -> str:
+        """从站上拉一次目录，把新图并进本地补充表。
+
+        为什么必须放后台线程：抓几十页要一两分钟，在主工作线程里跑就是
+        「一两分钟内群里没人回话」，比不更新糟糕得多。
+        写的是 /data 下的补充表，不动包里那份——包里的每次更新都会被覆盖。
+        """
+        if self._meme_refreshing:
+            return "上次的更新还在跑，等它抓完。"
+        self._meme_refreshing = True
+
+        def run():
+            msg = ""
+            try:
+                live = self.fetch_archive_catalog()
+                if not live:
+                    msg = "更新失败：一页都没抓到（站上超时或被挡了）。"
+                else:
+                    new = {s: t for s, t in live.items() if s not in MEME.CATALOG}
+                    rows = []
+                    for stem, title in sorted(new.items(), key=lambda x: int(x[0])):
+                        scene = MEME.classify(title)
+                        if not scene:
+                            continue          # 认不出情绪的不进池子
+                        rows.append(f"{stem}|{scene}|{MEME.short_title(title)}")
+
+                    path = self.extra_catalog_path()
+                    merged = {}
+                    try:
+                        with open(path, encoding="utf-8") as f:
+                            for line in f.read().splitlines():
+                                parts = line.split("|", 2)
+                                if len(parts) == 3 and parts[0]:
+                                    merged[parts[0]] = line
+                    except OSError:
+                        pass
+                    for line in rows:
+                        # 先到的优先：同一编号重复出现时保留早先那条，
+                        # 不被后抓的覆盖（编号不会变，标题可能被改成测试垃圾）
+                        merged.setdefault(line.split("|", 1)[0], line)
+
+                    if rows:
+                        os.makedirs(self.meme_dir(), exist_ok=True)
+                        tmp = path + ".part"
+                        with open(tmp, "w", encoding="utf-8") as f:
+                            f.write("\n".join(merged[k] for k in
+                                              sorted(merged, key=lambda x: int(x))) + "\n")
+                        os.replace(tmp, path)
+                    added = self.reload_meme_catalog()
+                    # 注意别用 added 覆盖 _meme_extra_n：那是「这次新增几条」，
+                    # 而状态栏要的是「线上补的总数」（reload 已经从文件数出来了）
+                    msg = (f"表情包目录已更新：站上 {len(live)} 张，"
+                           f"新认出 {len(rows)} 张可用，实际加入 {added} 张，"
+                           f"现在共 {len(MEME.ALL_STEMS)} 张。")
+            except Exception as e:
+                msg = f"更新失败：{type(e).__name__}: {e}"
+            finally:
+                self._meme_refreshing = False
+                print(f"  [meme] {msg}")
+                if notify_qq:
+                    try:
+                        self.send_private(notify_qq, msg)
+                    except Exception as e:
+                        print(f"  [meme] 结果没发出去：{e}")
+
+        threading.Thread(target=run, daemon=True).start()
+        return "开始从站上拉目录（几十页，一两分钟），抓完私聊告诉你结果。"
+
     def blocked_path(self) -> str:
         return os.path.join(self.meme_dir(), "blocked.txt")
 
@@ -1878,6 +2021,8 @@ class Bot:
             "dir": d,
             "cached": cached,
             "blocked": len(self._blocked),
+            "extra": int(self._meme_extra_n),
+            "refreshing": bool(self._meme_refreshing),
             "sent": int(getattr(self, "meme_sent", 0)),
         }
 

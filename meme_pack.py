@@ -155,6 +155,81 @@ for _s, (_sc, _ti) in CATALOG.items():
 SCENES = tuple(BY_SCENE)     # 精选这套有哪些场景
 STEMS = tuple(stem for stem, _scene, _note in MEMES)   # 精选 36 张的编号
 ALL_STEMS = tuple(CATALOG)
+
+# ── 线上更新：把站上新加的图并进目录 ─────────────────────
+#
+# 打包里的 meme_catalog.txt 是发版那一刻的快照；站上一直在收录新图。更新不能
+# 写回包里的那个文件（它在 app/ 下，下次 update.sh 的 rsync --delete 会冲掉），
+# 所以线上补的部分落在 /data/memes/catalog_extra.txt，启动时读进来合并。
+#
+# 分类关键词放在这里而不是脚本里：抓取（离线）和线上更新（运行时）必须用同一套
+# 规则，否则同标题在两边会被归到不同场景。
+DROP_WORDS = ("设定图", "图鉴", "实拍", "海报", "成长图", "全年龄", "教程",
+              "参考图", "三视图", "立绘", "人物介绍", "合集", "索引")
+BAD_WORDS = ("滚", "他妈", "妈的", "傻", "操你", "死光", "杀", "枪", "犯罪", "裸",
+             "胸", "屁股", "性", "赌", "色情", "擦边", "开房", "跪下", "喵你妈")
+
+SCENE_KEYWORDS = {
+    "eat":    ("吃饭", "干饭", "白饭", "饿", "投喂", "吃撑", "扒饭", "蹭饭", "饭"),
+    "shy":    ("害羞", "脸红", "不好意思", "捂脸", "被夸", "害臊"),
+    "sulk":   ("委屈", "哭", "难过", "伤心", "眼泪", "呜呜", "落泪"),
+    "grumpy": ("生气", "气鼓鼓", "哼", "怒", "烦躁", "发脾气", "瞪"),
+    "happy":  ("开心", "笑", "高兴", "欢呼", "比耶", "庆祝", "点赞", "乐"),
+    "cute":   ("卖萌", "撒娇", "可爱", "蹭蹭", "歪头", "眨眼", "亲亲", "萌"),
+    "sleepy": ("困", "睡", "打盹", "哈欠", "眯眼"),
+    "lazy":   ("摆烂", "偷懒", "瘫", "躺平", "摸鱼", "划水"),
+    "work":   ("服务器", "繁忙", "加班", "打工", "上班", "报错", "代码", "token"),
+    "money":  ("贵", "钱", "穷", "充值", "账单", "电费", "欠"),
+    "confused": ("问号", "疑惑", "懵", "不懂", "迷茫", "看不懂"),
+    "shock":  ("震惊", "吓", "呆住", "惊讶", "！！"),
+}
+
+
+def classify(title: str) -> str:
+    """标题 → 场景。认不出就返回空串（这类不进池子）。"""
+    t = title or ""
+    if any(x in t for x in DROP_WORDS) or any(x in t for x in BAD_WORDS):
+        return ""
+    for scene, kws in SCENE_KEYWORDS.items():
+        if any(k in t for k in kws):
+            return scene
+    return ""
+
+
+def short_title(title: str, n: int = 24) -> str:
+    t = (title or "").replace("DeepSeek娘", "娘").replace("DeepSeek鲸娘", "娘")
+    t = t.replace("DeepSeek", "").replace("表情包", "")
+    t = t.replace("鲸鱼娘", "娘").replace("鲸娘", "娘").strip("『』「」【】 ·-—_")
+    return t.replace("|", "｜")[:n]
+
+
+def _rebuild_all() -> None:
+    """把 CATALOG 重建成「场景 → 编号」。整体替换而不是就地增删，
+    这样正在挑图的线程要么看到旧表、要么看到新表，不会读到半张表。"""
+    global BY_SCENE_ALL, ALL_STEMS
+    table: dict[str, list[str]] = {}
+    for stem, (scene, _title) in CATALOG.items():
+        table.setdefault(scene, []).append(stem)
+    BY_SCENE_ALL = table
+    ALL_STEMS = tuple(CATALOG)
+
+
+def load_extra(path: str) -> int:
+    """合并线上更新下来的目录，返回新增条数。文件不存在就是 0 条。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return 0
+    added = 0
+    for line in text.splitlines():
+        parts = line.split("|", 2)
+        if len(parts) == 3 and parts[0] and parts[0] not in CATALOG:
+            CATALOG[parts[0]] = (parts[1], parts[2])
+            added += 1
+    if added:
+        _rebuild_all()
+    return added
 NOTE_OF = {stem: note for stem, _scene, note in MEMES}
 
 

@@ -260,7 +260,8 @@ class Admin:
     def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
                  dry_run: bool = False, self_id: str = "", on_llm=None,
                  persona=None, profiles=None, expressions=None, on_learn=None,
-                 resolver=None, nicks=None, meme_info=None, meme_story=None):
+                 resolver=None, nicks=None, meme_info=None, meme_story=None,
+                 meme_refresh=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -292,6 +293,8 @@ class Admin:
         # (stem) -> (标题, 梗说明, 出处)：查文案。联网抓取和缓存都在 Bot 那边，
         # Admin 不碰网也不碰 /data。
         self.meme_story = meme_story
+        # (notify_qq) -> str：从站上拉一次目录（后台线程，抓完私聊通知）。
+        self.meme_refresh = meme_refresh
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -371,7 +374,7 @@ class Admin:
         if verb == "nicks":
             return self._nicks(args, gid)
         if verb == "meme":
-            return self._meme(args)
+            return self._meme(args, qq)
         if verb == "story":
             return self._story(args)
         if verb == "group":
@@ -1069,7 +1072,7 @@ class Admin:
                 print(f"  [admin] 同步接口参数失败: {e}")
 
     # ── 表情包 ───────────────────────────────────────────
-    def _meme(self, args: list[str]) -> str:
+    def _meme(self, args: list[str], qq: str = "") -> str:
         """#表情包 —— 看状态；#表情包 开/关；#表情包 概率 0.2。
 
         单独一条命令的理由跟 #性格 一样：这是个「想调就顺手调」的东西，
@@ -1103,6 +1106,10 @@ class Admin:
                 sc = "、".join(f"{k}{v}" for k, v in (i2.get("scenes") or {}).items())
                 lines.append(f"可用的图：{i2.get('total', 0)} 张（{sc}）")
                 lines.append(f"缓存：{i2.get('cached', 0)} 张在 {i2.get('dir', '')}")
+                if i2.get("refreshing"):
+                    lines.append("正在从站上拉新目录…")
+                elif i2.get("extra"):
+                    lines.append(f"线上补充：{i2['extra']} 张（#表情包 更新 可再拉一次）")
                 if i2.get("blocked"):
                     lines.append(f"已屏蔽 {i2['blocked']} 张（引用那张图回「屏蔽」可加，"
                                  f"回「解除屏蔽」可撤回）")
@@ -1123,6 +1130,11 @@ class Admin:
                 self.cfg.put("meme.enabled", want)
                 return f"表情包：{'开' if old else '关'} → {'开' if want else '关'}"
             return self._apply(fn_on)
+
+        if key in ("更新", "刷新", "refresh", "update"):
+            if not self.meme_refresh:
+                return "这个版本接不上线上目录（没有回调）。"
+            return self.meme_refresh(qq)
 
         if key in ("全量", "all", "全部"):
             def fn_all():
@@ -1145,7 +1157,8 @@ class Admin:
                     "#表情包 概率 0.3    短回复里换成图的比例\n"
                     "#表情包 上限 3      每群每小时最多几张\n"
                     "#表情包 冷却 240    同群两张图至少隔几秒\n"
-                    "#表情包 全量 / 精选  换挑图用的池子（全量靠标题，精选逐张看过）")
+                    "#表情包 全量 / 精选  换挑图用的池子（全量靠标题，精选逐张看过）\n"
+                    "#表情包 更新      从站上拉一次新图（后台跑，抓完私聊告诉你）")
         return self._set([path, val], private=True)
 
     # ── 梗文案 ───────────────────────────────────────────

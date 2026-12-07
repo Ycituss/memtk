@@ -777,4 +777,48 @@ bot.handle(ev(_adm22, _q("mid-x", "屏蔽"), time.time()))
 ok("引用的不是图时说明怎么用", "引用" in (_sent22[-1] if _sent22 else ""),
    str(_sent22[-1:]))
 
+print("\n══ 23. 线上更新：把站上新收录的图拉回本地 ══")
+# 站点一直在收新图。包里的目录是发版时的快照，更新必须落在 /data（包里那份
+# 每次 update.sh 都会被覆盖），启动时再合并回内存。
+ok("标题能认出情绪", MP.classify("鲸娘吃撑浮不起来") == "eat")
+ok("设定图/图鉴不进池子", MP.classify("鲸娘三岁成长图鉴") == "")
+ok("脏话/擦边不进池子", MP.classify("喵你妈滚暴怒") == "")
+
+# 换一个干净的缓存目录：这条用例会写文件，别和别的用例共用
+bot.cfg.put("meme.dir", tempfile.mkdtemp())
+bot._meme_extra_n = 0
+_extra = bot.extra_catalog_path()
+os.makedirs(bot.meme_dir(), exist_ok=True)
+with open(_extra, "w", encoding="utf-8") as f:
+    f.write("99001|happy|新图·笑到打滚\n99002|eat|新图·扒白饭\n"
+            "99003|misc|认不出的\n99001|happy|重复的不算\n")
+_before = len(MP.ALL_STEMS)
+_added = bot.reload_meme_catalog()
+ok("补充目录按编号去重后并进来", _added == 3, str(_added))
+ok("目录真的变长了", len(MP.ALL_STEMS) == _before + 3,
+   f"{_before} → {len(MP.ALL_STEMS)}")
+ok("新图能进对应场景", "99001" in MP.BY_SCENE_ALL.get("happy", []))
+ok("状态里报得出线上补了几张", bot._meme_extra_n == 3, str(bot._meme_extra_n))
+
+# 更新入口：后台跑，抓完私聊通知。这里把抓取打桩，只验落盘与合并。
+bot.fetch_archive_catalog = lambda: {"99004": "鲸娘趴地睡着了zzz",
+                                     "99005": "鲸娘端碗干饭",
+                                     "99006": "鲸娘三岁成长图鉴"}
+_msg = bot.update_meme_catalog(notify_qq="")
+ok("更新是后台跑的，立刻返回", "开始" in _msg, _msg)
+for _ in range(30):
+    if not bot._meme_refreshing:
+        break
+    time.sleep(0.1)
+ok("抓完后台线程收尾", bot._meme_refreshing is False)
+ok("新认出的两张进了目录", "99004" in MP.CATALOG and "99005" in MP.CATALOG)
+ok("认不出的那张被丢掉", "99006" not in MP.CATALOG)
+with open(_extra, encoding="utf-8") as f:
+    _lines = [x for x in f.read().splitlines() if x.strip()]
+ok("补充表写盘（含上一轮的）", len(_lines) == 5, f"{len(_lines)} 行")
+
+_again = Q.Bot(bot.a, bot.cfg).reload_meme_catalog()
+ok("重启后能读回补充表", _again == 0 and bot._meme_extra_n == 5,
+   f"新增 {_again}｜文件 {bot._meme_extra_n} 行")
+
 print("\n完成")
