@@ -66,6 +66,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import meme_pack as MEME
+import rssprice
 import memory as M
 from bot_admin import Admin
 from bot_config import Config, ConfigError, mask_key
@@ -563,6 +564,11 @@ class Bot:
         self._load_blocked()
         # 线上更新：正在跑吗、这次从站上补进来几张
         self._meme_refreshing = False
+        # 今日菜价：拉回来的作物表与时间。RSS 是「越线提醒」流水，变化不快，
+        # 10 分钟缓存足够，也免得群里连点几次就把站上打一顿。
+        self._veg_cache: list | None = None
+        self._veg_at = 0.0
+        self._veg_err = ""
         self._meme_extra_n = 0
         self.reload_meme_catalog()
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
@@ -1515,6 +1521,84 @@ class Bot:
         self.persona.save()
         return True
 
+    # ── 今日菜价 ─────────────────────────────────────────
+    VEG_WORD = re.compile(r"^今日菜价[。！!？?~\s]*$")
+
+    def fetch_veg(self, force: bool = False) -> tuple[list, str]:
+        """拉订阅 RSS → 每种作物的最高价。返回 (作物表, 错误说明)。
+
+        缓存按 veg.cache_min 分钟。抓失败不抛：调用方要么用旧缓存，要么把
+        「抓不到」直接说给用户，不能一声不吭。
+        """
+        now = time.time()
+        ttl = float(self.cfg.get("veg.cache_min", 10) or 0) * 60
+        if not force and self._veg_cache and now - self._veg_at < ttl:
+            return self._veg_cache, ""
+        url = str(self.cfg.get("veg.url") or "").strip()
+        if not url:
+            return [], "没配订阅地址（veg.url）"
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "memtk/1.0", "Accept-Language": "zh-CN"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw = r.read().decode("utf-8", "replace")
+            crops = rssprice.parse(raw)
+            self._veg_cache, self._veg_at, self._veg_err = crops, now, ""
+            print(f"  [veg] 拉到 {len(crops)} 种作物："
+                  + "、".join(f"{c['crop']}{c['price']:g}" for c in crops[:5]))
+            return crops, ""
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            print(f"  [veg] 抓订阅失败：{msg}")
+            self._veg_err = msg
+            # 抓失败还能用上次的：价格是慢变量，旧数据比「查询失败」有用
+            return (self._veg_cache or []), msg
+
+    def send_segments(self, where: str, segs: list, private: bool = False) -> bool:
+        """发一条多段消息（图 + 文）。where 在群聊里是群号，私聊里是 QQ 号。"""
+        if not segs:
+            return False
+        if private:
+            resp = self.api_call("send_private_msg", user_id=int(where), message=segs)
+        else:
+            resp = self.api_call("send_group_msg", group_id=int(where), message=segs)
+        if self.a.dry_run:
+            return True
+        mid = ""
+        if isinstance(resp, dict):
+            mid = str((resp.get("data") or {}).get("message_id") or "")
+        if not mid:
+            print(f"  [veg ✗] 没发出去（{resp}）")
+            return False
+        return True
+
+    def reply_veg(self, where: str, private: bool = False) -> bool:
+        """「今日菜价」的完整回复：一张卡片 + 一段可复制的文字（带星空码）。
+
+        为什么图之外还要发一段字：星空码是要拿去用的（复制、粘贴），而图片里的
+        字选不中。两段放同一条消息里，看着是一件事，又不影响复制。
+        """
+        crops, err = self.fetch_veg()
+        if not crops:
+            tip = "今日菜价这会儿拉不到"
+            if err and ("Timeout" in err or "timed out" in err.lower()):
+                tip += "（订阅站超时）"
+            elif err:
+                tip += f"（{err[:60]}）"
+            segs = [{"type": "text", "data": {"text": tip + "。过会儿再试试？"}}]
+            return self.send_segments(where, segs, private)
+
+        text = rssprice.to_text(crops)
+        segs: list = []
+        try:
+            png = rssprice.render(crops)
+            segs.append({"type": "image",
+                         "data": {"file": "base64://" + base64.b64encode(png).decode()}})
+        except Exception as e:
+            print(f"  [veg] 画卡片失败，退回纯文字：{type(e).__name__}: {e}")
+        segs.append({"type": "text", "data": {"text": text}})
+        return self.send_segments(where, segs, private)
+
     # ── 表情包 ───────────────────────────────────────────
     def meme_dir(self) -> str:
         """表情包缓存目录。
@@ -2338,6 +2422,14 @@ class Bot:
         line = self.admin.match(text)
 
         if mtype == "private":
+            # 私聊里「今日菜价」只有管理号能触发；别人发的一律静默，
+            # 连「没权限」都不回——这个号在私聊只认管理号，回话本身就是信息。
+            if self.VEG_WORD.match((text or "").strip()):
+                if self.cfg.is_admin(qq):
+                    self.reply_veg(qq, private=True)
+                else:
+                    print(f"  [veg] 忽略 {qq} 的「今日菜价」（非管理号）")
+                return
             self.on_private(qq, line, mid)
             return
 
@@ -2354,6 +2446,14 @@ class Bot:
         # 这是操作指令，不是聊天内容——写进记忆库以后，检索里会出现一堆
         # 「屏蔽」，它自己也会学着用这个词回话。
         # 非管理号发的一律完全忽略：不回、不记、不进上下文、不动精力。
+        # ── 「今日菜价」：群里 @ 触发，私聊只有管理号能触发 ──
+        # 和「屏蔽」一样，这是指令不是聊天内容：不进记忆库、不进上下文、
+        # 不动精力和白饭，否则检索里会出现一堆「今日菜价」。
+        if self.VEG_WORD.match((text or "").strip()):
+            if at_me:
+                self.reply_veg(gid)
+            return
+
         _word = (text or "").strip()
         if _word in ("屏蔽", "解除屏蔽"):
             if not self.cfg.is_admin(qq):

@@ -881,4 +881,94 @@ ok("非管理号一律静默",
    bot.admin.run("12345678", "#发言 1592375385", private=True) is None)
 bot.store = _orig_store
 
+print("\n══ 25. 今日菜价：RSS 汇总 + 自绘卡片 + 星空码 ══")
+import rssprice as RP
+
+FIX = """<rss><channel>
+<item><title>辣椒菜价提醒</title><description>你订阅的辣椒菜价大于20，当前出现24。
+发布者：匿名用户，星空码：U9QQFVGP</description><pubDate>Mon, 07 Dec 2026 16:14:02 GMT</pubDate></item>
+<item><title>辣椒菜价提醒</title><description>你订阅的辣椒菜价等于24，当前出现24。
+发布者：匿名用户，星空码：U9QQFVGP</description><pubDate>Mon, 07 Dec 2026 16:12:11 GMT</pubDate></item>
+<item><title>小麦菜价提醒</title><description>你订阅的小麦菜价大于20，当前出现31。
+发布者：匿名用户，星空码：GUHKGJBJ</description><pubDate>Mon, 07 Dec 2026 16:13:31 GMT</pubDate></item>
+<item><title>水稻菜价提醒</title><description>你订阅的水稻菜价小于20，当前出现12。
+发布者：匿名用户，星空码：ABCD1234</description><pubDate>Mon, 07 Dec 2026 16:10:00 GMT</pubDate></item>
+</channel></rss>"""
+_crops = RP.parse(FIX)
+ok("每种作物只留一条", len(_crops) == 3, str([c["crop"] for c in _crops]))
+ok("每种取最高价", {c["crop"]: c["price"] for c in _crops}
+   == {"辣椒": 24.0, "小麦": 31.0, "水稻": 12.0},
+   str({c["crop"]: c["price"] for c in _crops}))
+ok("按价格降序", _crops[0]["crop"] == "小麦", _crops[0]["crop"])
+ok("留着阈值（为什么提醒我）",
+   any(c["rule"] == "大于 20" for c in _crops), str([c["rule"] for c in _crops]))
+ok("优先级：最高价那条的阈值",
+   [c for c in _crops if c["crop"] == "辣椒"][0]["rule"] == "大于 20")
+ok("每条都带星空码",
+   all(c.get("code") for c in _crops), str([c.get("code") for c in _crops]))
+ok("同一作物多次提醒不重复占行", len({c["crop"] for c in _crops}) == len(_crops))
+
+_txt25 = RP.to_text(_crops)
+ok("文字版带星空码（方便复制）", "星空码" in _txt25 and "GUHKGJBJ" in _txt25, _txt25[:40])
+ok("文字版不带阈值（用户说那是无效信息）",
+   "大于" not in _txt25 and "等于" not in _txt25, _txt25.replace("\n", " | "))
+_png25 = RP.render(_crops)
+ok("画出的是合法 PNG", _png25[:8] == b"\x89PNG\r\n\x1a\n", str(_png25[:8]))
+import struct as _st
+_w, _h = _st.unpack(">II", _png25[16:24])
+ok("画布尺寸合理", _w == 760 and _h > 200, f"{_w}x{_h}")
+ok("字模认得出常用字", __import__("imgcard").has_glyphs("今日菜价 小麦 星空码"))
+
+# 触发：群里 @ 才答；私聊只认管理号；这条指令不进记忆
+bot.cfg.put("veg.cache_min", 0)
+bot.cfg.put("meme.enabled", False)
+bot.fetch_veg = lambda force=False: (_crops, "")
+_got25 = []
+bot.api_call = lambda action, **kw: (_got25.append((action, kw))
+                                     or {"data": {"message_id": "m25"}})
+
+_mid25 = [0]
+
+
+def _ev25(qq, text25, at=False, mtype="group"):
+    # message_id 必须每条不同：handle 里有 is_dup(mid)，同 id 会被当成
+    # NapCat 重推直接丢掉——第一次踩这个坑就是「@ 了但什么都没发生」。
+    _mid25[0] += 1
+    segs = ([{"type": "at", "data": {"qq": SELF}}] if at else []) + \
+           [{"type": "text", "data": {"text": text25}}]
+    return {"post_type": "message", "message_type": mtype, "group_id": GID,
+            "user_id": qq, "self_id": SELF, "message_id": f"m25-{_mid25[0]}",
+            "time": time.time(), "sender": {"card": "x"}, "message": segs}
+
+_ctx25 = len(bot.persona.ctx.get(GID, []))
+_at25 = len(bot.persona.g(GID).get("at_ts") or [])
+
+_got25.clear()
+_U25 = "1592375385"
+bot.handle(_ev25(_U25, "今日菜价", at=False))
+ok("群里没 @ 不触发", not _got25, str(_got25))
+
+bot.handle(_ev25(_U25, "今日菜价", at=True))
+ok("群里 @ 触发", bool(_got25) and _got25[0][0] == "send_group_msg",
+   str([x[0] for x in _got25]))
+if _got25:
+    _segs = _got25[0][1]["message"]
+    ok("图 + 文两段", [x["type"] for x in _segs] == ["image", "text"],
+       str([x["type"] for x in _segs]))
+    ok("图是 base64 内联", _segs[0]["data"]["file"].startswith("base64://"))
+    ok("文字里有星空码", "星空码" in _segs[1]["data"]["text"])
+
+ok("不进上下文", len(bot.persona.ctx.get(GID, [])) == _ctx25,
+   str(len(bot.persona.ctx.get(GID, []))))
+ok("不算「被喊」", len(bot.persona.g(GID).get("at_ts") or []) == _at25)
+
+_got25.clear()
+bot.handle(_ev25(_U25, "今日菜价", mtype="private"))
+ok("私聊非管理号静默", not _got25, str(_got25))
+bot.handle(_ev25(ADM16, "今日菜价", mtype="private"))
+ok("私聊管理号能查", bool(_got25) and _got25[0][0] == "send_private_msg",
+   str([x[0] for x in _got25]))
+ok("私聊也发图+文",
+   [x["type"] for x in _got25[0][1]["message"]] == ["image", "text"])
+
 print("\n完成")

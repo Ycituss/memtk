@@ -171,6 +171,14 @@ DEFAULTS = {
         # 关掉就只用本地兜底（36 张有完整文案，其余只有一句短标题）。
         "story_online": True,
     },
+    # 今日菜价：订阅 RSS 汇总成一张卡片。url 换成自己的订阅地址即可。
+    # 这个订阅是「越线提醒」的流水（同一个作物会被各种线重复提醒），所以
+    # 卡片里按作物归并、只留最高价——细节见 rssprice.py。
+    "veg": {
+        "url": ("https://xbgd.sanha2333.cn/api/subscriptions/rss/"
+                "d4Ag1mWrczDAfP0MaRX8O3D0cnddFRYy.xml"),
+        "cache_min": 10,       # 同一份菜价缓存几分钟，别每条消息都去抓
+    },
     # 连发合并：群友常把一件事拆成几条短句发。收到触发后先等一会儿，
     # 期间他再发就并进同一轮，不再对半句话作答。
     "merge": {
@@ -422,6 +430,7 @@ NUM_RULES = {
     "meme.max_chars": (int, 0, 200, "超过多少字就不换成图"),
     "meme.max_per_hour": (int, 0, 60, "每群每小时最多几张表情包"),
     "meme.cooldown_s": (int, 0, 3600, "同群两张表情包的间隔秒数"),
+    "veg.cache_min": (int, 0, 240, "菜价缓存几分钟"),
     "merge.quiet_s": (float, 0.0, 30.0, "连发合并的静默秒数"),
     "merge.max_wait_s": (float, 0.0, 60.0, "连发合并最多等几秒"),
     "merge.fast_len": (int, 0, 200, "直接回不用等待的字数"),
