@@ -523,4 +523,90 @@ ok("不带参数给用法", "#曾用名 1592375385" in r17c, r17c.replace("\n", 
 r17d = bot.admin.run(ADM16, "#曾用名 查无此人", private=True)
 ok("查不到时说清楚", "没找到" in r17d, r17d.splitlines()[0])
 
+print("\n══ 18. 表情包：偶尔用图代替这句话 ══")
+import meme_pack as MP
+
+ok("精选表非空且没有重复编号", len(MP.STEMS) == len(set(MP.STEMS)) and MP.STEMS,
+   f"{len(MP.STEMS)} 张")
+ok("每个场景都有图", all(MP.BY_SCENE[k] for k in MP.SCENES),
+   str({k: len(v) for k, v in MP.BY_SCENE.items()}))
+ok("每张都有说明", all(MP.NOTE_OF.get(x) for x in MP.STEMS))
+
+# 用本地假文件代替下载：测试不联网
+_fake = os.path.join(tempfile.mkdtemp(), "x.webp")
+open(_fake, "wb").write(b"RIFF" + b"0" * 4096)
+_orig_fetch = bot.fetch_meme
+bot.fetch_meme = lambda stem: _fake
+_calls = []
+bot.api_call = lambda action, **kw: (_calls.append((action, kw))
+                                     or {"data": {"message_id": "m-meme"}})
+bot.cfg.put("meme.enabled", True)
+bot.cfg.put("meme.cooldown_s", 0)
+bot.cfg.put("meme.max_per_hour", 0)
+bot._meme_recent.clear()
+bot._meme_last.clear()
+bot._meme_hist.clear()
+
+bot.cfg.put("meme.chance", 0.0)
+ok("概率 0 时绝不用图", not bot.maybe_meme(GID, "reply", "好呀") and not _calls)
+
+bot.cfg.put("meme.chance", 1.0)
+ok("概率 100 时会用图", bot.maybe_meme(GID, "reply", "好呀"),
+   str([c[0] for c in _calls][:1]))
+_seg = _calls[0][1]["message"][0]
+ok("发的是图片段（base64 内联）",
+   _seg["type"] == "image" and _seg["data"]["file"].startswith("base64://"),
+   _seg["type"] + " " + _seg["data"]["file"][:14])
+
+ok("长回复不换成图（信息会丢）",
+   not bot.maybe_meme(GID, "reply", "这" * 40))
+ok("偷吃嘟囔不换成图（有它自己的调子）",
+   not bot.maybe_meme(GID, "sneak", "饭我吃的"))
+
+bot.cfg.put("meme.cooldown_s", 240)
+bot._meme_last.clear()
+bot.maybe_meme(GID, "reply", "好呀")
+ok("冷却期内第二张不发", not bot.maybe_meme(GID, "reply", "好呀"))
+
+bot.cfg.put("meme.cooldown_s", 0)
+bot.cfg.put("meme.max_per_hour", 2)
+bot._meme_hist.clear()
+bot._meme_last.clear()
+first = bot.maybe_meme(GID, "reply", "好呀")
+second = bot.maybe_meme(GID, "reply", "好呀")
+third = bot.maybe_meme(GID, "reply", "好呀")
+ok("每小时上限挡得住", first and second and not third, f"{first},{second},{third}")
+
+bot.cfg.put("meme.max_per_hour", 0)
+bot._meme_recent.clear()
+scenes = {bot.pick_meme_scene(GID, "feed", "谢谢投喂")}
+ok("投喂这一轮一定用吃饭图", scenes == {"eat"}, str(scenes))
+st18 = bot.persona.g(GID)
+st18["va"] = [-0.5, 0.6]
+st18["va_at"] = time.time()
+ok("在闹情绪时用闹情绪的图",
+   bot.pick_meme_scene(GID, "reply", "嗯") == "grumpy",
+   bot.pick_meme_scene(GID, "reply", "嗯"))
+
+bot.api_call = lambda action, **kw: {}          # 发失败
+_dry = bot.a.dry_run
+bot.a.dry_run = False                           # 测试桩默认 dry-run，会短路成败判断
+ok("发送失败就回退（调用方接着发文字）",
+   not bot.maybe_meme(GID, "reply", "好呀"))
+bot.a.dry_run = _dry
+bot.api_call = lambda action, **kw: (_calls.append((action, kw))
+                                     or {"data": {"message_id": "m-meme"}})
+
+ok("有图可挑且不会连着重复",
+   len({bot.pick_meme("eat") for _ in range(3)}) == 3)
+bot.fetch_meme = _orig_fetch
+
+r18 = bot.admin.run(ADM16, "#表情包", private=True)
+ok("#表情包 说得出开关和概率", "表情包：" in r18 and "% " in r18, r18.splitlines()[0])
+r18b = bot.admin.run(ADM16, "#表情包 关", private=True)
+ok("#表情包 关 能关掉", bot.cfg.get("meme.enabled") is False, r18b)
+r18c = bot.admin.run(ADM16, "#表情包 概率 0.3", private=True)
+ok("#表情包 概率 能改", abs(float(bot.cfg.get("meme.chance")) - 0.3) < 1e-9, r18c)
+bot.cfg.put("meme.enabled", True)
+
 print("\n完成")

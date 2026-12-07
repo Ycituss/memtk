@@ -54,6 +54,8 @@ VERBS = {
     # 曾用名：换过名的号占多数，叫三年前的名字是最常见的情形
     "曾用名": "nicks", "昵称": "nicks", "曾用昵称": "nicks",
     "nick": "nicks", "names": "nicks",
+    # 表情包：看状态 / 开关 / 调概率
+    "表情包": "meme", "表情": "meme", "meme": "meme",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -120,6 +122,8 @@ SET_KEYS = {
     "精力衰减": "energy.decay_per_hour", "夜里精力": "energy.night_gain_per_hour",
     # 性格档：说的是提示词里那几行脾气，外形和记忆不变
     "性格": "persona.style", "人格": "persona.style", "脾气": "persona.style",
+    # 表情包也可以当普通配置项改，和 #表情包 是同一个开关
+    "表情包概率": "meme.chance", "表情概率": "meme.chance",
     # 连发合并：群友把一件事拆几条发，等他说完再一起看
     "合并": "merge.enabled", "连发": "merge.enabled",
     "合并等待": "merge.quiet_s", "等他说完": "merge.quiet_s",
@@ -208,6 +212,7 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #设置 夜里精力 0.05  夜里每小时恢复多少（默认 0.05，睡一觉回到一半以上）
 #性格          看现在什么性格、能换成哪档；#性格 傲娇 直接换（乖巧/傲娇两档）
 #曾用名 张三    看这个人换过哪些昵称（认现在和以前的昵称，也认 QQ 号）
+#表情包        看表情包开没开、多大概率；#表情包 关 / 概率 0.3 可调
 #设置 性格 乖巧   同上（性格档也能当普通配置项改，两处是同一个开关）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
 #设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
@@ -252,7 +257,7 @@ class Admin:
     def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
                  dry_run: bool = False, self_id: str = "", on_llm=None,
                  persona=None, profiles=None, expressions=None, on_learn=None,
-                 resolver=None, nicks=None):
+                 resolver=None, nicks=None, meme_info=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -278,6 +283,9 @@ class Admin:
         # (qq) -> {"qq","current","rows":[(昵称, 次数, 最近时间)]}：查曾用名。
         # 昵称历史在导入库里（nick_history），只有 QQIndex 拿得到，所以同样用回调。
         self.nicks = nicks
+        # () -> dict：#表情包 用。缓存目录/张数这些只有 Bot 知道（它管着 /data），
+        # Admin 不碰文件系统，所以同样走回调。
+        self.meme_info = meme_info
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -356,6 +364,8 @@ class Admin:
             return self._persona(args)
         if verb == "nicks":
             return self._nicks(args, gid)
+        if verb == "meme":
+            return self._meme(args)
         if verb == "group":
             return self._group(args)
         if verb == "record":
@@ -1049,6 +1059,67 @@ class Admin:
                 self.on_llm()
             except Exception as e:
                 print(f"  [admin] 同步接口参数失败: {e}")
+
+    # ── 表情包 ───────────────────────────────────────────
+    def _meme(self, args: list[str]) -> str:
+        """#表情包 —— 看状态；#表情包 开/关；#表情包 概率 0.2。
+
+        单独一条命令的理由跟 #性格 一样：这是个「想调就顺手调」的东西，
+        让人记「#设置 meme.chance 0.2」不现实。
+        """
+        info = {}
+        if self.meme_info:
+            try:
+                info = self.meme_info() or {}
+            except Exception as e:
+                print(f"  [admin] 取表情包状态失败：{e}")
+        on = bool(self.cfg.get("meme.enabled", True))
+
+        def show() -> str:
+            i2 = {}
+            if self.meme_info:
+                try:
+                    i2 = self.meme_info() or {}
+                except Exception:
+                    i2 = {}
+            lines = [f"表情包：{'开' if self.cfg.get('meme.enabled', True) else '关'}"
+                     f"（{int(float(self.cfg.get('meme.chance', 0.18) or 0) * 100)}% 的短回复会换成图）"]
+            lines.append(f"触发：回复 ≤{int(self.cfg.get('meme.max_chars', 24) or 0)} 字"
+                         f" · 同群 {int(self.cfg.get('meme.cooldown_s', 240) or 0)}s 一次"
+                         f" · 每小时最多 {int(self.cfg.get('meme.max_per_hour', 3) or 0)} 张")
+            if i2:
+                sc = "、".join(f"{k}{v}" for k, v in (i2.get("scenes") or {}).items())
+                lines.append(f"可用的图：{i2.get('total', 0)} 张（{sc}）")
+                lines.append(f"缓存：{i2.get('cached', 0)} 张在 {i2.get('dir', '')}")
+                lines.append(f"这次启动以来发过 {i2.get('sent', 0)} 张")
+            lines.append("换档：#表情包 关 / #表情包 概率 0.3 / #表情包 冷却 90")
+            return "\n".join(lines)
+
+        if not args:
+            return show()
+        key = args[0].strip().lower()
+        val = args[1].strip() if len(args) > 1 else ""
+
+        if key in ON | OFF:
+            want = key in ON
+            old = on
+
+            def fn_on():
+                self.cfg.put("meme.enabled", want)
+                return f"表情包：{'开' if old else '关'} → {'开' if want else '关'}"
+            return self._apply(fn_on)
+
+        NUM = {"概率": "meme.chance", "chance": "meme.chance",
+               "字数": "meme.max_chars", "上限": "meme.max_per_hour",
+               "冷却": "meme.cooldown_s"}
+        path = NUM.get(key)
+        if not path:
+            return ("#表情包            看现状\n"
+                    "#表情包 关 / 开     开关\n"
+                    "#表情包 概率 0.3    短回复里换成图的比例\n"
+                    "#表情包 上限 3      每群每小时最多几张\n"
+                    "#表情包 冷却 240    同群两张图至少隔几秒")
+        return self._set([path, val], private=True)
 
     # ── 曾用名 ───────────────────────────────────────────
     def _nicks(self, args: list[str], gid: str = "") -> str:

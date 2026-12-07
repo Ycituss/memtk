@@ -52,6 +52,7 @@ import json
 import os
 import queue
 import random
+import base64
 import re
 import signal
 import sys
@@ -63,6 +64,7 @@ from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import meme_pack as MEME
 import memory as M
 from bot_admin import Admin
 from bot_config import Config, ConfigError, mask_key
@@ -544,6 +546,10 @@ class Bot:
         # 最近用过的偷吃台词（记原文，防池子被抽到重复）。池子 20 多条，
         # 留住最近 6 条就能保证短时间内不会撞车。
         self._sneak_recent: deque = deque(maxlen=6)
+        # 表情包：最近用过的编号（避免连着两张一样），以及每群的发送时间和计数
+        self._meme_recent: deque = deque(maxlen=8)
+        self._meme_hist: dict[str, list[float]] = {}
+        self._meme_last: dict[str, float] = {}
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
         # 多付一次 embeddings 调用，后者决定要不要跑衰减清理。
         self._vec_ready = False
@@ -557,7 +563,8 @@ class Bot:
                            expressions=lambda: self.expression,
                            on_learn=self.teach_expression,
                            resolver=self.resolve_name,
-                           nicks=self.nick_history)
+                           nicks=self.nick_history,
+                           meme_info=self.meme_stats)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -1446,6 +1453,189 @@ class Bot:
             print("  [live] 这句偷吃也入库了")
         self.persona.save()
         return True
+
+    # ── 表情包 ───────────────────────────────────────────
+    def meme_dir(self) -> str:
+        """表情包缓存目录。
+
+        跟数据库放在一起（容器里 /data 是挂载卷），更新代码不会把缓存冲掉；
+        不放进代码目录，是因为那里是 bind mount 的同步目标，写进去会被下一次
+        rsync --delete 当垃圾清掉。
+        """
+        base = os.path.dirname(os.path.abspath(self.a.db or "mem.db"))
+        return os.path.join(base, "memes")
+
+    def fetch_meme(self, stem: str) -> str:
+        """下载并缓存一张，返回本地路径；失败返回空串。
+
+        只在第一次用到时下载（十几 KB），之后走缓存。缓存写法和配置同一套：
+        先写 .part 再 rename，避免断电留下半张图——半张 webp 解码失败，而
+        “这张图坏了”很难和“网络不行”区分开。
+        """
+        d = self.meme_dir()
+        path = os.path.join(d, f"{stem}.webp")
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 1024:
+                return path
+            os.makedirs(d, exist_ok=True)
+            url = MEME.URL_TMPL.format(stem=stem)
+            req = urllib.request.Request(url, headers={"User-Agent": "memtk/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = r.read()
+            if len(data) < 1024:
+                print(f"  [meme] {stem} 下回来的东西太小（{len(data)}B），当失败")
+                return ""
+            tmp = path + ".part"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+            print(f"  [meme] 缓存 {stem}（{len(data) // 1024}KB）")
+            return path
+        except Exception as e:
+            print(f"  [meme] 下载 {stem} 失败：{type(e).__name__}: {e}")
+            return ""
+
+    def send_meme(self, gid: str, stem: str) -> bool:
+        """把一张表情包发到群里。返回有没有发出去。
+
+        用 base64 而不是 file:// 或 http://：NapCat 跑在另一个容器里，
+        本地路径它看不见；交给它自己去拉 URL 又多一层网络和防盗链的不确定性。
+        图本来就在我们手里，直接塞进去最稳。
+        """
+        path = self.fetch_meme(stem)
+        if not path:
+            return False
+        try:
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+        except OSError as e:
+            print(f"  [meme] 读缓存失败（{stem}）：{e}")
+            return False
+        segs = [{"type": "image", "data": {"file": f"base64://{b64}"}}]
+        resp = self.api_call("send_group_msg", group_id=int(gid), message=segs)
+        if self.a.dry_run:
+            return True
+        mid = ""
+        if isinstance(resp, dict):
+            mid = str((resp.get("data") or {}).get("message_id") or "")
+        if not mid:
+            print(f"  [meme ✗] 没发出去（{resp}）：{stem}")
+            return False
+        print(f"  [meme] 发了 #{stem}（{MEME.NOTE_OF.get(stem, '')}）")
+        return True
+
+    def pick_meme(self, scene: str) -> str:
+        """按场景挑一张没在最近用过的编号。场景空了就退到任意一张。"""
+        pool = [x for x in MEME.BY_SCENE.get(scene, []) if x not in self._meme_recent]
+        if not pool:
+            pool = [x for x in MEME.STEMS if x not in self._meme_recent]
+        if not pool:
+            self._meme_recent.clear()
+            pool = list(MEME.STEMS)
+        stem = random.choice(pool)
+        self._meme_recent.append(stem)
+        return stem
+
+    def pick_meme_scene(self, gid: str, mode: str, ans_text: str) -> str:
+        """这句话换成图的话，用哪种情绪的图。
+
+        顺序是「先看眼前发生的事，再看它的心情」：投喂这一轮必须是吃饭图，
+        哪怕它刚好在闹情绪；否则图跟场景对不上，比不发图更奇怪。
+        """
+        t = ans_text or ""
+        if mode == "feed" or any(w in t for w in ("饿", "饭", "吃", "投喂")):
+            return "eat"
+        if any(w in t for w in ("困", "睡", "打盹")):
+            return "sleepy"
+        if any(w in t for w in ("摆烂", "摸鱼", "懒得", "躺")):
+            return "lazy"
+        if any(w in t for w in ("贵", "穷", "token", "钱", "充值")):
+            return "money"
+        if any(w in t for w in ("看不懂", "不懂", "为什么", "怎么", "？？")):
+            return "confused"
+        tag = ""
+        try:
+            tag = self.persona._mood_of(*self.persona._va(gid))
+        except Exception:
+            tag = ""
+        if tag == "shy":
+            return "shy"
+        if tag == "grumpy":
+            return "grumpy"
+        if tag == "sulky":
+            return "sulk"
+        if tag == "sleepy":
+            return "sleepy"
+        if tag == "happy":
+            return "happy"
+        return random.choice(("cute", "happy", "grumpy"))
+
+    def meme_gate(self, gid: str, mode: str, ans_text: str, now: float | None = None) -> str:
+        """判定这次要不要用图回复。返回场景名，空串 = 不用。
+
+        四道闸，从便宜到贵：
+          1. 开关 / 场合：只在这五种「说话」里用，偷吃嘟囔和冒泡有它们自己的调子；
+          2. 长度：长回答换成图，等于把内容吞了；
+          3. 概率：默认 18%，不求「每条都发图」，只求偶尔像人；
+          4. 频控：同群冷却 + 每小时上限，防一个人连着问几句就被刷屏。
+        """
+        if not self.cfg.get("meme.enabled", True):
+            return ""
+        if mode not in ("reply", "follow", "join", "chatter", "feed"):
+            return ""
+        if not ans_text:
+            return ""
+        if len(ans_text) > int(self.cfg.get("meme.max_chars", 24)):
+            return ""
+        if random.random() > float(self.cfg.get("meme.chance", 0.18) or 0):
+            return ""
+        now = time.time() if now is None else now
+        gid = str(gid)
+        cool = float(self.cfg.get("meme.cooldown_s", 240) or 0)
+        last = float(self._meme_last.get(gid) or 0)
+        if cool > 0 and now - last < cool:
+            return ""
+        cap = int(self.cfg.get("meme.max_per_hour", 3) or 0)
+        hist = [t for t in (self._meme_hist.get(gid) or []) if now - t < 3600]
+        self._meme_hist[gid] = hist
+        if cap > 0 and len(hist) >= cap:
+            return ""
+        return self.pick_meme_scene(gid, mode, ans_text)
+
+    def maybe_meme(self, gid: str, mode: str, ans_text: str) -> bool:
+        """能用图就用图回，返回是否已经发出去（发出去就别再发文字了）。"""
+        scene = self.meme_gate(gid, mode, ans_text)
+        if not scene:
+            return False
+        stem = self.pick_meme(scene)
+        if not self.send_meme(gid, stem):
+            return False
+        now = time.time()
+        self._meme_last[str(gid)] = now
+        self._meme_hist.setdefault(str(gid), []).append(now)
+        self.meme_sent = getattr(self, "meme_sent", 0) + 1
+        return True
+
+    def meme_stats(self) -> dict:
+        """#表情包 用的现状：开没开、多大概率、缓存了多少张。"""
+        d = self.meme_dir()
+        cached = 0
+        try:
+            cached = len([x for x in os.listdir(d) if x.endswith(".webp")])
+        except OSError:
+            cached = 0
+        return {
+            "enabled": bool(self.cfg.get("meme.enabled", True)),
+            "chance": float(self.cfg.get("meme.chance", 0.18) or 0),
+            "max_chars": int(self.cfg.get("meme.max_chars", 24) or 0),
+            "max_per_hour": int(self.cfg.get("meme.max_per_hour", 3) or 0),
+            "cooldown_s": int(self.cfg.get("meme.cooldown_s", 240) or 0),
+            "total": len(MEME.STEMS),
+            "scenes": {k: len(v) for k, v in MEME.BY_SCENE.items()},
+            "dir": d,
+            "cached": cached,
+            "sent": int(getattr(self, "meme_sent", 0)),
+        }
 
     def maybe_reload(self) -> bool:
         """配置文件被外部改过就读回来（热更新，不用重启也不用手动 #重载）。
@@ -2416,6 +2606,18 @@ class Bot:
             # 否则这句被拦之后 8 秒内再叫一次，会连兜底话都说不上。
             print("  [llm] 返回空文本，这次不发")
             return False
+        # 偶尔用一张表情包代替这句话。放在发文字之前判断：图发出去了就不该
+        # 再补一条同义的文字，那样等于一句话说两遍。
+        if self.maybe_meme(gid, mode, ans_text):
+            if self.profile:
+                self.profile.note_got(gid, qq)
+            self.charge_bowl(gid, fed, why="偷吃" if mode == "sneak" else "投喂")
+            # 上下文里留一条记号：下一轮它自己能看到「刚才发的是图」，
+            # 不至于把上一句当文字继续往下接。
+            self.persona.push_ctx(gid, "我", "（发了个表情包）", time.time(), "bot")
+            self.persona.save()
+            return True
+
         rid = self.reply(gid, ans_text, mid or None,
                          quote=self._quote_on(mode, ans_text, gid))
         if not rid:

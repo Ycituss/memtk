@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 17
+CONFIG_VERSION = 18
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -150,6 +150,18 @@ DEFAULTS = {
         "night_gain_per_hour": 0.05,   # 夜里（night_from~night_to）每小时回多少
         "low": 0.25,           # 低于这个算「累」
         "high": 0.60,          # 高于这个算「精神」
+    },
+    # 表情包：偶尔用一张图代替这句话。
+    #
+    # 为什么是「代替」而不是「配一张图」：群里真人回一句短话时，往往直接甩个
+    # 表情包就算了，没有字。图 + 字的组合更像在解释自己为什么发图。
+    # 只在短回复上用（长回答换成图，信息就丢了），所以有 max_chars 这道闸。
+    "meme": {
+        "enabled": True,
+        "chance": 0.18,        # 短回复里用表情包代替文字的比例
+        "max_chars": 24,       # 超过这么多字的回答不用图（信息会丢）
+        "max_per_hour": 3,     # 每群每小时最多几张，防刷屏
+        "cooldown_s": 240,     # 同一个群两张图之间至少隔这么久
     },
     # 连发合并：群友常把一件事拆成几条短句发。收到触发后先等一会儿，
     # 期间他再发就并进同一轮，不再对半句话作答。
@@ -299,7 +311,7 @@ DEFAULTS = {
 #
 # 只改「当前值仍然等于旧默认值」的项：用户手动调过的不动，那是他的选择。
 # 布尔项不在此列——它们不存在「旧值恰好等于旧默认」的歧义。
-_UPGRADE_ON = 17
+_UPGRADE_ON = 18
 _UPGRADE_DEFAULTS = (
     ("reply.max_chars", 150, 50),      # 真人发言中位数 7 字，150 是「长文」量级
     ("reply.max_tokens", 800, 200),    # 上限留太多，模型一定会铺垫
@@ -398,6 +410,10 @@ NUM_RULES = {
     "energy.night_gain_per_hour": (float, 0.0, 5.0, "夜里每小时恢复的精力"),
     "energy.low": (float, 0.0, 1.0, "精力「累」的阈值"),
     "energy.high": (float, 0.0, 1.0, "精力「精神」的阈值"),
+    "meme.chance": (float, 0.0, 1.0, "用表情包代替文字的比例"),
+    "meme.max_chars": (int, 0, 200, "超过多少字就不换成图"),
+    "meme.max_per_hour": (int, 0, 60, "每群每小时最多几张表情包"),
+    "meme.cooldown_s": (int, 0, 3600, "同群两张表情包的间隔秒数"),
     "merge.quiet_s": (float, 0.0, 30.0, "连发合并的静默秒数"),
     "merge.max_wait_s": (float, 0.0, 60.0, "连发合并最多等几秒"),
     "merge.fast_len": (int, 0, 200, "直接回不用等待的字数"),
@@ -446,7 +462,7 @@ BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge"
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "persona.bowl_affects", "persona.snack_enabled",
               "persona.snack_talk_llm",
-              "energy.enabled", "merge.enabled",
+              "energy.enabled", "merge.enabled", "meme.enabled",
               "follow.enabled", "follow.hard", "follow.judge",
               "follow.join", "follow.lead_judge",
               "reply.embed", "reply.quote_as_at", "reply.person_facts",
