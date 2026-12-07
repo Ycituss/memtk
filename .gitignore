@@ -25,3 +25,6 @@ __pycache__/
 .idea/
 *.swp
 .DS_Store
+
+# 表情包缓存（运行时下载的图、黑名单、抓下来的文案）
+memes/

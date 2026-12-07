@@ -56,6 +56,7 @@ import base64
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -1516,8 +1517,16 @@ class Bot:
         不放进代码目录，是因为那里是 bind mount 的同步目标，写进去会被下一次
         rsync --delete 当垃圾清掉。
         """
-        base = os.path.dirname(os.path.abspath(self.a.db or "mem.db"))
-        return os.path.join(base, "memes")
+        # 内存库 / 相对路径的库：dirname 会落到当前目录，缓存就写进代码目录了。
+        # 那是个坑：更新脚本 rsync --delete 会把它们当垃圾清掉，而且代码目录
+        # 本来也不该有运行产物。这种情况退回系统临时目录。
+        d = str(self.cfg.get("meme.dir") or "").strip()
+        if d:
+            return d
+        db = str(self.a.db or "")
+        if not db or db == ":memory:" or not os.path.dirname(os.path.abspath(db)):
+            return os.path.join(tempfile.gettempdir(), "memtk-memes")
+        return os.path.join(os.path.dirname(os.path.abspath(db)), "memes")
 
     def fetch_meme(self, stem: str) -> str:
         """下载并缓存一张，返回本地路径；失败返回空串。
