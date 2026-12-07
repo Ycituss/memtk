@@ -260,7 +260,7 @@ class Admin:
     def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
                  dry_run: bool = False, self_id: str = "", on_llm=None,
                  persona=None, profiles=None, expressions=None, on_learn=None,
-                 resolver=None, nicks=None, meme_info=None):
+                 resolver=None, nicks=None, meme_info=None, meme_story=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -289,6 +289,9 @@ class Admin:
         # () -> dict：#表情包 用。缓存目录/张数这些只有 Bot 知道（它管着 /data），
         # Admin 不碰文件系统，所以同样走回调。
         self.meme_info = meme_info
+        # (stem) -> (标题, 梗说明, 出处)：查文案。联网抓取和缓存都在 Bot 那边，
+        # Admin 不碰网也不碰 /data。
+        self.meme_story = meme_story
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -1089,6 +1092,10 @@ class Admin:
                     i2 = {}
             lines = [f"表情包：{'开' if self.cfg.get('meme.enabled', True) else '关'}"
                      f"（{int(float(self.cfg.get('meme.chance', 0.18) or 0) * 100)}% 的短回复会换成图）"]
+            pool = i2.get("pool") or "curated"
+            lines.append(f"池子：{'精选（逐张看过）' if pool == 'curated' else '全量（只看标题）'}"
+                         f" {i2.get('pool_size', 0)} 张"
+                         f"（目录共 {i2.get('catalog', 0)} 张）")
             lines.append(f"触发：回复 ≤{int(self.cfg.get('meme.max_chars', 24) or 0)} 字"
                          f" · 同群 {int(self.cfg.get('meme.cooldown_s', 240) or 0)}s 一次"
                          f" · 每小时最多 {int(self.cfg.get('meme.max_per_hour', 3) or 0)} 张")
@@ -1114,6 +1121,17 @@ class Admin:
                 return f"表情包：{'开' if old else '关'} → {'开' if want else '关'}"
             return self._apply(fn_on)
 
+        if key in ("全量", "all", "全部"):
+            def fn_all():
+                self.cfg.put("meme.pool", "all")
+                return "池子：改成全量（1000 多张，画面没逐张看过，不合适就改回 精选）"
+            return self._apply(fn_all)
+        if key in ("精选", "curated"):
+            def fn_cur():
+                self.cfg.put("meme.pool", "curated")
+                return "池子：改回精选（36 张，逐张看过画面的那套）"
+            return self._apply(fn_cur)
+
         NUM = {"概率": "meme.chance", "chance": "meme.chance",
                "字数": "meme.max_chars", "上限": "meme.max_per_hour",
                "冷却": "meme.cooldown_s"}
@@ -1123,7 +1141,8 @@ class Admin:
                     "#表情包 关 / 开     开关\n"
                     "#表情包 概率 0.3    短回复里换成图的比例\n"
                     "#表情包 上限 3      每群每小时最多几张\n"
-                    "#表情包 冷却 240    同群两张图至少隔几秒")
+                    "#表情包 冷却 240    同群两张图至少隔几秒\n"
+                    "#表情包 全量 / 精选  换挑图用的池子（全量靠标题，精选逐张看过）")
         return self._set([path, val], private=True)
 
     # ── 梗文案 ───────────────────────────────────────────
@@ -1144,28 +1163,45 @@ class Admin:
                     f"#梗 白饭        按关键词查（标题/说明/出处都翻）\n"
                     f"现收录 {len(story)} 张，编号如：{nums} …")
 
-        key = " ".join(args).strip()
-        if key.lstrip("#") in story:
-            return self._story_text(key.lstrip("#"), story[key.lstrip("#")])
+        key = " ".join(args).strip().lstrip("#")
+        # 编号：本地文案没有也能去站上抓（目录里没收录的图一样查得到）
+        if key.isdigit():
+            out = self._story_text(key, story.get(key))
+            if out:
+                return out
+            return (f"没找到 #{key} 这张图（本地目录没有，站上也没抓到文案）。\n"
+                    f"编号是 3 位数字，比如 #梗 001 / #梗 1902。")
 
-        hits = []
-        for stem, (title, say, origin) in story.items():
-            if key in (title or "") or key in (say or "") or key in (origin or ""):
-                hits.append((stem, title, say, origin))
+        catalog = getattr(MP, "CATALOG", {}) or {}
+        hits = [(stem, title) for stem, (_sc, title) in catalog.items()
+                if key in (title or "")]
+        for stem, item in story.items():          # 文案里命中，比标题更细
+            if key in (item[1] or "") or key in (item[2] or ""):
+                if stem not in {x[0] for x in hits}:
+                    hits.append((stem, item[0]))
         if not hits:
             return f"没找到跟「{key}」相关的图。试试 #梗 1171 这样按编号查。"
         if len(hits) == 1:
-            return self._story_text(hits[0][0], hits[0][1:])
+            return self._story_text(hits[0][0], None)
         lines = [f"找到 {len(hits)} 张，说「#梗 编号」看详细："]
-        for stem, title, _say, _o in hits[:8]:
+        for stem, title in hits[:8]:
             lines.append(f"#{stem} {title}")
         return "\n".join(lines)
 
-    def _story_text(self, stem: str, item) -> str:
-        title = item[0] if len(item) > 0 else ""
-        say = item[1] if len(item) > 1 else ""
-        origin = item[2] if len(item) > 2 else ""
-        lines = [f"#{stem} {title}", say or "（这张还没有文案）"]
+    def _story_text(self, stem: str, item=None) -> str:
+        title = say = origin = ""
+        if self.meme_story:                     # 联网优先、本地兜底
+            try:
+                title, say, origin = self.meme_story(stem)
+            except Exception as e:
+                print(f"  [admin] 取文案失败：{e}")
+        if not say and item:
+            title = title or item[0]
+            say = item[1]
+            origin = origin or (item[2] if len(item) > 2 else "")
+        if not (title or say or origin):
+            return ""                      # 什么都没有，交给调用方说「没找到」
+        lines = [f"#{stem} {title or '（没有标题）'}", say or "（这张还没有文案）"]
         if origin:
             lines.append(f"出处：{origin}")
         return "\n".join(lines)

@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 18
+CONFIG_VERSION = 19
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -162,6 +162,12 @@ DEFAULTS = {
         "max_chars": 24,       # 超过这么多字的回答不用图（信息会丢）
         "max_per_hour": 3,     # 每群每小时最多几张，防刷屏
         "cooldown_s": 240,     # 同一个群两张图之间至少隔这么久
+        # 挑图的池子：curated = 逐张看过画面的 36 张（默认，稳）；
+        # all = 目录里 1000 多张（标题能认出情绪的都在里面，但没人看过画面）。
+        "pool": "curated",
+        # 查「这张图什么梗」时先联网抓站上的文案，抓到的缓存在 /data；
+        # 关掉就只用本地兜底（36 张有完整文案，其余只有一句短标题）。
+        "story_online": True,
     },
     # 连发合并：群友常把一件事拆成几条短句发。收到触发后先等一会儿，
     # 期间他再发就并进同一轮，不再对半句话作答。
@@ -311,7 +317,7 @@ DEFAULTS = {
 #
 # 只改「当前值仍然等于旧默认值」的项：用户手动调过的不动，那是他的选择。
 # 布尔项不在此列——它们不存在「旧值恰好等于旧默认」的歧义。
-_UPGRADE_ON = 18
+_UPGRADE_ON = 19
 _UPGRADE_DEFAULTS = (
     ("reply.max_chars", 150, 50),      # 真人发言中位数 7 字，150 是「长文」量级
     ("reply.max_tokens", 800, 200),    # 上限留太多，模型一定会铺垫
@@ -455,6 +461,7 @@ NUM_RULES = {
 ENUM_RULES = {
     "reply.quote": ("auto", "always", "never"),
     "persona.style": ("cute", "tsundere"),
+    "meme.pool": ("curated", "all"),
 }
 
 BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
@@ -462,7 +469,7 @@ BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge"
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "persona.bowl_affects", "persona.snack_enabled",
               "persona.snack_talk_llm",
-              "energy.enabled", "merge.enabled", "meme.enabled",
+              "energy.enabled", "merge.enabled", "meme.enabled", "meme.story_online",
               "follow.enabled", "follow.hard", "follow.judge",
               "follow.join", "follow.lead_judge",
               "reply.embed", "reply.quote_as_at", "reply.person_facts",

@@ -683,4 +683,35 @@ bot.stop()
 ok("stop() 之后看门狗不再复活它", bot.stopping is True)
 bot.stopping = False
 
+print("\n══ 21. 全量目录：联网优先、本地兜底 ══")
+ok("目录收了 1000 张以上", len(MP.ALL_STEMS) >= 1000, f"{len(MP.ALL_STEMS)} 张")
+ok("每张都有场景和标题",
+   all(MP.CATALOG[x][0] and MP.CATALOG[x][1] for x in MP.ALL_STEMS))
+ok("精选那 36 张全在目录里", all(x in MP.CATALOG for x in MP.STEMS))
+ok("按场景分好了（吃饭类最多）",
+   len(MP.BY_SCENE_ALL.get("eat", [])) > 50,
+   str({k: len(v) for k, v in sorted(MP.BY_SCENE_ALL.items(),
+                                     key=lambda x: -len(x[1]))[:4]}))
+
+bot.cfg.put("meme.pool", "curated")
+bot._meme_recent.clear()
+ok("精选池只挑看过的那批", bot.pick_meme("eat") in MP.BY_SCENE["eat"])
+bot.cfg.put("meme.pool", "all")
+bot._meme_recent.clear()
+_s21 = bot.pick_meme("eat")
+ok("全量池能挑到精选之外的图", _s21 in MP.BY_SCENE_ALL["eat"], _s21)
+
+bot.fetch_story_online = lambda stem: {}      # 断网
+_t21, _say21, _o21 = bot.meme_story("1171")
+ok("断网时用本地文案", ("长卷" in _say21) or ("上下文" in _say21), _say21[:30])
+_t22 = bot.meme_story("1902")[0]
+ok("目录里没文案的图，断网时至少给标题", "31 分" in _t22, _t22[:26])
+
+r21 = bot.admin.run(ADM16, "#梗 1902", private=True)
+ok("#梗 查到目录里的编号", "1902" in r21, r21.splitlines()[0])
+r21b = bot.admin.run(ADM16, "#表情包 全量", private=True)
+ok("#表情包 全量 能切换", bot.cfg.get("meme.pool") == "all", r21b)
+r21c = bot.admin.run(ADM16, "#表情包 精选", private=True)
+ok("#表情包 精选 能切回去", bot.cfg.get("meme.pool") == "curated", r21c)
+
 print("\n完成")

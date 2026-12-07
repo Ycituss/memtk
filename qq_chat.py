@@ -578,7 +578,8 @@ class Bot:
                            on_learn=self.teach_expression,
                            resolver=self.resolve_name,
                            nicks=self.nick_history,
-                           meme_info=self.meme_stats)
+                           meme_info=self.meme_stats,
+                           meme_story=self.meme_story)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -1571,14 +1572,24 @@ class Bot:
         self.t_reply = time.time()
         return True
 
+    def meme_pool(self) -> dict:
+        """当前用哪套池子：curated（逐张看过画面的 36 张）/ all（目录 1000 多张）。"""
+        if str(self.cfg.get("meme.pool", "curated") or "curated").lower() == "all":
+            return MEME.BY_SCENE_ALL
+        return MEME.BY_SCENE
+
     def pick_meme(self, scene: str) -> str:
         """按场景挑一张没在最近用过的编号。场景空了就退到任意一张。"""
-        pool = [x for x in MEME.BY_SCENE.get(scene, []) if x not in self._meme_recent]
+        table = self.meme_pool()
+        pool = [x for x in table.get(scene, []) if x not in self._meme_recent]
         if not pool:
-            pool = [x for x in MEME.STEMS if x not in self._meme_recent]
+            pool = [x for x in table.get("misc", []) if x not in self._meme_recent]
         if not pool:
+            all_stems = [x for v in table.values() for x in v]
+            pool = [x for x in all_stems if x not in self._meme_recent] or all_stems
+        if not pool:                       # 池子被历史占满（改小了池子才会发生）
             self._meme_recent.clear()
-            pool = list(MEME.STEMS)
+            pool = [x for v in table.values() for x in v]
         stem = random.choice(pool)
         self._meme_recent.append(stem)
         return stem
@@ -1664,6 +1675,79 @@ class Bot:
         self.meme_sent = getattr(self, "meme_sent", 0) + 1
         return True
 
+    def story_cache_dir(self) -> str:
+        return os.path.join(self.meme_dir(), "story")
+
+    def fetch_story_online(self, stem: str) -> dict:
+        """去站上抓这张图的「大肥鱼说 / 出处」，抓到就缓存到 /data。
+
+        为什么要联网而不全塞进包里：3523 张的文案有好几百 KB，而真正会被问
+        「这什么梗」的一天也就一两次。按需抓一次（75 KB 一个页面）、缓存下来，
+        比把几百 KB 的文本常量塞进更新包划算，也不至于把包撑到没法 scp。
+        """
+        cache = os.path.join(self.story_cache_dir(), f"{stem}.json")
+        try:
+            if os.path.exists(cache):
+                with open(cache, encoding="utf-8") as f:
+                    return json.load(f) or {}
+        except (OSError, ValueError):
+            pass
+        if not self.cfg.get("meme.story_online", True):
+            return {}
+        try:
+            url = f"https://aigengtu.com/zh/meme/{stem}"
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (memtk)", "Accept-Language": "zh-CN"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                html_txt = r.read().decode("utf-8", "ignore")
+            import html as _html
+            plain = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html_txt,
+                           flags=re.S)
+            plain = re.sub(r"<[^>]+>", "\n", plain)
+            lines = [_html.unescape(x).strip() for x in plain.splitlines()]
+            lines = [x for x in lines if x and x != "复制"]
+
+            def after(tag: str, nxt: int = 1) -> str:
+                """取 `tag` 之后第 nxt 条像样的话（跳过『复制』这种按钮文案）。"""
+                for i, x in enumerate(lines):
+                    if x == tag:
+                        got = 0
+                        for y in lines[i + 1:i + 6]:
+                            if y == "复制":
+                                continue
+                            got += 1
+                            if got >= nxt and len(y) > 6:
+                                return y
+                        return ""
+                return ""
+
+            data = {"title": "", "say": after("大肥鱼说"), "origin": after("出处")}
+            for x in lines:
+                if x.endswith("表情包") and len(x) > 8:
+                    data["title"] = x[:40]
+                    break
+            if not (data["say"] or data["origin"]):
+                return {}
+            os.makedirs(self.story_cache_dir(), exist_ok=True)
+            tmp = cache + ".part"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, cache)
+            print(f"  [meme] 抓到 #{stem} 的文案（{len(data['say'])} 字）")
+            return data
+        except Exception as e:
+            print(f"  [meme] 抓 #{stem} 文案失败（用本地兜底）：{type(e).__name__}: {e}")
+            return {}
+
+    def meme_story(self, stem: str) -> tuple[str, str, str]:
+        """(标题, 梗说明, 出处)。顺序：站上抓的缓存 → 本地精选文案 → 只有标题。"""
+        online = self.fetch_story_online(stem)
+        local = MEME.STORY.get(stem) or ("", "", "")
+        title = (online.get("title") or "") or MEME.title_of(stem) or local[0]
+        say = (online.get("say") or "") or local[1]
+        origin = (online.get("origin") or "") or local[2]
+        return title, say, origin
+
     MEME_Q = re.compile(
         "什么梗|啥梗|什么图|啥图|这张图|这个图|那个表情|这表情|表情包.*(什么|啥)"
         "|啥意思|什么意思|哪来的|出处|你刚发|刚发的")
@@ -1678,14 +1762,10 @@ class Bot:
         stem = (self._meme_last_sent or {}).get(str(gid))
         if not stem or not text or not self.MEME_Q.search(text):
             return ""
-        story = MEME.STORY.get(stem) or ()
-        if not story:
-            return ""
-        title = story[0] if len(story) > 0 else ""
-        say = story[1] if len(story) > 1 else ""
-        origin = story[2] if len(story) > 2 else ""
+        title, say, origin = self.meme_story(stem)
         if not say:
-            return ""
+            # 只有标题也算一点信息，但别硬编：让它知道有这张图、梗没查到。
+            return f"【你刚发出去的那张表情包是「{title or stem}」】\n这一张的具体梗没查到，别硬编。"
         parts = [f"【你刚发出去的那张表情包是「{title}」】", f"这张图的梗：{say}"]
         if origin:
             parts.append(f"背景：{origin}")
@@ -1707,7 +1787,12 @@ class Bot:
             "max_per_hour": int(self.cfg.get("meme.max_per_hour", 3) or 0),
             "cooldown_s": int(self.cfg.get("meme.cooldown_s", 240) or 0),
             "total": len(MEME.STEMS),
-            "scenes": {k: len(v) for k, v in MEME.BY_SCENE.items()},
+            "pool": str(self.cfg.get("meme.pool", "curated") or "curated"),
+            "pool_size": sum(len(v) for v in self.meme_pool().values()),
+            "catalog": len(MEME.ALL_STEMS),
+            # 场景统计跟着当前池子走：切到全量后还显示精选的 36 张，会让人
+            # 以为没切成功。
+            "scenes": {k: len(v) for k, v in self.meme_pool().items()},
             "dir": d,
             "cached": cached,
             "sent": int(getattr(self, "meme_sent", 0)),
@@ -2748,8 +2833,7 @@ class Bot:
             self.charge_bowl(gid, fed, why="偷吃" if mode == "sneak" else "投喂")
             # 上下文里留一条记号：下一轮它自己能看到「刚才发的是图」，
             # 不至于把上一句当文字继续往下接。
-            _st = MEME.STORY.get(stem) or ()
-            _title = (_st[0] if _st else "") or MEME.NOTE_OF.get(stem, "")
+            _title = MEME.title_of(stem) or MEME.NOTE_OF.get(stem, "")
             self.persona.push_ctx(gid, "我", f"（发了个表情包：{_title}）",
                                   time.time(), "bot")
             self.persona.save()
