@@ -556,7 +556,8 @@ class Bot:
                            profiles=lambda: self.profile,
                            expressions=lambda: self.expression,
                            on_learn=self.teach_expression,
-                           resolver=self.resolve_name)
+                           resolver=self.resolve_name,
+                           nicks=self.nick_history)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -2074,6 +2075,32 @@ class Bot:
         return yes
 
     # ── 群名（用来让角色知道自己在哪）─────────────────────
+    def nick_history(self, qq: str) -> dict:
+        """某个号的全部历史昵称（曾用名），最近用过的排在前面。
+
+        数据来自导入库的 nick_history：每收到一条消息就记一次，所以「换过几个
+        名字」是真实累积的，不需要谁去填。66.9% 的号换过名，最多的换过 69 个。
+        """
+        out = {"qq": str(qq), "current": "", "rows": [], "first": 0.0, "last": 0.0}
+        if not self.idx:
+            return out
+        try:
+            r = self.idx.conn.execute(
+                "SELECT nick_last, first_seen, last_seen FROM members WHERE qq=?",
+                (str(qq),)).fetchone()
+            if r:
+                out["current"] = r["nick_last"] or ""
+                out["first"] = float(r["first_seen"] or 0)
+                out["last"] = float(r["last_seen"] or 0)
+            rows = self.idx.conn.execute(
+                "SELECT nick, cnt, seen_at FROM nick_history WHERE qq=?"
+                " ORDER BY seen_at DESC, cnt DESC", (str(qq),)).fetchall()
+            out["rows"] = [(x["nick"], int(x["cnt"] or 1), float(x["seen_at"] or 0))
+                           for x in rows]
+        except Exception as e:
+            print(f"  [nick] 查曾用名失败：{type(e).__name__}: {e}")
+        return out
+
     def resolve_name(self, name: str) -> dict | None:
         """按名字找人，包含曾用名。给 #人物 的兜底用。
 

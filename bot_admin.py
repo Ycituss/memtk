@@ -17,11 +17,16 @@
 """
 
 import copy
+import os
 import re
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 from bot_config import BOOL_PATHS, NUM_RULES, Config, ConfigError, mask_key
+
+# 和 persona/portrait 同一个时区口径：QQ_TZ_OFFSET 默认 +8。
+TZ = timezone(timedelta(hours=float(os.environ.get("QQ_TZ_OFFSET", "8"))))
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -46,6 +51,9 @@ VERBS = {
     "表达": "expression", "expression": "expression", "语气": "expression",
     # 性格档：注意不能叫「style」——那个词已经归「说法/口头禅」了，两回事
     "性格": "persona", "脾气": "persona", "persona": "persona",
+    # 曾用名：换过名的号占多数，叫三年前的名字是最常见的情形
+    "曾用名": "nicks", "昵称": "nicks", "曾用昵称": "nicks",
+    "nick": "nicks", "names": "nicks",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -199,6 +207,7 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #设置 精力衰减 0.08  白天没人说话时每小时掉多少（夜里换成回血，见「夜里精力」）
 #设置 夜里精力 0.05  夜里每小时恢复多少（默认 0.05，睡一觉回到一半以上）
 #性格          看现在什么性格、能换成哪档；#性格 傲娇 直接换（乖巧/傲娇两档）
+#曾用名 张三    看这个人换过哪些昵称（认现在和以前的昵称，也认 QQ 号）
 #设置 性格 乖巧   同上（性格档也能当普通配置项改，两处是同一个开关）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
 #设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
@@ -243,7 +252,7 @@ class Admin:
     def __init__(self, cfg: Config, path: str, stats=None, on_record=None,
                  dry_run: bool = False, self_id: str = "", on_llm=None,
                  persona=None, profiles=None, expressions=None, on_learn=None,
-                 resolver=None):
+                 resolver=None, nicks=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -266,6 +275,9 @@ class Admin:
         # 画像表里只有「当前昵称」，而 66.9% 的号换过名，叫三年前的名字最正常。
         # 这个能力在 QQIndex 上，Admin 不直接持有它，所以传一个函数进来。
         self.resolver = resolver
+        # (qq) -> {"qq","current","rows":[(昵称, 次数, 最近时间)]}：查曾用名。
+        # 昵称历史在导入库里（nick_history），只有 QQIndex 拿得到，所以同样用回调。
+        self.nicks = nicks
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -342,6 +354,8 @@ class Admin:
             return self._status(gid)
         if verb == "persona":
             return self._persona(args)
+        if verb == "nicks":
+            return self._nicks(args, gid)
         if verb == "group":
             return self._group(args)
         if verb == "record":
@@ -1035,6 +1049,75 @@ class Admin:
                 self.on_llm()
             except Exception as e:
                 print(f"  [admin] 同步接口参数失败: {e}")
+
+    # ── 曾用名 ───────────────────────────────────────────
+    def _nicks(self, args: list[str], gid: str = "") -> str:
+        """#曾用名 <QQ 或昵称> —— 这个人换过哪些名字。
+
+        数据不是谁手填的：每收到一条消息就往 nick_history 里记一次昵称，
+        换过几次名是真实累积的。实测 66.9% 的号换过名，最多的换过 69 个，
+        所以「他以前叫什么」是常问的问题，而不是边角料。
+        """
+        if not args:
+            return ("#曾用名 张三       按昵称查（现在的名字、旧名字都认）\n"
+                    "#曾用名 1592375385  直接按 QQ 号查")
+        key = " ".join(args).strip()
+        qq = key if key.isdigit() else ""
+        if not qq:
+            if not self.resolver:
+                return "没接上导入库，只能按 QQ 号查。"
+            hit = self.resolver(key)
+            if not hit:
+                return (f"没找到「{key}」。\n"
+                        f"换 QQ 号试试，或者用他现在的昵称。")
+            qq = str(hit.get("qq") or "")
+        if not self.nicks:
+            return "没接上导入库（昵称历史），查不到曾用名。"
+        d = self.nicks(qq) or {}
+        rows = d.get("rows") or []
+        if not rows:
+            return (f"{qq} 没有昵称记录。\n"
+                    f"可能是这个人只在没跑过回填的新库里出现过，或者昵称一直没变。")
+
+        def day(ts: float) -> str:
+            try:
+                return datetime.fromtimestamp(float(ts), TZ).strftime("%Y-%m-%d")
+            except Exception:
+                return "?"
+
+        cur = d.get("current") or ""
+        head = [f"曾用名：{cur or qq}（{qq}）"]
+        if cur:
+            head.append(f"现在叫：{cur}")
+        first = d.get("first") or 0
+        last = d.get("last") or 0
+        span = [f"共 {len(rows)} 个名字"]
+        if first:
+            span.append(f"最早 {day(first)}")
+        if last:
+            span.append(f"最近 {day(last)}")
+        head.append(" / ".join(span))
+
+        lines = list(head)
+        for i, (nick, cnt, seen) in enumerate(rows[:40], 1):
+            mark = "  ← 现在" if nick == cur else ""
+            lines.append(f"{i}. {nick}  {cnt} 次  最近 {day(seen)}{mark}")
+        if len(rows) > 40:
+            lines.append(f"（还有 {len(rows) - 40} 个没列，按最近用的排）")
+
+        # 另附人工登记的称呼：那不是曾用名（是别人怎么叫他），但查到这里的人
+        # 通常两样都想看，分开写清楚免得混成一张表。
+        pf = self._pf()
+        if pf:
+            try:
+                al = pf.alias_rows(self._qgid(gid), qq)
+            except Exception:
+                al = []
+            if al:
+                lines.append("群里对他的称呼：" + "、".join(
+                    f"{a['alias']}" + ("（人工）" if a.get("source") == "manual" else "")
+                    for a in al[:8]))
+        return "\n".join(lines)
 
     # ── 性格档 ───────────────────────────────────────────
     def _style_table(self) -> dict:

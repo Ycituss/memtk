@@ -496,4 +496,31 @@ ok("非管理号发 #性格 一律静默",
 ok("「说法」那条命令还在（别把 style 这个动词占了）",
    "#说法" in bot.admin.run(ADM16, "#帮助", private=True))
 
+print("\n══ 17. #曾用名：换过的名字都在 ══")
+# 昵称历史在导入库里，每收一条消息记一次：66.9% 的号换过名，最多换过 69 个，
+# 「他以前叫什么」是常问的问题，不是边角料。
+from qq_import import QQIndex
+
+_idx = QQIndex(os.path.join(tempfile.mkdtemp(), "members.db"))
+_t0 = time.time() - 86400 * 60
+for _i, _nm in enumerate(["小月", "月月", "月亮鱼"]):
+    _idx.uid_for("1592375385", _nm, _t0 + _i * 86400 * 10)
+_idx.conn.commit()
+bot.idx = _idx
+
+r17 = bot.admin.run(ADM16, "#曾用名 1592375385", private=True)
+ok("几个名字都列出来", all(n in r17 for n in ("小月", "月月", "月亮鱼")),
+   r17.replace("\n", " | ")[:80])
+ok("标出现在叫哪个", "← 现在" in r17)
+ok("给出名字总数", "共 3 个名字" in r17, r17.splitlines()[2])
+
+r17b = bot.admin.run(ADM16, "#曾用名 小月", private=True)
+ok("用旧名字也能查到本人", "1592375385" in r17b, r17b.splitlines()[0])
+
+r17c = bot.admin.run(ADM16, "#曾用名", private=True)
+ok("不带参数给用法", "#曾用名 1592375385" in r17c, r17c.replace("\n", " | ")[:60])
+
+r17d = bot.admin.run(ADM16, "#曾用名 查无此人", private=True)
+ok("查不到时说清楚", "没找到" in r17d, r17d.splitlines()[0])
+
 print("\n完成")
