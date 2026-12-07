@@ -550,6 +550,9 @@ class Bot:
         self._meme_recent: deque = deque(maxlen=8)
         self._meme_hist: dict[str, list[float]] = {}
         self._meme_last: dict[str, float] = {}
+        # 每个群最后发出去的是哪张（编号）。被追问「这什么梗」时要用到它，
+        # 不落盘：重启后那张图的上下文已经断了，记着也没意义。
+        self._meme_last_sent: dict[str, str] = {}
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
         # 多付一次 embeddings 调用，后者决定要不要跑衰减清理。
         self._vec_ready = False
@@ -1612,9 +1615,38 @@ class Bot:
             return False
         now = time.time()
         self._meme_last[str(gid)] = now
+        self._meme_last_sent[str(gid)] = stem
         self._meme_hist.setdefault(str(gid), []).append(now)
         self.meme_sent = getattr(self, "meme_sent", 0) + 1
         return True
+
+    MEME_Q = re.compile(
+        "什么梗|啥梗|什么图|啥图|这张图|这个图|那个表情|这表情|表情包.*(什么|啥)"
+        "|啥意思|什么意思|哪来的|出处|你刚发|刚发的")
+
+    def meme_facts(self, gid: str, text: str) -> str:
+        """如果对方在追问刚发的那张图，把它的文案整理成一段「你确知的事」。
+
+        为什么必须补这一段：图已经发出去了，模型手上只有「（发了个表情包：标题）」
+        这一行，被问「这什么梗」时只能现编——而站上每张图本来就带一套解释。
+        只在问句命中时才注入，别的时候一个 token 都不花。
+        """
+        stem = (self._meme_last_sent or {}).get(str(gid))
+        if not stem or not text or not self.MEME_Q.search(text):
+            return ""
+        story = MEME.STORY.get(stem) or ()
+        if not story:
+            return ""
+        title = story[0] if len(story) > 0 else ""
+        say = story[1] if len(story) > 1 else ""
+        origin = story[2] if len(story) > 2 else ""
+        if not say:
+            return ""
+        parts = [f"【你刚发出去的那张表情包是「{title}」】", f"这张图的梗：{say}"]
+        if origin:
+            parts.append(f"背景：{origin}")
+        parts.append("用你自己的口气说，别照念原文，别提编号，也别装模作样地讲解。")
+        return "\n".join(parts)
 
     def meme_stats(self) -> dict:
         """#表情包 用的现状：开没开、多大概率、缓存了多少张。"""
@@ -2459,6 +2491,9 @@ class Bot:
         memory = ""
         facts = ""
         person_q = False
+        # 刚发过表情包、对方又在问「这什么梗」——文案就在手边，先把它递进去。
+        # 放在事实卡判定之前：这不是「关于这个人的事实」，是「这张图是什么」。
+        _meme_block = self.meme_facts(gid, text)
         if mode == "reply" and text:
             # 问「我是谁 / 记得我吗 / 咱俩什么关系」这类，检索一定会跑偏：问句
             # 里全是最常见的虚词，命中什么全凭运气。这条路改成读事实卡。
@@ -2575,6 +2610,10 @@ class Bot:
         examples = (self.examples_block(gid, drop_last=(mode in ("reply", "feed")))
                     if mode in ("reply", "feed", "follow", "join") else "")
 
+        # 叠在事实卡后面而不是覆盖：问「你是谁 + 这什么梗」时两样都要在。
+        if _meme_block:
+            facts = (facts + "\n\n" + _meme_block) if facts else _meme_block
+
         sys_p = system_prompt(max_chars, memory, context, status, group, about, tone,
                               facts=facts, examples=examples,
                               style=self.cfg.get("persona.style", DEFAULT_STYLE))
@@ -2614,7 +2653,10 @@ class Bot:
             self.charge_bowl(gid, fed, why="偷吃" if mode == "sneak" else "投喂")
             # 上下文里留一条记号：下一轮它自己能看到「刚才发的是图」，
             # 不至于把上一句当文字继续往下接。
-            self.persona.push_ctx(gid, "我", "（发了个表情包）", time.time(), "bot")
+            _st = MEME.STORY.get(stem) or ()
+            _title = (_st[0] if _st else "") or MEME.NOTE_OF.get(stem, "")
+            self.persona.push_ctx(gid, "我", f"（发了个表情包：{_title}）",
+                                  time.time(), "bot")
             self.persona.save()
             return True
 

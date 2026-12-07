@@ -609,4 +609,40 @@ r18c = bot.admin.run(ADM16, "#表情包 概率 0.3", private=True)
 ok("#表情包 概率 能改", abs(float(bot.cfg.get("meme.chance")) - 0.3) < 1e-9, r18c)
 bot.cfg.put("meme.enabled", True)
 
+print("\n══ 19. 文案：发出去的图能被追问「这什么梗」 ══")
+ok("每张图都有文案", all((MP.STORY.get(x) or ('', '', ''))[1] for x in MP.STEMS),
+   str([x for x in MP.STEMS if not (MP.STORY.get(x) or ('', '', ''))[1]]))
+ok("文案和图片一样多", len(MP.STORY) == len(MP.STEMS), f"{len(MP.STORY)}/{len(MP.STEMS)}")
+
+# 发一张，看记不记得是哪张
+_fake2 = os.path.join(tempfile.mkdtemp(), "y.webp")
+open(_fake2, "wb").write(b"RIFF" + b"0" * 4096)
+bot.fetch_meme = lambda stem: _fake2
+bot.cfg.put("meme.enabled", True)
+bot.cfg.put("meme.chance", 1.0)
+bot.cfg.put("meme.cooldown_s", 0)
+bot.cfg.put("meme.max_per_hour", 0)
+bot._meme_last.clear(); bot._meme_hist.clear(); bot._meme_recent.clear()
+bot._meme_last_sent.clear()
+ok("发出去之后记得是第几张", bot.maybe_meme(GID, "reply", "好呀")
+   and bot._meme_last_sent.get(GID) in MP.STEMS,
+   str(bot._meme_last_sent.get(GID)))
+
+_stem19 = bot._meme_last_sent[GID]
+_blk = bot.meme_facts(GID, "你刚发的那张图什么梗")
+ok("被追问时把文案递进去", MP.STORY[_stem19][1][:12] in _blk, _blk[:40])
+ok("没追问时一个 token 都不花", bot.meme_facts(GID, "今天天气不错") == "")
+bot._meme_last_sent.clear()
+ok("没发过图就不注入", bot.meme_facts(GID, "这什么梗") == "")
+bot.fetch_meme = _orig_fetch
+
+r19 = bot.admin.run(ADM16, "#梗 1171", private=True)
+ok("#梗 按编号查得到", "1171" in r19 and "长卷" in r19, r19.splitlines()[0])
+r19b = bot.admin.run(ADM16, "#梗 白饭", private=True)
+ok("#梗 按关键词查得到", "找到" in r19b or "白饭" in r19b, r19b.splitlines()[0])
+r19c = bot.admin.run(ADM16, "#梗 000000", private=True)
+ok("#梗 查不到时说清楚", "没找到" in r19c, r19c.splitlines()[0])
+r19d = bot.admin.run(ADM16, "#梗", private=True)
+ok("#梗 不带参数给用法", "按编号查" in r19d, r19d.splitlines()[0])
+
 print("\n完成")

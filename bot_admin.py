@@ -56,6 +56,8 @@ VERBS = {
     "nick": "nicks", "names": "nicks",
     # 表情包：看状态 / 开关 / 调概率
     "表情包": "meme", "表情": "meme", "meme": "meme",
+    # 查某张图的梗（站上的「大肥鱼说」+ 出处）
+    "梗": "story", "什么梗": "story", "story": "story",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -213,6 +215,7 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #性格          看现在什么性格、能换成哪档；#性格 傲娇 直接换（乖巧/傲娇两档）
 #曾用名 张三    看这个人换过哪些昵称（认现在和以前的昵称，也认 QQ 号）
 #表情包        看表情包开没开、多大概率；#表情包 关 / 概率 0.3 可调
+#梗 1171       查某张表情包是什么梗（也认关键词：#梗 白饭）
 #设置 性格 乖巧   同上（性格档也能当普通配置项改，两处是同一个开关）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
 #设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
@@ -366,6 +369,8 @@ class Admin:
             return self._nicks(args, gid)
         if verb == "meme":
             return self._meme(args)
+        if verb == "story":
+            return self._story(args)
         if verb == "group":
             return self._group(args)
         if verb == "record":
@@ -1120,6 +1125,50 @@ class Admin:
                     "#表情包 上限 3      每群每小时最多几张\n"
                     "#表情包 冷却 240    同群两张图至少隔几秒")
         return self._set([path, val], private=True)
+
+    # ── 梗文案 ───────────────────────────────────────────
+    def _story(self, args: list[str]) -> str:
+        """#梗 <编号 / 关键词> —— 这张图是什么梗。
+
+        文案是站上「大肥鱼说」那段（摘录）。本来只用来挑图，后来发现群里
+        最常见的追问就是「这什么梗」——图自带解释，不接上就白瞎了。
+        """
+        try:
+            import meme_pack as MP
+        except Exception as e:
+            return f"没接上表情包目录：{e}"
+        story = getattr(MP, "STORY", {}) or {}
+        if not args:
+            nums = "、".join(list(story)[:12])
+            return (f"#梗 1171        按编号查\n"
+                    f"#梗 白饭        按关键词查（标题/说明/出处都翻）\n"
+                    f"现收录 {len(story)} 张，编号如：{nums} …")
+
+        key = " ".join(args).strip()
+        if key.lstrip("#") in story:
+            return self._story_text(key.lstrip("#"), story[key.lstrip("#")])
+
+        hits = []
+        for stem, (title, say, origin) in story.items():
+            if key in (title or "") or key in (say or "") or key in (origin or ""):
+                hits.append((stem, title, say, origin))
+        if not hits:
+            return f"没找到跟「{key}」相关的图。试试 #梗 1171 这样按编号查。"
+        if len(hits) == 1:
+            return self._story_text(hits[0][0], hits[0][1:])
+        lines = [f"找到 {len(hits)} 张，说「#梗 编号」看详细："]
+        for stem, title, _say, _o in hits[:8]:
+            lines.append(f"#{stem} {title}")
+        return "\n".join(lines)
+
+    def _story_text(self, stem: str, item) -> str:
+        title = item[0] if len(item) > 0 else ""
+        say = item[1] if len(item) > 1 else ""
+        origin = item[2] if len(item) > 2 else ""
+        lines = [f"#{stem} {title}", say or "（这张还没有文案）"]
+        if origin:
+            lines.append(f"出处：{origin}")
+        return "\n".join(lines)
 
     # ── 曾用名 ───────────────────────────────────────────
     def _nicks(self, args: list[str], gid: str = "") -> str:
