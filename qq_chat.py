@@ -1522,7 +1522,8 @@ class Bot:
         return True
 
     # ── 今日菜价 ─────────────────────────────────────────
-    VEG_WORD = re.compile(r"^今日菜价[。！!？?~\s]*$")
+    # 老的四个字照旧认，新名字也认：改了叫法之后老习惯别失效。
+    VEG_WORD = re.compile(r"^(星布谷地)?今日菜价[。！!？?~\s]*$")
 
     def fetch_veg_raw(self, force: bool = False) -> tuple[str, str]:
         """拉订阅 RSS 的原文。返回 (xml, 错误说明)。

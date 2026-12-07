@@ -961,6 +961,8 @@ ok("文字版不带阈值（用户说那是无效信息）",
 # 写出来是错的——宁可不写。
 ok("不写更新时间", "更新" not in _txt25 and ":" not in _txt25.splitlines()[0],
    _txt25.splitlines()[0])
+ok("标题写「星布谷地今日菜价」",
+   _txt25.startswith("星布谷地今日菜价"), _txt25.splitlines()[0])
 ok("写清查零口径", "清零" in _txt25, _txt25.splitlines()[-1])
 _png25 = RP.render(_crops)
 ok("画出的是合法 PNG", _png25[:8] == b"\x89PNG\r\n\x1a\n", str(_png25[:8]))
@@ -999,6 +1001,9 @@ _got25.clear()
 _U25 = "1592375385"
 bot.handle(_ev25(_U25, "今日菜价", at=False))
 ok("群里没 @ 不触发", not _got25, str(_got25))
+ok("新的叫法也认（星布谷地今日菜价）",
+   bool(bot.VEG_WORD.match("星布谷地今日菜价")), "没认出来")
+ok("老的四个字也还认", bool(bot.VEG_WORD.match("今日菜价")), "没认出来")
 
 bot.handle(_ev25(_U25, "今日菜价", at=True))
 ok("群里 @ 触发", bool(_got25) and _got25[0][0] == "send_group_msg",

@@ -166,7 +166,7 @@ def to_text(crops: list[dict], now: float | None = None,
     对不上（菜价每日 12:00 / 20:00 清零，提醒却可能在两次刷新之间任意时刻
     生成）。写一个错的时间比不写更误导，所以只写口径。
     """
-    head = "今日菜价" + (f"（{slot}这一档）" if slot else "")
+    head = "星布谷地今日菜价" + (f"（{slot}这一档）" if slot else "")
     if pending or not crops:
         # 「更新中」不是「没有菜价」：20:01 刚清零、新价还没出来时，说「暂无」
         # 会让人以为今天没行情，说「更新中」才是真实状态。
@@ -197,7 +197,8 @@ def render(crops: list[dict], now: float | None = None,
     # 顶部：只放标题。原来右上角写「更新 MM-DD HH:MM」，用的是 RSS 的
     # pubDate——那是提醒生成的时刻，与菜价刷新点（每日 12:00 / 20:00 清零）
     # 对不上，写出来是错的，索性不写。
-    c.text(PAD, 58, "今日菜价", (28, 28, 31), bold=True)
+    # 标题带上「星布谷地」：群里单看「今日菜价」不知道是哪个游戏的行情。
+    c.text(PAD, 58, "星布谷地今日菜价", (28, 28, 31), bold=True)
     if slot:
         sub = f"本图对应 {slot}这一档"
         c.text(PAD, 100, sub, (140, 138, 132))
