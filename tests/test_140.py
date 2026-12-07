@@ -821,4 +821,64 @@ _again = Q.Bot(bot.a, bot.cfg).reload_meme_catalog()
 ok("重启后能读回补充表", _again == 0 and bot._meme_extra_n == 5,
    f"新增 {_again}｜文件 {bot._meme_extra_n} 行")
 
+print("\n══ 24. #发言：最近每天说了几句、哪天断了 ══")
+# 和 #人物 的分工：#人物 是累计画像（一共多少、作息、口头禅），答「这人是谁」；
+# #发言 答「最近还在不在」——换班、潜水、突然活跃，累计数字看不出来。
+import json
+import sqlite3 as _sq3
+from datetime import datetime as _dt24, timedelta as _td24
+from persona import TZ as _TZ24
+
+_uid24 = bot.idx.uid_for("1592375385", "月月", time.time())
+bot.idx.conn.commit()
+_conn24 = _sq3.connect(":memory:")
+_conn24.row_factory = _sq3.Row
+_conn24.execute("CREATE TABLE memories(id INTEGER PRIMARY KEY, text TEXT,"
+                " scope TEXT, meta TEXT, created_at REAL)")
+_orig_store = bot.store
+bot.store = types.SimpleNamespace(conn=_conn24, search=lambda *a, **k: [])
+
+_now24 = _dt24.now(_TZ24)
+
+
+def _add24(days_ago, h, mi, txt24):
+    ts = (_now24 - _td24(days=days_ago)).replace(hour=h, minute=mi,
+                                                 second=0).timestamp()
+    _conn24.execute(
+        "INSERT INTO memories(text,scope,meta,created_at) VALUES(?,?,?,?)",
+        (f"{_uid24}: {txt24}", bot.a.scope,   # 和 Bot 查询用的 scope 一致
+         json.dumps({"uid": _uid24, "src": "human"}), ts))
+
+
+_add24(0, 14, 30, "在吗")
+_add24(0, 14, 31, "今天吃啥")
+_add24(1, 20, 0, "我回来了")
+for _i in range(4):                     # 三天前连说 4 条
+    _add24(3, 12 + _i, 0, "随便说一句")
+
+_st24 = bot.speak_stats(GID, "1592375385", 7)
+ok("统计到这几天全部发言", _st24["total"] == 7, str(_st24["total"]))
+ok("字数扣掉了 uid 前缀", _st24["chars"] == len("在吗") + len("今天吃啥")
+   + len("我回来了") + 4 * len("随便说一句"), str(_st24["chars"]))
+ok("按天分桶", {x[0]: x[1] for x in _st24["daily"]}.__len__() == 3,
+   str([(x[0], x[1]) for x in _st24["daily"]]))
+
+r24 = bot.admin.run(ADM16, "#发言 1592375385", private=True)
+ok("报得出总数与平均", "共 7 条" in r24 and "平均" in r24, r24.splitlines()[1])
+ok("今天/昨天有标签", "今天" in r24 and "昨天" in r24, r24)
+ok("没说话的日期合并成区间", "没说话：" in r24,
+   str([x for x in r24.splitlines() if x.startswith("没说话")]))
+ok("跨天区间用 ~ 连接", "~" in r24, str([x for x in r24.splitlines() if "~" in x]))
+
+r24b = bot.admin.run(ADM16, "#发言 1592375385 2", private=True)
+ok("天数参数生效", "最近 2 天" in r24b, r24b.splitlines()[0])
+
+r24c = bot.admin.run(ADM16, "#发言 123456789", private=True)
+ok("查不到时说清楚", "没有" in r24c or "记录" in r24c, r24c.splitlines()[0])
+r24d = bot.admin.run(ADM16, "#发言", private=True)
+ok("不带参数给用法", "#发言 张三" in r24d, r24d.splitlines()[0])
+ok("非管理号一律静默",
+   bot.admin.run("12345678", "#发言 1592375385", private=True) is None)
+bot.store = _orig_store
+
 print("\n完成")

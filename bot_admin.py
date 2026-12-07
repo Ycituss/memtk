@@ -58,6 +58,8 @@ VERBS = {
     "表情包": "meme", "表情": "meme", "meme": "meme",
     # 查某张图的梗（站上的「大肥鱼说」+ 出处）
     "梗": "story", "什么梗": "story", "story": "story",
+    # 最近还在不在说话、哪天说了几句（和 #人物 的累计画像互补）
+    "发言": "speak", "说话": "speak", "活跃": "speak", "speak": "speak",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -216,6 +218,7 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #曾用名 张三    看这个人换过哪些昵称（认现在和以前的昵称，也认 QQ 号）
 #表情包        看表情包开没开、多大概率；#表情包 关 / 概率 0.3 可调
 #梗 1171       查某张表情包是什么梗（也认关键词：#梗 白饭）
+#发言 张三      看这个人最近 7 天每天说了几句、哪天断了；末尾加天数可改（#发言 张三 14）
 #设置 性格 乖巧   同上（性格档也能当普通配置项改，两处是同一个开关）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
 #设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
@@ -261,7 +264,7 @@ class Admin:
                  dry_run: bool = False, self_id: str = "", on_llm=None,
                  persona=None, profiles=None, expressions=None, on_learn=None,
                  resolver=None, nicks=None, meme_info=None, meme_story=None,
-                 meme_refresh=None):
+                 meme_refresh=None, speak_stats=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -295,6 +298,8 @@ class Admin:
         self.meme_story = meme_story
         # (notify_qq) -> str：从站上拉一次目录（后台线程，抓完私聊通知）。
         self.meme_refresh = meme_refresh
+        # (gid, qq, days) -> dict：最近 N 天的发言分布。查库只能在 Bot 那边做。
+        self.speak_stats = speak_stats
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -360,7 +365,7 @@ class Admin:
         # 私聊里没有「当前群」，查询类命令允许把群号写在最前面
         # （#人物 966348161 张三）。没写就回落到主群，见 _qgid。
         # 统一在这里处理，免得四个命令各写一遍、各漏一个。
-        if not gid and verb in ("who", "style", "portrait", "expression"):
+        if not gid and verb in ("who", "style", "portrait", "expression", "speak"):
             _g, args = self._split_gid_arg(args)
             if _g:
                 gid = _g
@@ -377,6 +382,8 @@ class Admin:
             return self._meme(args, qq)
         if verb == "story":
             return self._story(args)
+        if verb == "speak":
+            return self._speak(args, gid)
         if verb == "group":
             return self._group(args)
         if verb == "record":
@@ -1160,6 +1167,103 @@ class Admin:
                     "#表情包 全量 / 精选  换挑图用的池子（全量靠标题，精选逐张看过）\n"
                     "#表情包 更新      从站上拉一次新图（后台跑，抓完私聊告诉你）")
         return self._set([path, val], private=True)
+
+    # ── 最近发言 ─────────────────────────────────────────
+    def _speak(self, args: list[str], gid: str = "") -> str:
+        """#发言 <QQ/昵称> [天数] —— 最近每天说了几句、哪天断了。
+
+        和 #人物 的分工：#人物 是累计画像（一共说了多少、作息、口头禅），
+        答「这人是什么人」；这里是「最近还在不在」——换班、潜水、突然活跃
+        这类变化，累计数字看不出来。
+        """
+        if not args:
+            return ("#发言 张三        看这个人最近 7 天每天说了几句\n"
+                    "#发言 1592375385 14   按 QQ 号看最近 14 天")
+        key = ""
+        days = 7
+        for x in args:
+            if str(x).isdigit() and len(str(x)) <= 2:
+                days = max(1, min(60, int(x)))
+            elif not key:
+                key = str(x).strip()
+        if not key:
+            return "还要给个人：昵称或 QQ 号。"
+        if not self.speak_stats or not self.resolver:
+            return "这个版本接不上发言统计。"
+        hit = self.resolver(key) if not key.isdigit() else {"qq": key}
+        if not hit:
+            return f"没找到「{key}」。换 QQ 号试试，或者用他现在的昵称。"
+        qq = str(hit.get("qq") or "")
+        d = self.speak_stats(self._qgid(gid), qq, days) or {}
+        if not d.get("uid"):
+            return (f"没有 {qq} 的记录。让他先说句话，或者先跑一遍回填。\n"
+                    f"（{d.get('err') or '成员索引里查不到这个号'}）")
+
+        from datetime import datetime as _dt, timedelta as _td
+        dp = lambda ts: _dt.fromtimestamp(float(ts), TZ)
+
+        head = f"发言：{d.get('nick') or qq}（{qq}）｜最近 {days} 天"
+        if not d.get("total"):
+            return (head + "\n这几天一条都没有。\n"
+                    f"（这只是这个时间段内没有；累计数据用 #人物 看）")
+
+        avg = d["chars"] // max(1, d["total"])
+        lines = [head,
+                 f"共 {d['total']} 条 · 平均 {avg} 字 · 最长 {d['chars_max']} 字",
+                 f"最后一次：{dp(d['last_ts']):%Y-%m-%d %H:%M}"]
+
+        # 逐日：有说话的按日期列，没有的并成一段「哪几天没说话」
+        today = _dt.now(TZ).date()
+        have = {x[0]: x for x in d["daily"]}
+        def label(d):
+            if d == today:
+                return "今天"
+            if (today - d).days == 1:
+                return "昨天"
+            return d.strftime("%m-%d")
+
+        body = []
+        span = [today - _td(days=days - 1 - i) for i in range(days)]
+        for i in range(days):
+            day = span[i].strftime("%Y-%m-%d")
+            if day in have:
+                _day, n, last_ts = have[day]
+                body.append(f"{label(span[i])}  {n} 条（最晚 {dp(last_ts):%H:%M}）")
+        silent = [d.strftime("%Y-%m-%d") for d in span
+                  if d.strftime("%Y-%m-%d") not in have]
+        lines += body
+        if silent:
+            # 连续的合并成区间，别列成一长串日期
+            segs = []
+            start = prev = silent[0]
+            for x in silent[1:] + [""]:
+                if x and (_dt.strptime(x, "%Y-%m-%d")
+                          - _dt.strptime(prev, "%Y-%m-%d")).days == 1:
+                    prev = x
+                    continue
+                segs.append(label(_dt.strptime(start, "%Y-%m-%d").date())
+                            if start == prev
+                            else label(_dt.strptime(start, "%Y-%m-%d").date())
+                            + "~" + label(_dt.strptime(prev, "%Y-%m-%d").date()))
+                if x:
+                    start = prev = x
+            lines.append("没说话：" + "、".join(segs))
+
+        hrs = [(h, n) for h, n in enumerate(d["hours"]) if n]
+        if hrs:
+            hrs.sort(key=lambda x: -x[1])
+            lines.append("常在：" + "、".join(f"{h} 点" for h, _n in hrs[:5]))
+
+        bits = []
+        if d.get("at_bot"):
+            bits.append(f"喊过你 {d['at_bot']} 次")
+        if d.get("got"):
+            bits.append(f"你回过他 {d['got']} 次")
+        if d.get("feed"):
+            bits.append(f"喂过 {d['feed']} 碗饭")
+        if bits:
+            lines.append("累计往来：" + "，".join(bits) + "（累计，不限这几天）")
+        return "\n".join(lines)
 
     # ── 梗文案 ───────────────────────────────────────────
     def _story(self, args: list[str]) -> str:

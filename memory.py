@@ -168,6 +168,9 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_mem_norm_scope ON memories(norm, scope);
 CREATE INDEX IF NOT EXISTS ix_mem_scope ON memories(scope);
+-- 按「某个 scope、某段时间」翻消息（#发言、统计、清理）都要这个组合索引，
+-- 只有 scope 单列索引时，40 万条的老库每次都要把整个 scope 扫一遍。
+CREATE INDEX IF NOT EXISTS ix_mem_scope_time ON memories(scope, created_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
     body, tokenize="unicode61"
 );

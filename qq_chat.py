@@ -70,7 +70,7 @@ import memory as M
 from bot_admin import Admin
 from bot_config import Config, ConfigError, mask_key
 from qq_import import QQIndex
-from persona import Persona
+from persona import Persona, TZ
 from portrait import Portrait
 from expression import Expression, teach as expr_teach
 from qq_live import LiveWriter, ScopeError, guard_db, guard_scope
@@ -592,7 +592,8 @@ class Bot:
                            nicks=self.nick_history,
                            meme_info=self.meme_stats,
                            meme_story=self.meme_story,
-                           meme_refresh=self.update_meme_catalog)
+                           meme_refresh=self.update_meme_catalog,
+                           speak_stats=self.speak_stats)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -2721,6 +2722,94 @@ class Bot:
         return yes
 
     # ── 群名（用来让角色知道自己在哪）─────────────────────
+    def speak_stats(self, gid: str, qq: str, days: int = 7) -> dict:
+        """某个人最近 N 天的发言分布，给 #发言 用。
+
+        和 #人物 的分工：#人物 给的是「累计画像」（一共说了多少、作息、口头禅、
+        跟谁熟），答的是「这人是什么人」；这里答的是「最近还在不在、哪天说了几句」
+        ——换班、潜水、突然活跃这类变化，累计数字是看不出来的。
+
+        数据来自记忆库的原始消息（meta 里存了 uid、src），按本地日期分桶。
+        只统计真人发言，机器人自己的回复不算。
+        """
+        out = {"nick": "", "qq": str(qq), "uid": "", "days": int(days),
+               "total": 0, "chars": 0, "chars_max": 0, "daily": [],
+               "hours": [0] * 24, "at_bot": 0, "got": 0, "feed": 0,
+               "last_ts": 0.0, "err": ""}
+        if not self.idx:
+            out["err"] = "没接上成员索引"
+            return out
+        try:
+            who = self.idx.resolve(str(qq)) or {}
+        except Exception as e:
+            out["err"] = f"{type(e).__name__}: {e}"
+            return out
+        uid = str(who.get("uid") or "")
+        out["nick"] = str(who.get("nick_last") or "")
+        out["qq"] = str(who.get("qq") or qq)
+        out["uid"] = uid
+        if not uid:
+            return out
+
+        # 指向机器人自己的那几个数（喊过几次、回过几次、喂过几碗）在画像表里，
+        # 那里是累计值，够用。
+        pf = getattr(self, "profile", None)
+        if pf is not None and getattr(pf, "enabled", False):
+            try:
+                r = pf.conn.execute(
+                    "SELECT at_bot_n, got_n, feed_n FROM members_profile"
+                    " WHERE gid=? AND qq=?", (str(gid), out["qq"])).fetchone()
+                if r:
+                    out["at_bot"] = int(r["at_bot_n"] or 0)
+                    out["got"] = int(r["got_n"] or 0)
+                    out["feed"] = int(r["feed_n"] or 0)
+            except Exception:
+                pass
+
+        since = time.time() - int(days) * 86400
+        conn = getattr(self.store, "conn", None)
+        if conn is None:
+            out["err"] = "记忆库没打开"
+            return out
+        try:
+            # meta 是 JSON：{"uid": "U...", "ts": ..., "src": "human"}。
+            # 用 LIKE 而不是 json_extract：老版本 sqlite 不一定编进 JSON1，
+            # 而这里最多几千行，LIKE 足够。
+            cur = conn.execute(
+                "SELECT created_at, length(text) AS n FROM memories"
+                " WHERE scope=? AND created_at>=? AND meta LIKE ?"
+                " ORDER BY created_at",
+                (str(self.a.scope), since, f'%"uid": "{uid}"%'))
+            rows = cur.fetchall()
+        except Exception as e:
+            out["err"] = f"{type(e).__name__}: {e}"
+            return out
+
+        prefix = len(uid) + 2          # 正文是「uid: 内容」，字数要把这个前缀扣掉
+        by_day: dict[str, list] = {}
+        for r in rows:
+            try:
+                ts = float(r[0])
+                n = int(r[1] or 0)
+            except (TypeError, ValueError, IndexError):
+                continue
+            text_chars = max(0, n - prefix)
+            if text_chars <= 0:
+                continue                   # 纯图片/表情：parse 成正文字空，不算发言
+            out["total"] += 1
+            out["chars"] += text_chars
+            out["chars_max"] = max(out["chars_max"], text_chars)
+            out["last_ts"] = max(out["last_ts"], ts)
+            dt = datetime.fromtimestamp(ts, TZ)
+            day = dt.strftime("%Y-%m-%d")
+            slot = by_day.setdefault(day, [0, 0.0])
+            slot[0] += 1
+            slot[1] = max(slot[1], ts)
+            out["hours"][dt.hour] += 1
+        out["daily"] = sorted(
+            ((d, v[0], v[1]) for d, v in by_day.items()), key=lambda x: x[0])
+        return out
+
     def nick_history(self, qq: str) -> dict:
         """某个号的全部历史昵称（曾用名），最近用过的排在前面。
 
