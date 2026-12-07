@@ -553,6 +553,13 @@ class Bot:
         # 每个群最后发出去的是哪张（编号）。被追问「这什么梗」时要用到它，
         # 不落盘：重启后那张图的上下文已经断了，记着也没意义。
         self._meme_last_sent: dict[str, str] = {}
+        # 自己发的图消息 id → 编号。管理员引用那条回「屏蔽」时，唯一能定位
+        # 到「是哪张」的线索；QQ 的引用段里只有 message_id。
+        self._meme_of_mid: dict[str, str] = {}
+        # 被拉黑的编号（落盘，重启还在）。图片本身不删：万一是误判，
+        # 解除屏蔽就能立刻恢复，不用重新下载。
+        self._blocked: set[str] = set()
+        self._load_blocked()
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
         # 多付一次 embeddings 调用，后者决定要不要跑衰减清理。
         # 运行状态：给 /health 和看门狗用。这几项存在的唯一目的，是让
@@ -1568,9 +1575,72 @@ class Bot:
         if not mid:
             print(f"  [meme ✗] 没发出去（{resp}）：{stem}")
             return False
+        # 记下「这条消息是哪张图」，管理员引用它回「屏蔽」时才认得出。
+        self.my_mids[mid] = time.time()
+        self._meme_of_mid[mid] = stem
         print(f"  [meme] 发了 #{stem}（{MEME.NOTE_OF.get(stem, '')}）")
         self.t_reply = time.time()
         return True
+
+    def blocked_path(self) -> str:
+        return os.path.join(self.meme_dir(), "blocked.txt")
+
+    def _load_blocked(self) -> None:
+        try:
+            with open(self.blocked_path(), encoding="utf-8") as f:
+                for line in f:
+                    x = line.strip()
+                    if x:
+                        self._blocked.add(x)
+        except OSError:
+            pass
+
+    def _save_blocked(self) -> None:
+        try:
+            os.makedirs(self.meme_dir(), exist_ok=True)
+            tmp = self.blocked_path() + ".part"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(sorted(self._blocked)) + "\n")
+            os.replace(tmp, self.blocked_path())
+        except OSError as e:
+            print(f"  [meme] 黑名单写盘失败（本次仍生效）：{e}")
+
+    def block_meme(self, stem: str) -> bool:
+        if stem in self._blocked:
+            return False
+        self._blocked.add(stem)
+        self._save_blocked()
+        return True
+
+    def unblock_meme(self, stem: str) -> bool:
+        if stem not in self._blocked:
+            return False
+        self._blocked.discard(stem)
+        self._save_blocked()
+        return True
+
+    def _handle_block(self, word: str, gid: str, qq: str, nick: str,
+                      reply_id: str, mid: str) -> None:
+        """处理「屏蔽 / 解除屏蔽」。只回一句，不进记忆、不进上下文。"""
+        stem = self._meme_of_mid.get(reply_id or "")
+        if not stem:
+            self.reply(gid, "要引用我发的那条表情包，再说这两个字我才知道是哪张。",
+                       mid or None, quote=True)
+            return
+        title = MEME.title_of(stem) or MEME.NOTE_OF.get(stem, "")
+        if word == "屏蔽":
+            changed = self.block_meme(stem)
+            if changed:
+                print(f"  [meme] 拉黑 #{stem}（{nick or qq}）")
+                self.reply(gid, f"好，这张不发了（#{stem} {title}）" if title
+                           else f"好，这张不发了（#{stem}）", mid or None, quote=False)
+            else:
+                self.reply(gid, f"#{stem} 本来就在黑名单里。", mid or None, quote=False)
+        else:
+            changed = self.unblock_meme(stem)
+            print(f"  [meme] 解除 #{stem}（{nick or qq}）")
+            self.reply(gid, (f"#{stem} 放回来了。" if changed else f"#{stem} 本来就没被屏蔽。"),
+                       mid or None, quote=False)
 
     def meme_pool(self) -> dict:
         """当前用哪套池子：curated（逐张看过画面的 36 张）/ all（目录 1000 多张）。"""
@@ -1581,11 +1651,14 @@ class Bot:
     def pick_meme(self, scene: str) -> str:
         """按场景挑一张没在最近用过的编号。场景空了就退到任意一张。"""
         table = self.meme_pool()
-        pool = [x for x in table.get(scene, []) if x not in self._meme_recent]
+        bad = self._blocked
+        pool = [x for x in table.get(scene, [])
+                if x not in self._meme_recent and x not in bad]
         if not pool:
-            pool = [x for x in table.get("misc", []) if x not in self._meme_recent]
+            pool = [x for x in table.get("misc", [])
+                    if x not in self._meme_recent and x not in bad]
         if not pool:
-            all_stems = [x for v in table.values() for x in v]
+            all_stems = [x for v in table.values() for x in v if x not in bad]
             pool = [x for x in all_stems if x not in self._meme_recent] or all_stems
         if not pool:                       # 池子被历史占满（改小了池子才会发生）
             self._meme_recent.clear()
@@ -1795,6 +1868,7 @@ class Bot:
             "scenes": {k: len(v) for k, v in self.meme_pool().items()},
             "dir": d,
             "cached": cached,
+            "blocked": len(self._blocked),
             "sent": int(getattr(self, "meme_sent", 0)),
         }
 
@@ -2117,6 +2191,22 @@ class Bot:
         # 既不在应答群、也不在只听群：完全静默，连消息都不记（记了就是脏数据）。
         # 这也意味着管理命令只在生效群里有效——要管别的群请走私聊。
         if not self.cfg.watches(gid):
+            return
+
+        # ── 「屏蔽」：管理员引用机器人发的那张图回两个字 ──
+        #
+        # 拦截点必须在这里：再往下就是记库、进上下文、回精力、开窗口。
+        # 这是操作指令，不是聊天内容——写进记忆库以后，检索里会出现一堆
+        # 「屏蔽」，它自己也会学着用这个词回话。
+        # 非管理号发的一律完全忽略：不回、不记、不进上下文、不动精力。
+        _word = (text or "").strip()
+        if _word in ("屏蔽", "解除屏蔽"):
+            if not self.cfg.is_admin(qq):
+                print(f"  [meme] 忽略 {qq} 的「{_word}」（非管理号，静默）")
+                return
+            _sender = ev.get("sender") or {}
+            _nick = _sender.get("card") or _sender.get("nickname") or ""
+            self._handle_block(_word, gid, qq, _nick, reply_id, mid)
             return
 
         # ── 「@ 了我」的另外两个来源 ──

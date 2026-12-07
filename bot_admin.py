@@ -1103,6 +1103,9 @@ class Admin:
                 sc = "、".join(f"{k}{v}" for k, v in (i2.get("scenes") or {}).items())
                 lines.append(f"可用的图：{i2.get('total', 0)} 张（{sc}）")
                 lines.append(f"缓存：{i2.get('cached', 0)} 张在 {i2.get('dir', '')}")
+                if i2.get("blocked"):
+                    lines.append(f"已屏蔽 {i2['blocked']} 张（引用那张图回「屏蔽」可加，"
+                                 f"回「解除屏蔽」可撤回）")
                 lines.append(f"这次启动以来发过 {i2.get('sent', 0)} 张")
             lines.append("换档：#表情包 关 / #表情包 概率 0.3 / #表情包 冷却 90")
             return "\n".join(lines)

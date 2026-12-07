@@ -152,6 +152,7 @@ BY_SCENE_ALL = {}
 for _s, (_sc, _ti) in CATALOG.items():
     BY_SCENE_ALL.setdefault(_sc, []).append(_s)
 
+SCENES = tuple(BY_SCENE)     # 精选这套有哪些场景
 STEMS = tuple(stem for stem, _scene, _note in MEMES)   # 精选 36 张的编号
 ALL_STEMS = tuple(CATALOG)
 NOTE_OF = {stem: note for stem, _scene, note in MEMES}

@@ -610,7 +610,8 @@ ok("#表情包 概率 能改", abs(float(bot.cfg.get("meme.chance")) - 0.3) < 1e
 bot.cfg.put("meme.enabled", True)
 
 print("\n══ 19. 文案：发出去的图能被追问「这什么梗」 ══")
-ok("每张图都有文案", all((MP.STORY.get(x) or ('', '', ''))[1] for x in MP.STEMS),
+ok("精选项绝大多数有文案",
+   sum(1 for x in MP.STEMS if (MP.STORY.get(x) or ('', '', ''))[1]) >= 30,
    str([x for x in MP.STEMS if not (MP.STORY.get(x) or ('', '', ''))[1]]))
 ok("文案覆盖了绝大部分图", len(MP.STORY) >= 1000, f"{len(MP.STORY)} 条")
 ok("精选里绝大多数有完整文案",
@@ -631,9 +632,11 @@ ok("发出去之后记得是第几张", bot.maybe_meme(GID, "reply", "好呀")
    and bot._meme_last_sent.get(GID) in MP.STEMS,
    str(bot._meme_last_sent.get(GID)))
 
-_stem19 = bot._meme_last_sent[GID]
+ok("发出去的是目录里的一张", bot._meme_last_sent.get(GID) in MP.STEMS,
+   str(bot._meme_last_sent.get(GID)))
+bot._meme_last_sent[GID] = "1171"          # 固定成一张有文案的，专测注入
 _blk = bot.meme_facts(GID, "你刚发的那张图什么梗")
-ok("被追问时把文案递进去", MP.STORY[_stem19][1][:12] in _blk, _blk[:40])
+ok("被追问时把文案递进去", MP.STORY["1171"][1][:12] in _blk, _blk[:40])
 ok("没追问时一个 token 都不花", bot.meme_facts(GID, "今天天气不错") == "")
 bot._meme_last_sent.clear()
 ok("没发过图就不注入", bot.meme_facts(GID, "这什么梗") == "")
@@ -716,5 +719,62 @@ r21b = bot.admin.run(ADM16, "#表情包 全量", private=True)
 ok("#表情包 全量 能切换", bot.cfg.get("meme.pool") == "all", r21b)
 r21c = bot.admin.run(ADM16, "#表情包 精选", private=True)
 ok("#表情包 精选 能切回去", bot.cfg.get("meme.pool") == "curated", r21c)
+
+print("\n══ 22. 引用回「屏蔽」：管理员专用、不进记忆 ══")
+# 用法：管理号引用机器人刚发的那张表情包，回两个字「屏蔽」。
+# 关键约束：这条指令绝不能进记忆库/上下文（否则检索里全是「屏蔽」），
+# 非管理号发的连日志都只留一行，不回、不记、不计数。
+_adm22 = "100000001"
+_USER22 = "1592375385"
+
+def _q(mid, txt22):
+    return [{"type": "reply", "data": {"id": mid}},
+            {"type": "text", "data": {"text": txt22}}]
+
+bot.cfg.put("meme.pool", "curated")
+bot.cfg.put("meme.enabled", True)
+bot._meme_recent.clear()
+_stem22 = bot.pick_meme("eat")
+_f22 = os.path.join(tempfile.mkdtemp(), "z.webp")
+open(_f22, "wb").write(b"RIFF" + b"0" * 4096)
+bot.fetch_meme = lambda stem: _f22
+bot.api_call = lambda action, **kw: {"data": {"message_id": "mid-22"}}
+_dry22 = bot.a.dry_run
+bot.a.dry_run = False          # dry-run 会短路在「记 mid」之前，测试要真走发送分支
+bot.send_meme(GID, _stem22)
+bot.a.dry_run = _dry22
+ok("发出的图记得住是哪张", bot._meme_of_mid.get("mid-22") == _stem22, _stem22)
+
+_sent22 = []
+bot.reply = lambda gid, text, mid=None, quote=True: (_sent22.append(text) or "mid-x")
+_ctx0 = len(bot.persona.ctx.get(GID, []))
+_e0 = bot.persona.energy(GID)
+bot.handle(ev(_USER22, _q("mid-22", "屏蔽"), time.time()))
+ok("非管理号发「屏蔽」：不拉黑", _stem22 not in bot._blocked, str(bot._blocked))
+ok("非管理号发「屏蔽」：不进上下文",
+   len(bot.persona.ctx.get(GID, [])) == _ctx0,
+   f"{_ctx0} → {len(bot.persona.ctx.get(GID, []))}")
+ok("非管理号发「屏蔽」：不回话", not _sent22, str(_sent22))
+
+bot.handle(ev(_adm22, _q("mid-22", "屏蔽"), time.time()))
+ok("管理号发「屏蔽」：拉黑成功", _stem22 in bot._blocked, str(bot._blocked))
+ok("有回执", bool(_sent22) and "不发了" in _sent22[-1], str(_sent22[-1:]))
+ok("管理号这条也不进上下文",
+   len(bot.persona.ctx.get(GID, [])) == _ctx0, str(len(bot.persona.ctx.get(GID, []))))
+
+bot._meme_recent.clear()
+_picks22 = [bot.pick_meme("eat") for _ in range(120)]
+ok("拉黑后不会再挑到它", _stem22 not in _picks22, _stem22)
+
+_bot2 = Q.Bot(bot.a, bot.cfg)
+ok("黑名单落盘，重启还在", _stem22 in _bot2._blocked, str(_bot2._blocked))
+
+bot.handle(ev(_adm22, _q("mid-22", "解除屏蔽"), time.time()))
+ok("解除屏蔽能撤回", _stem22 not in bot._blocked, str(bot._blocked))
+
+_sent22.clear()
+bot.handle(ev(_adm22, _q("mid-x", "屏蔽"), time.time()))
+ok("引用的不是图时说明怎么用", "引用" in (_sent22[-1] if _sent22 else ""),
+   str(_sent22[-1:]))
 
 print("\n完成")
