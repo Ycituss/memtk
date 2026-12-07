@@ -826,7 +826,7 @@ print("\n══ 24. #发言：最近每天说了几句、哪天断了 ══")
 # #发言 答「最近还在不在」——换班、潜水、突然活跃，累计数字看不出来。
 import json
 import sqlite3 as _sq3
-from datetime import datetime as _dt24, timedelta as _td24
+from datetime import datetime as _dt24, timedelta as _td24, timezone
 from persona import TZ as _TZ24
 
 _uid24 = bot.idx.uid_for("1592375385", "月月", time.time())
@@ -884,16 +884,26 @@ bot.store = _orig_store
 print("\n══ 25. 今日菜价：RSS 汇总 + 自绘卡片 + 星空码 ══")
 import rssprice as RP
 
-FIX = """<rss><channel>
-<item><title>辣椒菜价提醒</title><description>你订阅的辣椒菜价大于20，当前出现24。
-发布者：匿名用户，星空码：U9QQFVGP</description><pubDate>Mon, 07 Dec 2026 16:14:02 GMT</pubDate></item>
-<item><title>辣椒菜价提醒</title><description>你订阅的辣椒菜价等于24，当前出现24。
-发布者：匿名用户，星空码：U9QQFVGP</description><pubDate>Mon, 07 Dec 2026 16:12:11 GMT</pubDate></item>
-<item><title>小麦菜价提醒</title><description>你订阅的小麦菜价大于20，当前出现31。
-发布者：匿名用户，星空码：GUHKGJBJ</description><pubDate>Mon, 07 Dec 2026 16:13:31 GMT</pubDate></item>
-<item><title>水稻菜价提醒</title><description>你订阅的水稻菜价小于20，当前出现12。
-发布者：匿名用户，星空码：ABCD1234</description><pubDate>Mon, 07 Dec 2026 16:10:00 GMT</pubDate></item>
-</channel></rss>"""
+def _mk_item(crop, price, code, at):
+    """造一条 item。pubDate 用 GMT（跟真实 feed 一致），at 是 epoch 秒。"""
+    # 仿真实站点：字段尾巴写 GMT，内容是北京时间（实测事故的来源）
+    pub = _dt24.fromtimestamp(float(at), _TZ24).strftime(
+        "%a, %d %b %Y %H:%M:%S GMT")
+    rule = "大于" if price > 20 else "小于"
+    return (f"<item><title>{crop}菜价提醒</title>"
+            f"<description>你订阅的{crop}菜价{rule}20，当前出现{price}。"
+            f"发布者：匿名用户，星空码：{code}</description>"
+            f"<pubDate>{pub}</pubDate></item>")
+
+
+_N25 = time.time()
+_T25 = [_N25 - 300, _N25 - 180, _N25 - 120, _N25 - 90]
+FIX = ("<rss><channel>"
+       + _mk_item("辣椒", 24, "U9QQFVGP", _T25[1])
+       + _mk_item("辣椒", 24, "U9QQFVGP", _T25[0])
+       + _mk_item("小麦", 31, "GUHKGJBJ", _T25[2])
+       + _mk_item("水稻", 12, "ABCD1234", _T25[3])
+       + "</channel></rss>")
 _crops = RP.parse(FIX)
 ok("每种作物只留一条", len(_crops) == 3, str([c["crop"] for c in _crops]))
 ok("每种取最高价", {c["crop"]: c["price"] for c in _crops}
@@ -907,6 +917,41 @@ ok("优先级：最高价那条的阈值",
 ok("每条都带星空码",
    all(c.get("code") for c in _crops), str([c.get("code") for c in _crops]))
 ok("同一作物多次提醒不重复占行", len({c["crop"] for c in _crops}) == len(_crops))
+
+# 档次：每日 12:00 / 20:00 清零，跨零点仍算 20:00 那一档
+_d25 = _dt24(2026, 12, 7, tzinfo=_TZ24)
+def _slot(h, mi):
+    return RP.slot_start(_d25.replace(hour=h, minute=mi).timestamp())[1]
+ok("11:59 属于前一天 20:00 档", _slot(11, 59) == "20:00 后", _slot(11, 59))
+ok("12:00 切到 12:00 档", _slot(12, 0) == "12:00 后", _slot(12, 0))
+ok("19:59 还在 12:00 档", _slot(19, 59) == "12:00 后", _slot(19, 59))
+ok("20:00 切到 20:00 档", _slot(20, 0) == "20:00 后", _slot(20, 0))
+ok("00:30 仍算昨晚 20:00 档", _slot(0, 30) == "20:00 后", _slot(0, 30))
+
+# 20:01 时，19:5x 的条目必须被档位筛掉——这正是「还在上个区间」的成因
+_psince, _pslot = RP.slot_start(_N25)
+# 造一条「上一档」的：比本轮起点还早 10 分钟（用 N25-3600 不行，
+# 一小时前可能还在同一档里，那反而证明不了筛选有效）
+_stale = "<rss><channel>" + _mk_item("辣椒", 24, "OLDOLDOL", _psince - 600) + "</channel></rss>"
+ok("上一档的条目被筛掉", RP.parse(_stale, since=_psince) == [],
+   str(RP.parse(_stale, since=_psince)))
+_pending_txt = RP.to_text([], slot=_pslot, pending=True)
+ok("没有本轮数据时说「更新中」而不是「暂无菜价」",
+   "更新中" in _pending_txt, _pending_txt.replace("\n", " | "))
+# 站点把北京时间写成 GMT：按本地解析才对，不能整体偏 8 小时
+_lt = _dt24(2026, 12, 7, 16, 14, tzinfo=_TZ24)
+_gs = _lt.strftime("%a, %d %b %Y %H:%M:%S GMT")
+ok("标着 GMT 的北京时间按本地解析",
+   abs(RP._pub(_gs, now=_lt.timestamp() + 60) - _lt.timestamp()) < 2,
+   f"{RP._pub(_gs, now=_lt.timestamp() + 60) - _lt.timestamp():+.0f}s")
+# 真的按 UTC 写的站：解析出来会在未来，自动当成 UTC 重算
+_utc_s = (_lt.astimezone(timezone.utc)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+ok("真 UTC 的写法也不会出现未来时间",
+   RP._pub(_utc_s, now=_lt.timestamp() + 60) <= _lt.timestamp() + 60,
+   f"{RP._pub(_utc_s, now=_lt.timestamp() + 60) - _lt.timestamp():+.0f}s")
+
+_png_pending = RP.render([], slot=_pslot, pending=True)
+ok("更新中的卡片也是合法 PNG", _png_pending[:8] == b"\x89PNG\r\n\x1a\n")
 
 _txt25 = RP.to_text(_crops)
 ok("文字版带星空码（方便复制）", "星空码" in _txt25 and "GUHKGJBJ" in _txt25, _txt25[:40])
@@ -927,7 +972,7 @@ ok("字模认得出常用字", __import__("imgcard").has_glyphs("今日菜价 �
 # 触发：群里 @ 才答；私聊只认管理号；这条指令不进记忆
 bot.cfg.put("veg.cache_min", 0)
 bot.cfg.put("meme.enabled", False)
-bot.fetch_veg = lambda force=False: (_crops, "")
+bot.fetch_veg_raw = lambda force=False: (FIX, "")
 _got25 = []
 bot.api_call = lambda action, **kw: (_got25.append((action, kw))
                                      or {"data": {"message_id": "m25"}})
@@ -980,5 +1025,15 @@ ok("私聊管理号能查", bool(_got25) and _got25[0][0] == "send_private_msg",
    str([x[0] for x in _got25]))
 ok("私聊也发图+文",
    [x["type"] for x in _got25[0][1]["message"]] == ["image", "text"])
+
+# 本轮还没出价：把「这一档」推到未来，任何条目都不该算进来
+_orig_slot = RP.slot_start
+RP.slot_start = lambda now=None: (time.time() + 3600, "20:00 后")
+_got25.clear()
+bot.handle(_ev25(_U25, "今日菜价", at=True))
+RP.slot_start = _orig_slot
+ok("本轮没新价时说「更新中」",
+   bool(_got25) and "更新中" in _got25[0][1]["message"][-1]["data"]["text"],
+   _got25[0][1]["message"][-1]["data"]["text"][:30] if _got25 else "no send")
 
 print("\n完成")

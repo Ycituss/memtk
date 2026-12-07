@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import html
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import imgcard as C
@@ -38,19 +39,52 @@ def _txt(m, s: str) -> str:
     return html.unescape(m.group(1)).strip() if m else ""
 
 
-def _pub(s: str) -> float:
-    """RFC822 时间 → epoch。解析不了就记 0（排序靠后，不丢数据）。"""
+def _pub(s: str, now: float | None = None) -> float:
+    """RFC822 时间 → epoch。
+
+    这个站有个坑：pubDate 尾巴写着 GMT，**内容却是北京时间**。按 UTC 解析，
+    每条都会往后偏 8 小时（实测 16:14 的一条会变成次日 00:14，于是「档」全错，
+    卡片上还会出现比现在更晚的时间）。
+
+    所以按本地时区解析，再用「不许出现在未来」做一道校验：真按 UTC 写的站，
+    解析出来会比现在晚 8 小时，超过 5 分钟就当 UTC 重算一次。两种写法都能对。
+    """
     s = (s or "").strip()
+    now = time.time() if now is None else now
     for fmt in ("%a, %d %b %Y %H:%M:%S %Z", "%a, %d %b %Y %H:%M:%S %z"):
         try:
             dt = datetime.strptime(s, fmt)
-            return dt.replace(tzinfo=timezone.utc).timestamp()
         except ValueError:
             continue
+        local = dt.replace(tzinfo=TZ).timestamp()
+        if local > now + 300:                  # 未来时间：说明它真是 UTC
+            return dt.replace(tzinfo=timezone.utc).timestamp()
+        return local
     return 0.0
 
 
-def parse(xml_text: str) -> list[dict]:
+def slot_start(now: float | None = None) -> tuple[float, str]:
+    """当前这一档的起点，以及它的叫法。
+
+    菜价每日 12:00 / 20:00 清零，所以「这一档」的定义是：
+        12:00 ≤ 现在 < 20:00  → 今天 12:00 之后
+        20:00 ≤ 现在          → 今天 20:00 之后
+        00:00 ≤ 现在 < 12:00  → 昨天 20:00 之后（跨零点还是同一档）
+    返回 (起点 epoch, "12:00 后" / "20:00 后")。
+    """
+    now = time.time() if now is None else now
+    dt = datetime.fromtimestamp(now, TZ)
+    if dt.hour >= 20:
+        start, label = dt.replace(hour=20, minute=0, second=0, microsecond=0), "20:00 后"
+    elif dt.hour >= 12:
+        start, label = dt.replace(hour=12, minute=0, second=0, microsecond=0), "12:00 后"
+    else:
+        y = dt - timedelta(days=1)
+        start, label = y.replace(hour=20, minute=0, second=0, microsecond=0), "20:00 后"
+    return start.timestamp(), label
+
+
+def parse(xml_text: str, since: float | None = None) -> list[dict]:
     """RSS 原文 → 每种作物一条（取最高价），按价格降序。
 
     返回项：{crop, price, rule, at, publisher, code, hits}
@@ -60,6 +94,12 @@ def parse(xml_text: str) -> list[dict]:
         title = _txt(FIELD_RE["title"].search(raw), raw)
         desc = _txt(FIELD_RE["desc"].search(raw), raw)
         pub = _pub(_txt(FIELD_RE["pub"].search(raw), raw))
+        # since 是「这一档的起点」：20:01 的时候，上一条 19:5x 的提醒属于上一档，
+        # 不能拿来当这一档的价——那正是「20:01 还在显示上个区间」的成因。
+        if since is not None and pub and pub < since:
+            continue
+        if since is not None and not pub:
+            continue                      # 没有时间就判不了档，宁可不收
         m = CROP_RE.match(title)
         crop = (m.group(1) if m else title.replace("菜价提醒", "")).strip()
         if not crop:
@@ -118,16 +158,20 @@ def codes_line(crops: list[dict]) -> str:
     return "星空码：" + "  ".join(f"{n}={code}" for n, code in pairs)
 
 
-def to_text(crops: list[dict], now: float | None = None) -> str:
+def to_text(crops: list[dict], now: float | None = None,
+            slot: str = "", pending: bool = False) -> str:
     """纯文字版（画不出图时用，也是发图时的兜底）。
 
     故意不写「更新 HH:MM」：RSS 里的 pubDate 是提醒生成时刻，跟菜价的刷新点
     对不上（菜价每日 12:00 / 20:00 清零，提醒却可能在两次刷新之间任意时刻
     生成）。写一个错的时间比不写更误导，所以只写口径。
     """
-    if not crops:
-        return "今日菜价：订阅里这段时间没有任何价格提醒。"
-    lines = ["今日菜价"]
+    head = "今日菜价" + (f"（{slot}这一档）" if slot else "")
+    if pending or not crops:
+        # 「更新中」不是「没有菜价」：20:01 刚清零、新价还没出来时，说「暂无」
+        # 会让人以为今天没行情，说「更新中」才是真实状态。
+        return head + "\n更新中，本轮暂无推荐"
+    lines = [head]
     for c in crops:
         # 阈值（大于 20 / 等于 24）不进正文：用户明确说它是无效信息。
         # 数据里仍然留着，只是不展示——排查「为什么提醒我」时还查得到。
@@ -138,12 +182,13 @@ def to_text(crops: list[dict], now: float | None = None) -> str:
     return "\n".join(lines)
 
 
-def render(crops: list[dict], now: float | None = None) -> bytes:
+def render(crops: list[dict], now: float | None = None,
+           slot: str = "", pending: bool = False) -> bytes:
     """画一张价目卡，返回 PNG 字节。字模缺字时调用方应改用 to_text。"""
     W = 760
     PAD = 32
     ROW = 56
-    header_h = 96
+    header_h = 132
     rows_h = max(1, len(crops)) * ROW
     footer_h = 72
     H = header_h + rows_h + footer_h
@@ -152,11 +197,15 @@ def render(crops: list[dict], now: float | None = None) -> bytes:
     # 顶部：只放标题。原来右上角写「更新 MM-DD HH:MM」，用的是 RSS 的
     # pubDate——那是提醒生成的时刻，与菜价刷新点（每日 12:00 / 20:00 清零）
     # 对不上，写出来是错的，索性不写。
-    c.text(PAD, 62, "今日菜价", (28, 28, 31), bold=True)
-    c.fill(PAD, 78, W - PAD * 2, 2, (226, 224, 218))
+    c.text(PAD, 58, "今日菜价", (28, 28, 31), bold=True)
+    if slot:
+        sub = f"本图对应 {slot}这一档"
+        c.text(PAD, 100, sub, (140, 138, 132))
+    c.fill(PAD, 116, W - PAD * 2, 2, (226, 224, 218))
 
-    if not crops:
-        c.text(PAD, header_h + 40, "这段时间没有任何价格提醒", (110, 108, 104))
+    if pending or not crops:
+        note = "更新中 · 本轮暂无推荐"
+        c.text(PAD, header_h + 44, note, (120, 118, 112))
     else:
         y = header_h
         for i, item in enumerate(crops):
@@ -179,6 +228,7 @@ def render(crops: list[dict], now: float | None = None) -> bytes:
     # 穿过，跟页脚文字挤在一起），文字再往下 44px。
     y_end = header_h + rows_h
     c.fill(PAD, y_end + 8, W - PAD * 2, 1, (226, 224, 218))
-    foot = f"共 {len(crops)} 种 · 每种取最高价 · 每日 12:00 / 20:00 清零"
+    foot = ("本轮暂无数据 · 每日 12:00 / 20:00 清零" if (pending or not crops)
+            else f"共 {len(crops)} 种 · 每种取最高价 · 每日 12:00 / 20:00 清零")
     c.text(PAD, y_end + 52, foot, (150, 148, 143))
     return c.png()

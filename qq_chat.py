@@ -566,7 +566,7 @@ class Bot:
         self._meme_refreshing = False
         # 今日菜价：拉回来的作物表与时间。RSS 是「越线提醒」流水，变化不快，
         # 10 分钟缓存足够，也免得群里连点几次就把站上打一顿。
-        self._veg_cache: list | None = None
+        self._veg_raw: str = ""
         self._veg_at = 0.0
         self._veg_err = ""
         self._meme_extra_n = 0
@@ -1524,35 +1524,36 @@ class Bot:
     # ── 今日菜价 ─────────────────────────────────────────
     VEG_WORD = re.compile(r"^今日菜价[。！!？?~\s]*$")
 
-    def fetch_veg(self, force: bool = False) -> tuple[list, str]:
-        """拉订阅 RSS → 每种作物的最高价。返回 (作物表, 错误说明)。
+    def fetch_veg_raw(self, force: bool = False) -> tuple[str, str]:
+        """拉订阅 RSS 的原文。返回 (xml, 错误说明)。
 
-        缓存按 veg.cache_min 分钟。抓失败不抛：调用方要么用旧缓存，要么把
-        「抓不到」直接说给用户，不能一声不吭。
+        缓存的是**原文**不是解析结果：档次（12:00 后 / 20:00 后）要按当前时间
+        算，同一份 XML 在不同档里该收哪些条目是不一样的。缓存解析结果会出现
+        「跨过 20:00 之后还用着 19:5x 那份价」——正是要修的问题。
+
+        抓失败不抛：调用方要么用上次的原文，要么把「抓不到」说给用户。
         """
         now = time.time()
         ttl = float(self.cfg.get("veg.cache_min", 10) or 0) * 60
-        if not force and self._veg_cache and now - self._veg_at < ttl:
-            return self._veg_cache, ""
+        if not force and self._veg_raw and now - self._veg_at < ttl:
+            return self._veg_raw, ""
         url = str(self.cfg.get("veg.url") or "").strip()
         if not url:
-            return [], "没配订阅地址（veg.url）"
+            return "", "没配订阅地址（veg.url）"
         try:
             req = urllib.request.Request(url, headers={
                 "User-Agent": "memtk/1.0", "Accept-Language": "zh-CN"})
             with urllib.request.urlopen(req, timeout=15) as r:
                 raw = r.read().decode("utf-8", "replace")
-            crops = rssprice.parse(raw)
-            self._veg_cache, self._veg_at, self._veg_err = crops, now, ""
-            print(f"  [veg] 拉到 {len(crops)} 种作物："
-                  + "、".join(f"{c['crop']}{c['price']:g}" for c in crops[:5]))
-            return crops, ""
+            self._veg_raw, self._veg_at, self._veg_err = raw, now, ""
+            print(f"  [veg] 抓到订阅原文 {len(raw)} 字节")
+            return raw, ""
         except Exception as e:
             msg = f"{type(e).__name__}: {e}"
             print(f"  [veg] 抓订阅失败：{msg}")
             self._veg_err = msg
             # 抓失败还能用上次的：价格是慢变量，旧数据比「查询失败」有用
-            return (self._veg_cache or []), msg
+            return self._veg_raw, msg
 
     def send_segments(self, where: str, segs: list, private: bool = False) -> bool:
         """发一条多段消息（图 + 文）。where 在群聊里是群号，私聊里是 QQ 号。"""
@@ -1578,8 +1579,8 @@ class Bot:
         为什么图之外还要发一段字：星空码是要拿去用的（复制、粘贴），而图片里的
         字选不中。两段放同一条消息里，看着是一件事，又不影响复制。
         """
-        crops, err = self.fetch_veg()
-        if not crops:
+        raw, err = self.fetch_veg_raw()
+        if not raw:
             tip = "今日菜价这会儿拉不到"
             if err and ("Timeout" in err or "timed out" in err.lower()):
                 tip += "（订阅站超时）"
@@ -1588,10 +1589,17 @@ class Bot:
             segs = [{"type": "text", "data": {"text": tip + "。过会儿再试试？"}}]
             return self.send_segments(where, segs, private)
 
-        text = rssprice.to_text(crops)
+        # 档次按「现在」算，再拿它去筛条目：20:01 时上一档的价不该出现。
+        since, slot = rssprice.slot_start()
+        crops = rssprice.parse(raw, since=since)
+        pending = not crops        # 这一档还没有任何提醒 → 更新中
+        if pending:
+            print(f"  [veg] {slot} 这一档还没有新提醒，回「更新中」")
+
+        text = rssprice.to_text(crops, slot=slot, pending=pending)
         segs: list = []
         try:
-            png = rssprice.render(crops)
+            png = rssprice.render(crops, slot=slot, pending=pending)
             segs.append({"type": "image",
                          "data": {"file": "base64://" + base64.b64encode(png).decode()}})
         except Exception as e:
