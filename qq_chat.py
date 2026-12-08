@@ -66,9 +66,10 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import meme_pack as MEME
+import customcmd
 import rssprice
 import memory as M
-from bot_admin import Admin
+from bot_admin import Admin, VERBS
 from bot_config import Config, ConfigError, mask_key
 from qq_import import QQIndex
 from persona import Persona, TZ
@@ -569,6 +570,11 @@ class Bot:
         self._veg_raw: str = ""
         self._veg_at = 0.0
         self._veg_err = ""
+        # 自定义图：词 → 图片文件。索引在 /data/custom/index.json 里，
+        # 管理号加删之后立刻写盘，重启还在。加载失败不拦启动（当空的用）。
+        self.custom = None
+        self._custom_at: dict[str, float] = {}      # (群,词) → 上次发图时刻
+        self._load_custom()
         self._meme_extra_n = 0
         self.reload_meme_catalog()
         # 库里有没有向量、上次整理记忆是什么时候。前者决定要不要为每句话
@@ -599,7 +605,12 @@ class Bot:
                            meme_info=self.meme_stats,
                            meme_story=self.meme_story,
                            meme_refresh=self.update_meme_catalog,
-                           speak_stats=self.speak_stats)
+                           speak_stats=self.speak_stats,
+                           custom_info=self.custom_stats,
+                           custom_add=self.custom_add,
+                           custom_del=self.custom_del,
+                           custom_keys=self.custom_keys,
+                           msg_image=self.fetch_msg_image)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -1608,6 +1619,227 @@ class Bot:
         segs.append({"type": "text", "data": {"text": text}})
         return self.send_segments(where, segs, private)
 
+    # ── 自定义图 ─────────────────────────────────────────
+    # 管理员往「#图 加 关键词」塞一张图，之后群里有人说到这个词就发这张。
+    # 和表情包不是一回事：表情包是机器人自己挑着发（按情绪、按概率），
+    # 这个是「人说这个词，就必须发这张」，纯映射，没有随机。
+    def data_subdir(self, cfg_key: str, suffix: str) -> str:
+        """挂在数据卷下的一个子目录。
+
+        两条必须遵守的：① 不能写进代码目录（update.sh 的 rsync --delete 会
+        当垃圾清掉）；② 内存库/相对路径时没有「数据卷」可言，退回临时目录，
+        否则 dirname 会落到当前目录，又写进代码目录。
+        """
+        d = str(self.cfg.get(cfg_key) or "").strip()
+        if d:
+            return d
+        db = str(self.a.db or "")
+        if not db or db == ":memory:" or not os.path.dirname(os.path.abspath(db)):
+            return os.path.join(tempfile.gettempdir(), f"memtk-{suffix}")
+        return os.path.join(os.path.dirname(os.path.abspath(db)), suffix)
+
+    def custom_dir(self) -> str:
+        return self.data_subdir("custom.dir", "custom")
+
+    def _load_custom(self) -> None:
+        """建 Store 并加载索引。失败只降级（当成空的），不拦启动：
+        一张图读不出来，不该让整个机器人起不来。
+        """
+        try:
+            self.custom = customcmd.Store(self.custom_dir())
+            n = len(self.custom.keys())
+            if n:
+                print(f"  [custom] 载入 {n} 个自定义词（{self.custom.root}）")
+        except Exception as e:
+            print(f"  [custom] 载入失败，当空的用：{type(e).__name__}: {e}")
+            self.custom = None
+
+    def custom_stats(self) -> dict:
+        """#图 用：开没开、几个词、目录在哪。"""
+        keys = []
+        root = ""
+        if self.custom:
+            keys = self.custom.keys()
+            root = self.custom.root
+        return {
+            "enabled": bool(self.cfg.get("custom.enabled", True)),
+            "count": len(keys),
+            "keys": keys,
+            "dir": root,
+            "cooldown_s": int(self.cfg.get("custom.cooldown_s", 30) or 0),
+        }
+
+    def custom_keys(self) -> list[str]:
+        return self.custom.keys() if self.custom else []
+
+    def custom_add(self, key: str, data: bytes, by: str = "") -> tuple[bool, str]:
+        if not self.custom:
+            return False, "自定义图没开起来（看日志里的 [custom] 行）"
+        # 管理动词也算撞车：词要是叫「状态」，群里 @ 我它会被命令识别先吃掉
+        # （handle 里 match() 命中就直接 return），这个词等于永远不触发，
+        # 而管理员会以为是图没存好。
+        ok, msg = self.custom.add(key, data, by, reserved=set(VERBS))
+        if ok:
+            print(f"  [custom] 「{key}」→ {self.custom.get(key)}")
+        return ok, msg
+
+    def custom_del(self, key: str) -> tuple[bool, str]:
+        if not self.custom:
+            return False, "自定义图没开起来"
+        return self.custom.delete(key)
+
+    def fetch_msg_image(self, mid: str) -> bytes:
+        """按 message_id 取那条消息里的第一张图，返回原始字节。
+
+        为什么要绕这一圈：#图 加的用法是「引用一张图，回 #图 加 关键词」，
+        而事件里 image 段的 url 带 rkey，几小时就 403，存下来必过期。
+        只有 get_msg 能拿回真正的图片文件。
+
+        自己不带图、但引用了别人那条时，往里追一层：管理员引用图再发命令，
+        图在引用那条上，命令这条本身一个 image 段都没有。
+
+        返回空字节 = 没拿到，调用方要给出能照着做的提示。
+        """
+        return self._image_of(mid, depth=2)
+
+    def _image_of(self, mid: str, depth: int = 2) -> bytes:
+        if not mid or depth <= 0:
+            return b""
+        resp = self.api_call("get_msg", message_id=str(mid))
+        if isinstance(resp, dict) and resp.get("retcode") not in (None, 0, 1):
+            print(f"  [custom] get_msg 失败：{resp}")
+        msg = (resp or {}).get("data") or {}
+        segs = msg.get("message") if isinstance(resp, dict) else None
+        if isinstance(segs, str):          # Array 格式关掉时会回 CQ 码字符串
+            m = re.search(r"\[CQ:image,[^\]]*url=([^,\]]+)", segs)
+            if m:
+                return self._download_image(m.group(1))
+            r = re.search(r"\[CQ:reply,id=([^,\]]+)", segs)
+            return self._image_of(r.group(1), depth - 1) if r else b""
+        reply_mid = ""
+        for seg in segs or []:
+            if not isinstance(seg, dict):
+                continue
+            t = seg.get("type")
+            d = seg.get("data") or {}
+            if t == "image":
+                # file 字段在部分版本里是本地路径或 base64，都不如 url 稳
+                url = str(d.get("url") or d.get("file") or "")
+                if url:
+                    return self._download_image(url)
+            elif t == "reply":
+                reply_mid = str(d.get("id") or "")
+        return self._image_of(reply_mid, depth - 1) if reply_mid else b""
+
+    def _download_image(self, url: str) -> bytes:
+        """下一张图。QQ 图床的 URL 有时要带 Referer 才给，不带就 403。"""
+        if not url:
+            return b""
+        if url.startswith("base64://"):
+            try:
+                return base64.b64decode(url[9:])
+            except Exception:
+                return b""
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (memtk)",
+                "Referer": "https://qq.com/"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.read()
+        except Exception as e:
+            print(f"  [custom] 下图失败：{type(e).__name__}: {e}")
+            return b""
+
+    def match_custom(self, text: str) -> str:
+        """这句话里有没有自定义词，返回命中的那个词；没有则空串。
+
+        用「包含」而不是「整句相等」：群里没人会只发两个字，
+        「来张狗图」里那个「狗图」才是想要的。
+        取最长命中：词表里同时有「狗」和「狗图」时，后者更具体，
+        先认长的才不会把「狗图」当成「狗」（正则交替是左边优先，
+        不按长度排序就会出现这种「短词吃掉长词」）。
+        """
+        if not self.custom or not text:
+            return ""
+        keys = sorted(self.custom.keys(), key=len, reverse=True)
+        return next((k for k in keys if k and k in text), "")
+
+    def send_custom(self, where: str, key: str, private: bool = False,
+                    msg_id: str | None = None) -> bool:
+        """发这个关键词对应的图。原图字节内联成 base64 发出去。
+
+        不用 file:// 或本地路径：NapCat 和机器人在不在同一个容器里不一定，
+        base64 是唯一不依赖对方能不能读到这个路径的方式（发图那段同理）。
+        """
+        if not self.custom:
+            return False
+        path = self.custom.file_of(key)
+        if not path:
+            print(f"  [custom] 「{key}」的图不见了（索引里有、文件没了）")
+            return False
+        try:
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+        except OSError as e:
+            print(f"  [custom] 读图失败（{key}）：{e}")
+            return False
+        segs = []
+        if msg_id and not private:
+            segs.append({"type": "reply", "data": {"id": str(msg_id)}})
+        segs.append({"type": "image", "data": {"file": f"base64://{b64}"}})
+        if private:
+            resp = self.api_call("send_private_msg", user_id=int(where), message=segs)
+        else:
+            resp = self.api_call("send_group_msg", group_id=int(where), message=segs)
+        if self.a.dry_run:
+            print(f"  [custom] 本该发「{key}」的图（{len(b64) // 1024}KB base64）")
+            return True
+        mid = ""
+        if isinstance(resp, dict):
+            mid = str((resp.get("data") or {}).get("message_id") or "")
+        if not mid:
+            print(f"  [custom ✗] 「{key}」没发出去（{resp}）")
+            return False
+        self.custom.bump(key)
+        self.t_reply = time.time()
+        print(f"  [custom] 发了「{key}」的图")
+        return True
+
+    def try_custom(self, where: str, text: str, private: bool = False,
+                   msg_id: str | None = None, at_me: bool = False) -> bool:
+        """命中自定义词就发图，返回是否已处理。
+
+        触发规矩：
+          · 群聊：必须 @ 了机器人（否则「狗」这种短词几乎每屏都会命中，
+            机器人会变成刷图机）；私聊：只认管理号（同「今日菜价」）。
+          · 同一个词在同群有冷却（默认 30s），但**不拦人手动再要**——
+            冷却期内连发同一句话就是真在催，属于用户明确表达，还是发。
+            这条取舍按「宁可多发一张」定：这是人自己加的图，不会烦到他。
+        """
+        if not self.custom or not bool(self.cfg.get("custom.enabled", True)):
+            return False
+        if private and not self.cfg.is_admin(where):
+            return False
+        if not private and not at_me:
+            return False
+        key = self.match_custom(text)
+        if not key:
+            return False
+        cool = float(self.cfg.get("custom.cooldown_s", 30) or 0)
+        now = time.time()
+        k = f"{where}#{key}"
+        last = self._custom_at.get(k, 0.0)
+        if cool > 0 and now - last < cool:
+            print(f"  [custom] 「{key}」还在冷却（{now - last:.0f}s < {cool:.0f}s），这次不发")
+            return False
+        self._custom_at[k] = now
+        # 冷却表会随着词数和群数增长，几万条也就几百 KB；顺手清掉一小时前的，
+        # 免得跑一年之后这张表成了内存里唯一一直涨的东西。
+        if len(self._custom_at) > 2000:
+            for kk in [x for x, t in self._custom_at.items() if now - t > 3600]:
+                self._custom_at.pop(kk, None)
+        return self.send_custom(where, key, private=private, msg_id=msg_id)
+
     # ── 表情包 ───────────────────────────────────────────
     def meme_dir(self) -> str:
         """表情包缓存目录。
@@ -1616,16 +1848,7 @@ class Bot:
         不放进代码目录，是因为那里是 bind mount 的同步目标，写进去会被下一次
         rsync --delete 当垃圾清掉。
         """
-        # 内存库 / 相对路径的库：dirname 会落到当前目录，缓存就写进代码目录了。
-        # 那是个坑：更新脚本 rsync --delete 会把它们当垃圾清掉，而且代码目录
-        # 本来也不该有运行产物。这种情况退回系统临时目录。
-        d = str(self.cfg.get("meme.dir") or "").strip()
-        if d:
-            return d
-        db = str(self.a.db or "")
-        if not db or db == ":memory:" or not os.path.dirname(os.path.abspath(db)):
-            return os.path.join(tempfile.gettempdir(), "memtk-memes")
-        return os.path.join(os.path.dirname(os.path.abspath(db)), "memes")
+        return self.data_subdir("meme.dir", "memes")
 
     def fetch_meme(self, stem: str) -> str:
         """下载并缓存一张，返回本地路径；失败返回空串。
@@ -2439,7 +2662,11 @@ class Bot:
                 else:
                     print(f"  [veg] 忽略 {qq} 的「今日菜价」（非管理号）")
                 return
-            self.on_private(qq, line, mid)
+            # 自定义图在私聊只认管理号：词表里可能有「狗」这种，谁私聊发一句
+            # 都能拿到图，等于把图库对全网开放。
+            if self.try_custom(qq, text or "", private=True):
+                return
+            self.on_private(qq, line, mid, reply_id=reply_id)
             return
 
         if mtype != "group" or not gid:
@@ -2508,6 +2735,18 @@ class Bot:
         # 命令也不进画像：它不是聊天内容。#状态/#设置 这些词一旦进了词表，
         # 「这个群常这么说」就会冒出一堆配置命令。
         if line is not None:
+            return
+
+        # ── 自定义图：词命中就发那张 ──
+        # 放在这里而不是更前面，两个原因：
+        #   · at_me 已经在上面补齐了（引用回复也算被叫），@ 判得准；
+        #   · 仍然在记库、进上下文、动精力之前——这是「人自己挂的图」，
+        #     不是聊天内容，写进记忆库会让检索里全是关键词，机器人也会
+        #     学着用这些词回话。
+        # 群里必须 @ 才认：否则「狗」这种一两个字的词几乎每屏都会命中，
+        # 机器人就成了刷图机。
+        if self.try_custom(gid, text or "", private=False, msg_id=mid,
+                           at_me=at_me):
             return
 
         # 画像采集放在「群已经在看」之后、按不说话分流之前：
@@ -3361,19 +3600,23 @@ class Bot:
             pass
         return bowl
 
-    def on_private(self, qq: str, line: str | None, mid: str):
+    def on_private(self, qq: str, line: str | None, mid: str,
+                   reply_id: str = ""):
         """私聊只做设置，不查记忆。
 
         非管理号一律静默——「无权限时静默」是明确要求，连「私聊只处理命令」
         这句提示也只给管理号看，否则随便谁私聊试探一下就知道这号是机器人。
         私聊内容不进记忆库：它不是群聊知识，写进去会污染检索。
+
+        reply_id 只有 #图 加 用：管理员引用一张图再发命令，图在引用那条上。
         """
         if line is None:
             if self.cfg.is_admin(qq):
                 self.send_private(qq, "私聊只处理设置命令，发 #帮助 看看能做什么。",
                                   mid or None)
             return
-        out = self.admin.run(qq, line, private=True)
+        out = self.admin.run(qq, line, private=True, mid=mid or "",
+                             reply_id=reply_id or "")
         if out:
             self.send_private(qq, out, mid or None)
 

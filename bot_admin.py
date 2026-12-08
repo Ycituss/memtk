@@ -60,6 +60,8 @@ VERBS = {
     "梗": "story", "什么梗": "story", "story": "story",
     # 最近还在不在说话、哪天说了几句（和 #人物 的累计画像互补）
     "发言": "speak", "说话": "speak", "活跃": "speak", "speak": "speak",
+    # 自定义图：自己挂「说这个词就发这张」
+    "图": "custom", "图库": "custom", "自定义图": "custom", "custom": "custom",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -128,6 +130,9 @@ SET_KEYS = {
     "性格": "persona.style", "人格": "persona.style", "脾气": "persona.style",
     # 表情包也可以当普通配置项改，和 #表情包 是同一个开关
     "表情包概率": "meme.chance", "表情概率": "meme.chance",
+    # 自定义图：开关和同词冷却
+    "图库": "custom.enabled", "自定义图": "custom.enabled",
+    "图冷却": "custom.cooldown_s", "图间隔": "custom.cooldown_s",
     # 连发合并：群友把一件事拆几条发，等他说完再一起看
     "合并": "merge.enabled", "连发": "merge.enabled",
     "合并等待": "merge.quiet_s", "等他说完": "merge.quiet_s",
@@ -219,6 +224,8 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #表情包        看表情包开没开、多大概率；#表情包 关 / 概率 0.3 可调
 #梗 1171       查某张表情包是什么梗（也认关键词：#梗 白饭）
 #发言 张三      看这个人最近 7 天每天说了几句、哪天断了；末尾加天数可改（#发言 张三 14）
+#图            看自定义图有哪些词；引用一张图再发「#图 加 关键词」就挂上，群里 @ 我说到这个词就发这张
+#图 删 关键词    摘掉（图文件留着，删错了加回来还是那张）
 今日菜价       群聊里 @ 机器人、或私聊管理号发这四个字，出一张订阅菜价卡片（带星空码）
 #设置 性格 乖巧   同上（性格档也能当普通配置项改，两处是同一个开关）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
@@ -265,7 +272,9 @@ class Admin:
                  dry_run: bool = False, self_id: str = "", on_llm=None,
                  persona=None, profiles=None, expressions=None, on_learn=None,
                  resolver=None, nicks=None, meme_info=None, meme_story=None,
-                 meme_refresh=None, speak_stats=None):
+                 meme_refresh=None, speak_stats=None, custom_info=None,
+                 custom_add=None, custom_del=None, custom_keys=None,
+                 msg_image=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -301,6 +310,18 @@ class Admin:
         self.meme_refresh = meme_refresh
         # (gid, qq, days) -> dict：最近 N 天的发言分布。查库只能在 Bot 那边做。
         self.speak_stats = speak_stats
+        # 自定义图三件，同样走回调：图片字节要落 /data，Admin 不碰文件系统。
+        #   custom_info() -> dict      现状（几个词、目录、冷却）
+        #   custom_add(key, bytes)    存图 + 记词
+        #   custom_keys() -> [str]    词表（按长度排好，用来给「你是指」提示）
+        self.custom_info = custom_info
+        self.custom_add = custom_add
+        self.custom_del = custom_del
+        self.custom_keys = custom_keys
+        # 这条命令要读「引用那条消息里的图」，只能从 NapCat 的 get_msg 拿
+        # （事件里的 message 段只有那张图的临时 URL，几小时就 403）。
+        # 下载和解析都在 Bot 那边，Admin 只说要哪条。
+        self.msg_image = msg_image
         self.dry_run = dry_run
         # 机器人自己的号。用来拦住「把机器人号设成管理号」——它发的消息在入口
         # 就被当成机器人自己的过滤掉，设了也永远收不到命令，是最容易踩的坑。
@@ -341,7 +362,7 @@ class Admin:
 
     # ── 执行 ─────────────────────────────────────────────
     def run(self, qq: str, line: str, private: bool = False,
-            gid: str = "") -> str | None:
+            gid: str = "", mid: str = "", reply_id: str = "") -> str | None:
         """执行命令，返回要回的话；None 表示静默。
 
         无权限时返回 None 而不是「你没权限」：静默是明确要求，而且回一句
@@ -349,6 +370,9 @@ class Admin:
 
         private 用来区分命令来自私聊还是群。只有 key 这一项在乎：群消息所有
         成员都能看见，让它只在私聊里设。
+
+        mid / reply_id 只给 #图 用：它要把某条消息里的图片存下来，
+        优先认引用的那条（管理员引用图再发命令），其次认命令本身那条。
         """
         if not self.cfg.is_admin(qq):
             print(f"  [admin] 忽略 {qq} 的命令（非管理号，静默）")
@@ -403,6 +427,8 @@ class Admin:
             return self._portrait(args, gid)
         if verb == "expression":
             return self._expression(args, gid, private)
+        if verb == "custom":
+            return self._custom(args, qq, private, reply_id or mid)
         return None
 
     def _pf(self):
@@ -905,7 +931,8 @@ class Admin:
                     lines.append(f"表达 {g}{tag}：{e.stats(g).replace('表达：', '')}")
         lm = self.cfg.llm()
         src = lm.get("source") or {}
-        lines.append(f"模型：{lm['model']}（{src.get('model', '?')}）")        # key 只显示前后几位。#状态 常在群里发，整条打出来等于自己泄密。
+        # key 只显示前后几位。#状态 常在群里发，整条打出来等于自己泄密。
+        lines.append(f"模型：{lm['model']}（{src.get('model', '?')}）")
         key_src = src.get("api_key", "?")
         lines.append(f"Key：{mask_key(lm['api_key'])}（{key_src}）"
                      f"｜接口 {lm['base_url']}（{src.get('base_url', '?')}）")
@@ -914,6 +941,18 @@ class Admin:
         em = (lm.get("embed_model") or "").strip()
         if em:
             lines.append(f"向量：{em}（库里有向量才生效，没有就还是纯词法）")
+        # 自定义图只报个数：词表可能有几十个，全列出来会把 #状态 挤成一屏
+        # 看不完。明细用 #图 看。
+        ci = {}
+        if self.custom_info:
+            try:
+                ci = self.custom_info() or {}
+            except Exception as e:
+                print(f"  [admin] 取自定义图状态失败：{e}")
+        if ci:
+            lines.append(f"自定义图：{ci.get('count', 0)} 个词"
+                         f"（{'开' if ci.get('enabled') else '关'}，"
+                         f"同词冷却 {ci.get('cooldown_s')}s；#图 看明细）")
         mem = s.get("mem")
         if mem is not None:
             lines.append(f"库：{mem:,} 条记忆 · {s.get('members') or 0} 成员")
@@ -1168,6 +1207,84 @@ class Admin:
                     "#表情包 全量 / 精选  换挑图用的池子（全量靠标题，精选逐张看过）\n"
                     "#表情包 更新      从站上拉一次新图（后台跑，抓完私聊告诉你）")
         return self._set([path, val], private=True)
+
+    # ── 自定义图 ─────────────────────────────────────────
+    def _custom(self, args: list[str], qq: str, private: bool,
+                mid: str = "") -> str:
+        """#图 —— 自己挂「说这个词就发这张」。
+
+        用法只有三种，故意不做第四种：
+          #图 加 关键词   引用一张图再发这句（引用在前，命令在后）
+          #图 删 关键词
+          #图            看有哪些词
+
+        「加」必须引用图：让命令自己去猜「消息里那张图是哪张」会连着把
+        管理员随手发的表情也存进去。引用是唯一明确的指定方式。
+
+        必须要私聊：这是改数据的操作，而且加图之后群里 @ 就会有反应——
+        在群里演示一遍等于教所有人怎么玩。
+        """
+        if not self.custom_info:
+            return "这个版本没接上自定义图。"
+
+        def show() -> str:
+            i = self.custom_info() or {}
+            if not i.get("enabled"):
+                return ("自定义图：关\n"
+                        "开：#设置 图库 开（或配置文件 custom.enabled=true）")
+            keys = i.get("keys") or []
+            head = f"自定义图：{len(keys)} 个词"
+            if not keys:
+                return (head + "\n还没有。加一个：引用一张图，然后发「#图 加 关键词」\n"
+                        "之后群里 @ 我说到那个词，就把这张发出来")
+            lines = [head]
+            # 词表可能几十个，一次最多列 30 个：QQ 里再长的消息会被折叠，
+            # 折叠之后连「有几个」都看不见了。
+            for k in keys[:30]:
+                lines.append(f"  {k}")
+            if len(keys) > 30:
+                lines.append(f"  ……还有 {len(keys) - 30} 个")
+            cd = i.get("cooldown_s")
+            lines.append(f"触发：群里 @ 我 + 说到这个词；私聊只有管理号。"
+                         f"同群同一个词 {cd}s 内只发一次")
+            lines.append("加/换：#图 加 关键词（引用那张图）｜删：#图 删 关键词")
+            return "\n".join(lines)
+
+        if not args:
+            return show()
+        sub = args[0].strip().lower()
+        key = " ".join(args[1:]).strip() if len(args) > 1 else ""
+
+        if sub in SUB_LIST:
+            return show()
+
+        if sub in SUB_ADD | {"换"}:
+            if not key:
+                return ("要加哪个词？写法是「引用一张图，然后发 #图 加 关键词」。\n"
+                        "关键词最多 12 个字，不能带空格和 # @ /。")
+            if not mid:
+                return ("没看到要存哪张图。先在群里引用那张图，再发「#图 加 关键词」"
+                        "——光发命令我不知道你要哪张。")
+            # 先看引用的那条，没有再看命令这条自己带的图（「图 + #图 加 词」
+            # 一起发也认，比强迫人先引用一遍顺手）。两条都没有才放弃。
+            data = (self.msg_image(mid) if self.msg_image else b"")
+            if not data:
+                return ("那张图没取回来。可能是引用错了（引用的得是图片消息），"
+                        "或者 NapCat 那边读不了历史消息。")
+            ok, msg = self.custom_add(key, data, by=qq)
+            if not ok:
+                return f"没加成：{msg}"
+            # 撞词提醒：同一个词原来指着另一张图，换掉之后旧图还在目录里
+            # （可能别的词也在用），所以这里只说「换好了」，不承诺删了旧图。
+            return f"{msg}：「{key}」→ 现在群里 @ 我说到这个词，就发这张"
+
+        if sub in SUB_DEL:
+            if not key:
+                return "要删哪个词？#图 删 关键词"
+            ok, msg = self.custom_del(key)
+            return msg if ok else f"{msg}（发 #图 看现在有哪些词）"
+
+        return show()
 
     # ── 最近发言 ─────────────────────────────────────────
     def _speak(self, args: list[str], gid: str = "") -> str:

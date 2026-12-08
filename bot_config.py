@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 19
+CONFIG_VERSION = 20
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -178,6 +178,15 @@ DEFAULTS = {
         "url": ("https://xbgd.sanha2333.cn/api/subscriptions/rss/"
                 "d4Ag1mWrczDAfP0MaRX8O3D0cnddFRYy.xml"),
         "cache_min": 10,       # 同一份菜价缓存几分钟，别每条消息都去抓
+    },
+    # 自定义图：管理员往「#图 加 关键词」里塞一张图，之后谁说这个词就发这张。
+    # 图和索引都落 /data/custom/（和表情包同理，更新代码不会冲掉）。
+    "custom": {
+        "enabled": True,
+        # 留空 = 跟数据库放一起（容器里就是 /data/custom）
+        "dir": "",
+        # 冷却秒数：同一个词在同一个群里连发时，别每句都甩一张图
+        "cooldown_s": 30,
     },
     # 连发合并：群友常把一件事拆成几条短句发。收到触发后先等一会儿，
     # 期间他再发就并进同一轮，不再对半句话作答。
@@ -431,6 +440,7 @@ NUM_RULES = {
     "meme.max_per_hour": (int, 0, 60, "每群每小时最多几张表情包"),
     "meme.cooldown_s": (int, 0, 3600, "同群两张表情包的间隔秒数"),
     "veg.cache_min": (int, 0, 240, "菜价缓存几分钟"),
+    "custom.cooldown_s": (int, 0, 3600, "同一个自定义词两次发图的间隔秒数"),
     "merge.quiet_s": (float, 0.0, 30.0, "连发合并的静默秒数"),
     "merge.max_wait_s": (float, 0.0, 60.0, "连发合并最多等几秒"),
     "merge.fast_len": (int, 0, 200, "直接回不用等待的字数"),
@@ -485,6 +495,7 @@ BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge"
               "follow.join", "follow.lead_judge",
               "reply.embed", "reply.quote_as_at", "reply.person_facts",
               "log.recv", "log.at_probe",
+              "custom.enabled",
               "expression.enabled", "expression.inject")
 
 READ_ME = (
