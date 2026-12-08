@@ -66,6 +66,9 @@ VERBS = {
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
 SUB_DEL = {"删", "删除", "移除", "del", "rm", "remove", "-", "退"}
+# 撤回「最后加的那张」。加错了要能只修这一步——整个词删掉重来等于把
+# 攒好的七八张全扔了，人就不愿意往一个词上多攒图了。
+SUB_UNDO = {"撤", "撤回", "撤销", "undo", "back"}
 SUB_LIST = {"", "列表", "list", "ls"}
 ON = {"开", "开启", "on", "1", "是", "true"}
 OFF = {"关", "关闭", "off", "0", "否", "false"}
@@ -224,8 +227,10 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #表情包        看表情包开没开、多大概率；#表情包 关 / 概率 0.3 可调
 #梗 1171       查某张表情包是什么梗（也认关键词：#梗 白饭）
 #发言 张三      看这个人最近 7 天每天说了几句、哪天断了；末尾加天数可改（#发言 张三 14）
-#图            看自定义图有哪些词；引用一张图再发「#图 加 关键词」就挂上，群里 @ 我只发这几个字才出图
-#图 删 关键词    摘掉（图文件留着，删错了加回来还是那张）
+#图            看自定义图有哪些词、每个词几张；引用一张图再发「#图 加 关键词」就挂上
+#图 加 关键词    同一个词再加一张 = 攒进随机池，群里 @ 我只发这几个字就随机出一张
+#图 撤 关键词    撤掉最后加的那张（加错了不用整个词重来）
+#图 删 关键词    摘掉整个词（图文件留着，删错了加回来还是那张）
 今日菜价       群聊里 @ 机器人、或私聊管理号发这四个字，出一张订阅菜价卡片（带星空码）
 #设置 性格 乖巧   同上（性格档也能当普通配置项改，两处是同一个开关）
 #设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
@@ -274,7 +279,7 @@ class Admin:
                  resolver=None, nicks=None, meme_info=None, meme_story=None,
                  meme_refresh=None, speak_stats=None, custom_info=None,
                  custom_add=None, custom_del=None, custom_keys=None,
-                 msg_image=None):
+                 msg_image=None, custom_undo=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -317,6 +322,8 @@ class Admin:
         self.custom_info = custom_info
         self.custom_add = custom_add
         self.custom_del = custom_del
+        # custom_undo(key) -> (bool, str)：撤掉最后加的那张
+        self.custom_undo = custom_undo
         self.custom_keys = custom_keys
         # 这条命令要读「引用那条消息里的图」，只能从 NapCat 的 get_msg 拿
         # （事件里的 message 段只有那张图的临时 URL，几小时就 403）。
@@ -1211,15 +1218,19 @@ class Admin:
     # ── 自定义图 ─────────────────────────────────────────
     def _custom(self, args: list[str], qq: str, private: bool,
                 mid: str = "") -> str:
-        """#图 —— 自己挂「说这个词就发这张」。
+        """#图 —— 自己挂「说这几个字就出这张」。
 
-        用法只有三种，故意不做第四种：
-          #图 加 关键词   引用一张图再发这句（引用在前，命令在后）
-          #图 删 关键词
-          #图            看有哪些词
+        用法（都只在私聊）：
+          #图 加 关键词    引用一张图再发这句；同一个词再加 = 攒进随机池
+          #图 撤 关键词     撤掉最后加的那张（加错了不用整个词重来）
+          #图 删 关键词     整个词摘掉
+          #图             看有哪些词、每个词几张
 
         「加」必须引用图：让命令自己去猜「消息里那张图是哪张」会连着把
         管理员随手发的表情也存进去。引用是唯一明确的指定方式。
+
+        同一个词重复加是**追加**不是覆盖——这是用户明确要的：一个指令绑多张，
+        调用时随机出一张。
 
         必须要私聊：这是改数据的操作，而且加图之后群里 @ 就会有反应——
         在群里演示一遍等于教所有人怎么玩。
@@ -1233,22 +1244,28 @@ class Admin:
                 return ("自定义图：关\n"
                         "开：#设置 图库 开（或配置文件 custom.enabled=true）")
             keys = i.get("keys") or []
-            head = f"自定义图：{len(keys)} 个词"
+            shots = i.get("shots") or {}
+            total = i.get("total", sum(shots.values()))
+            head = (f"自定义图：{len(keys)} 个词 / {total} 张图" if total
+                    else f"自定义图：{len(keys)} 个词")
             if not keys:
                 return (head + "\n还没有。加一个：引用一张图，然后发「#图 加 关键词」\n"
-                        "之后群里 @ 我说到那个词，就把这张发出来")
+                        "之后群里 @ 我、只发那个词，就把这张发出来")
             lines = [head]
             # 词表可能几十个，一次最多列 30 个：QQ 里再长的消息会被折叠，
             # 折叠之后连「有几个」都看不见了。
             for k in keys[:30]:
-                lines.append(f"  {k}")
+                n = int(shots.get(k, 0) or 0)
+                lines.append(f"  {k}" + (f"（{n} 张）" if n > 1 else ""))
             if len(keys) > 30:
                 lines.append(f"  ……还有 {len(keys) - 30} 个")
-            cd = i.get("cooldown_s")
-            lines.append(f"触发：群里 @ 我，并且整条消息只有这个词（多一个字都不认）；"
-                         f"私聊只有管理号")
-            lines.append(f"      同群同一个词 {cd}s 内只发一次")
-            lines.append("加/换：#图 加 关键词（引用那张图）｜删：#图 删 关键词")
+            lines.append("触发：群里 @ 我，并且整条消息只有这个词（多一个字都不认）；"
+                         "私聊只有管理号")
+            cd = int(i.get("cooldown_s") or 0)
+            lines.append(f"      " + (f"同群同一个词 {cd}s 内只发一次"
+                                      if cd else "不限次数（同一句再点一次就再给一张）"))
+            lines.append("加：#图 加 关键词（引用那张图；同一个词再加就是攒多张，随机出）")
+            lines.append("撤：#图 撤 关键词（撤掉最后加的）｜删：#图 删 关键词（整个词）")
             return "\n".join(lines)
 
         if not args:
@@ -1264,7 +1281,7 @@ class Admin:
                 return ("要加哪个词？写法是「引用一张图，然后发 #图 加 关键词」。\n"
                         "关键词最多 12 个字，不能带空格和 # @ /。")
             if not mid:
-                return ("没看到要存哪张图。先在群里引用那张图，再发「#图 加 关键词」"
+                return ("没看到要存哪张图。先引用那张图，再发「#图 加 关键词」"
                         "——光发命令我不知道你要哪张。")
             # 先看引用的那条，没有再看命令这条自己带的图（「图 + #图 加 词」
             # 一起发也认，比强迫人先引用一遍顺手）。两条都没有才放弃。
@@ -1275,10 +1292,15 @@ class Admin:
             ok, msg = self.custom_add(key, data, by=qq)
             if not ok:
                 return f"没加成：{msg}"
-            # 撞词提醒：同一个词原来指着另一张图，换掉之后旧图还在目录里
-            # （可能别的词也在用），所以这里只说「换好了」，不承诺删了旧图。
-            return (f"{msg}：「{key}」→ 以后群里 @ 我、只发「{key}」这几个字，就出这张\n"
+            return (f"{msg}\n"
+                    f"以后群里 @ 我、只发「{key}」这几个字，就随机出一张"
                     f"（前后多一个字都不认，比如「{key}1」不算）")
+
+        if sub in SUB_UNDO:
+            if not key:
+                return "要撤哪个词最后加的那张？#图 撤 关键词"
+            ok, msg = self.custom_undo(key) if self.custom_undo else (False, "这个版本接不上撤回")
+            return msg if ok else f"{msg}（发 #图 看现在有哪些词）"
 
         if sub in SUB_DEL:
             if not key:

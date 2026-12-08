@@ -610,6 +610,7 @@ class Bot:
                            custom_add=self.custom_add,
                            custom_del=self.custom_del,
                            custom_keys=self.custom_keys,
+                           custom_undo=self.custom_undo,
                            msg_image=self.fetch_msg_image)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
@@ -1658,18 +1659,22 @@ class Bot:
             self.custom = None
 
     def custom_stats(self) -> dict:
-        """#图 用：开没开、几个词、目录在哪。"""
+        """#图 用：开没开、几个词、每个词几张、目录在哪。"""
         keys = []
         root = ""
+        shots = {}
         if self.custom:
             keys = self.custom.keys()
             root = self.custom.root
+            shots = {k: self.custom.count_of(k) for k in keys}
         return {
             "enabled": bool(self.cfg.get("custom.enabled", True)),
             "count": len(keys),
             "keys": keys,
+            "shots": shots,
+            "total": sum(shots.values()),
             "dir": root,
-            "cooldown_s": int(self.cfg.get("custom.cooldown_s", 30) or 0),
+            "cooldown_s": int(self.cfg.get("custom.cooldown_s", 0) or 0),
         }
 
     def custom_keys(self) -> list[str]:
@@ -1683,13 +1688,18 @@ class Bot:
         # 而管理员会以为是图没存好。
         ok, msg = self.custom.add(key, data, by, reserved=set(VERBS))
         if ok:
-            print(f"  [custom] 「{key}」→ {self.custom.get(key)}")
+            print(f"  [custom] 「{key}」→ {self.custom.files_of(key)}")
         return ok, msg
 
     def custom_del(self, key: str) -> tuple[bool, str]:
         if not self.custom:
             return False, "自定义图没开起来"
         return self.custom.delete(key)
+
+    def custom_undo(self, key: str) -> tuple[bool, str]:
+        if not self.custom:
+            return False, "自定义图没开起来"
+        return self.custom.undo(key)
 
     def fetch_msg_image(self, mid: str) -> bytes:
         """按 message_id 取那条消息里的第一张图，返回原始字节。
@@ -1772,22 +1782,25 @@ class Bot:
 
     def send_custom(self, where: str, key: str, private: bool = False,
                     msg_id: str | None = None) -> bool:
-        """发这个关键词对应的图。原图字节内联成 base64 发出去。
+        """随机挑这个关键词下的一张，发出去。
 
         不用 file:// 或本地路径：NapCat 和机器人在不在同一个容器里不一定，
         base64 是唯一不依赖对方能不能读到这个路径的方式（发图那段同理）。
         """
         if not self.custom:
             return False
-        path = self.custom.file_of(key)
+        # pick() 顺手做了两件应用层看不见但会疼的事：跳过文件已丢失的、
+        # 不跟上一张重复。挑完才知道是哪张，所以路径由它返回。
+        path = self.custom.pick(key)
         if not path:
-            print(f"  [custom] 「{key}」的图不见了（索引里有、文件没了）")
+            print(f"  [custom] 「{key}」没有可发的图（索引里有、文件都没了）")
             return False
+        shot = os.path.basename(path)
         try:
             with open(path, "rb") as f:
                 b64 = base64.b64encode(f.read()).decode()
         except OSError as e:
-            print(f"  [custom] 读图失败（{key}）：{e}")
+            print(f"  [custom] 读图失败（{key}/{shot}）：{e}")
             return False
         segs = []
         if msg_id and not private:
@@ -1798,17 +1811,19 @@ class Bot:
         else:
             resp = self.api_call("send_group_msg", group_id=int(where), message=segs)
         if self.a.dry_run:
-            print(f"  [custom] 本该发「{key}」的图（{len(b64) // 1024}KB base64）")
+            print(f"  [custom] 本该发「{key}」的 {shot}（{len(b64) // 1024}KB base64）")
             return True
         mid = ""
         if isinstance(resp, dict):
             mid = str((resp.get("data") or {}).get("message_id") or "")
         if not mid:
-            print(f"  [custom ✗] 「{key}」没发出去（{resp}）")
+            print(f"  [custom ✗] 「{key}/{shot}」没发出去（{resp}）")
             return False
         self.custom.bump(key)
         self.t_reply = time.time()
-        print(f"  [custom] 发了「{key}」的图")
+        n = self.custom.count_of(key)
+        print(f"  [custom] 发了「{key}」的 {shot}"
+              f"（{n} 张里的这一张）")
         return True
 
     def try_custom(self, where: str, text: str, private: bool = False,
