@@ -115,7 +115,8 @@ print("触发")
 cfg = B.Config.load(os.path.join(d, "c.json"))
 cfg.put("groups", [GID])
 cfg.put("admins", [ADMIN])
-cfg.put("custom.cooldown_s", 30)
+cfg.put("custom.enabled", True)
+cfg.put("custom.cooldown_s", 0)      # 默认不拦；冷却那组用例自己打开
 
 a = types.SimpleNamespace(self_id=SELF, napcat_api="http://127.0.0.1:1",
                           scope="test", db=os.path.join(d, "m.db"),
@@ -135,30 +136,70 @@ bot.send_custom = lambda where, key, private=False, msg_id=None: (
 bot.custom = C.Store(sd)
 bot.custom.add("狗图", PNG, by=ADMIN)
 bot.custom.add("狗", PNG, by=ADMIN)
+bot.custom.add("测试", PNG, by=ADMIN)
 
-ok(bot.match_custom("来张狗图看看") == "狗图", "包含即命中")
-ok(bot.match_custom("来张狗图看看") != "狗", "长词优先（狗图 不会被 狗 吃掉）")
+ok(bot.match_custom("测试") == "测试", "整句相等才命中")
+ok(bot.match_custom("狗图") == "狗图", "另一个词也认")
+
+# 严格边界：前后加任何字都不触发。这是用户明确要的口径。
+# 注意首尾空白不算「加字」——@ 之后常带一个空格，那是客户端的排版不是内容。
+print("严格边界")
+for bad in ("测试1", "1测试", "我的测试", "测试一下", "一下测试",
+            "测试测试", "测试。", "测试！", "测试、", "测试2", "A测试", "测试a",
+            "测试 1", "来张测试"):
+    ok(bot.match_custom(bad) == "", f"「{bad}」不触发（不是整句相等）")
+ok(bot.match_custom("测试") == "测试", "「测试」本身还是触发")
+ok(bot.match_custom(" 测试 ") == "测试", "首尾空白不算「加字」（@ 之后常带空格）")
+ok(bot.match_custom("\u3000测试\u3000") == "测试", "全角空格同样 strip 掉")
+ok(bot.match_custom("测\u200b试") == "测试", "零宽字符不算「加字」（肉眼看不见）")
+
+# 「测试」和「测试1」是两个独立的词，不再互相吃掉
+bot.custom.add("测试1", PNG, by=ADMIN)
+ok(bot.match_custom("测试") == "测试", "有「测试1」之后，「测试」仍认得")
+ok(bot.match_custom("测试1") == "测试1", "「测试1」认得自己")
+ok(bot.match_custom("测试2") == "", "「测试2」两个都不触发")
+
+# 撞词检查用的是归一化后的词
+ok(bot.custom.has(" 测试 "), "has() 也走归一化（首尾空白不影响）")
+ok(bot.custom.has("测\u200b试"), "has() 对零宽字符同样归一")
+
+# 没词就空（放最后，前面加了不少词）
 ok(bot.match_custom("今天没图") == "", "没词就空")
 
 # 群里不 @ → 不发
 SENT.clear()
-handled = bot.try_custom(GID, "来张狗图", private=False, at_me=False)
+handled = bot.try_custom(GID, "狗图", private=False, at_me=False)
 ok(not handled and not SENT, "群里不 @ 不发（否则短词每屏都命中）")
+
+# 群里不 @ 且是句子 → 更不发
+SENT.clear()
+handled = bot.try_custom(GID, "来张狗图", private=False, at_me=True)
+ok(not handled and not SENT, "群里 @ 了但说的是句子，不触发（严格边界）")
 
 # 群里 @ → 发
 SENT.clear()
-handled = bot.try_custom(GID, "来张狗图", private=False, at_me=True)
+handled = bot.try_custom(GID, "狗图", private=False, at_me=True)
 ok(handled and SENT and SENT[0]["key"] == "狗图", "群里 @ 才发")
 
-# 冷却：同词同群 30s 内第二次不发
+# 默认不冷却：同一句再点一次照样给（他想再看一张）
 SENT.clear()
-handled = bot.try_custom(GID, "来张狗图", private=False, at_me=True)
-ok(not handled and not SENT, "同词冷却期内不发（防连刷）")
+handled = bot.try_custom(GID, "狗图", private=False, at_me=True)
+ok(handled and SENT, "默认不拦重复触发（连点两次都给）")
+
+# 打开冷却（#设置 图冷却 30）之后才拦
+cfg.put("custom.cooldown_s", 30)
+SENT.clear()
+handled = bot.try_custom(GID + "7", "狗图", private=False, at_me=True)
+ok(handled and SENT, "开冷却后第一次照发")
+SENT.clear()
+handled = bot.try_custom(GID + "7", "狗图", private=False, at_me=True)
+ok(not handled and not SENT, "冷却期内第二次不发")
 
 # 换个词不受前一个词的冷却影响
 SENT.clear()
-handled = bot.try_custom(GID, "狗", private=False, at_me=True)
+handled = bot.try_custom(GID + "7", "狗", private=False, at_me=True)
 ok(handled and SENT and SENT[0]["key"] == "狗", "冷却按「群+词」分开算")
+cfg.put("custom.cooldown_s", 0)
 
 # 私聊：非管理号静默
 SENT.clear()
@@ -202,7 +243,8 @@ adm = Admin(cfg, cfg.path, dry_run=True,
 
 # #图 看现状
 out = adm.run(ADMIN, "图")
-ok(out and "2 个词" in out, "#图 里能看见词数", out or "")
+n_keys = len(bot.custom.keys())
+ok(out and f"{n_keys} 个词" in out, "#图 里能看见词数", out or "")
 ok("狗图" in out, "#图 列出词表")
 ok("加/换" in out, "#图 里有加词指引")
 
@@ -228,7 +270,8 @@ ok(not CALLS, "没引用就不去 get_msg（省一次调用）")
 # #图 加 有引用
 CALLS.clear()
 out = adm.run(ADMIN, "图 加 新词", mid="m-good")
-ok("新词" in out and "发这张" in out, "#图 加 成功", out or "")
+ok("新词" in out and "就出这张" in out, "#图 加 成功", out or "")
+ok("多一个字都不认" in out, "#图 加 的回复里就说清了边界（省得以后再问）", out or "")
 ok(bot.custom.has("新词"), "词真的进了表")
 ok(CALLS == ["m-good"], "取的是那条消息的图")
 
@@ -314,18 +357,25 @@ def _t(s):
     return {"type": "text", "data": {"text": s}}
 
 
-# 群里 @ 我 + 命中词 → 发图，且不记库、不答题
+# 群里 @ 我 + 整句就是词 → 发图，且不记库、不答题
 seen.clear(); SHOT.clear()
 bot._custom_at.clear()
-bot.handle(_ev(OTHER, [_at, _t("来张狗图")]))
+bot.handle(_ev(OTHER, [_at, _t("狗图")]))
 ok(SHOT == ["狗图"], "handle：群里 @ 命中词就发图", str(SHOT))
 ok("record" not in seen and "answer" not in seen,
    "handle：发完就 return（不记库、不答题）", str(seen))
 
+# @ 了但说的是句子 → 不触发，照常聊天（严格边界）
+seen.clear(); SHOT.clear()
+bot._custom_at.clear()
+bot.handle(_ev(OTHER, [_at, _t("来张狗图")]))
+ok(not SHOT, "handle：@ 了但说的是句子，不触发", str(SHOT))
+ok("record" in seen or "answer" in seen, "handle：不触发时照常走聊天流程", str(seen))
+
 # 群里不 @ + 命中词 → 什么都不做（照常聊）
 seen.clear(); SHOT.clear()
 bot._custom_at.clear()
-bot.handle(_ev(OTHER, [_t("来张狗图")]))
+bot.handle(_ev(OTHER, [_t("狗图")]))
 ok(not SHOT, "handle：不 @ 不触发", str(SHOT))
 
 # 私聊管理号 → 发图；非管理号 → 静默
@@ -353,11 +403,12 @@ ok(not SHOT, "handle：#图 走命令分支，没被当自定义词", str(SHOT))
 # ── 5. 配置 ─────────────────────────────────────────────
 print("配置")
 ok(B.CONFIG_VERSION == 20, "配置版本升到 20（新增 custom 段）")
-ok(cfg.get("custom.enabled") is True, "自定义图默认开")
-ok(cfg.get("custom.cooldown_s") == 30, "默认冷却 30s")
+# 默认值直接查 DEFAULTS，别查 cfg：前面几组用例改过同一项，查 cfg 是查不出默认的
+ok(B.DEFAULTS["custom"]["enabled"] is True, "自定义图默认开")
+ok(B.DEFAULTS["custom"]["cooldown_s"] == 0, "默认不冷却（严格边界下他自己点的就是这个词）")
 ok("custom.cooldown_s" in B.NUM_RULES, "冷却进了数值校验（写错值启动就报）")
-cfg.put("custom.cooldown_s", 30)
-ok(cfg.get("custom.dir") == "", "目录默认留空 = 跟数据卷走")
+ok(B.DEFAULTS["custom"]["dir"] == "", "目录默认留空 = 跟数据卷走")
+ok(B.DEFAULTS["custom"]["cooldown_s"] <= 3600, "冷却上限在校验范围里")
 
 print()
 if fails:

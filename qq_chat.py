@@ -1620,9 +1620,12 @@ class Bot:
         return self.send_segments(where, segs, private)
 
     # ── 自定义图 ─────────────────────────────────────────
-    # 管理员往「#图 加 关键词」塞一张图，之后群里有人说到这个词就发这张。
+    # 管理员往「#图 加 关键词」塞一张图，之后群里 @ 机器人、整条消息**只有**
+    # 这个词，就把这张发出来。
     # 和表情包不是一回事：表情包是机器人自己挑着发（按情绪、按概率），
-    # 这个是「人说这个词，就必须发这张」，纯映射，没有随机。
+    # 这个是「人点这个名字，就出这张」，纯映射，没有随机。
+    # 边界必须是严格的（整句相等）：用户明确要「前后加什么都不触发」，
+    # 见 match_custom 里那段说明。
     def data_subdir(self, cfg_key: str, suffix: str) -> str:
         """挂在数据卷下的一个子目录。
 
@@ -1751,18 +1754,21 @@ class Bot:
             return b""
 
     def match_custom(self, text: str) -> str:
-        """这句话里有没有自定义词，返回命中的那个词；没有则空串。
+        """这条消息是不是正好就是某个关键词？是就返回那个词，否则空串。
 
-        用「包含」而不是「整句相等」：群里没人会只发两个字，
-        「来张狗图」里那个「狗图」才是想要的。
-        取最长命中：词表里同时有「狗」和「狗图」时，后者更具体，
-        先认长的才不会把「狗图」当成「狗」（正则交替是左边优先，
-        不按长度排序就会出现这种「短词吃掉长词」）。
+        必须是**整句相等**，不做「包含」判断。这条规矩是踩出来的：原来用的
+        是 `key in text`，于是关键词叫「测试」时，「测试1」也触发——想挂
+        「测试」和「测试1」两张不同的图，前者会永远把后者吃掉；更糟的是
+        「今天测试一下」这种正常聊天也会甩一张图出来。
+
+        所以口径定成：整句（去掉首尾空白后）一个多余的字都不许有。
+        「测试1」「我的测试」「测试一下」全部不认，只有「测试」认。
+        代价是不能在句子里顺带触发，但那本来也不是这个功能要解决的问题。
         """
         if not self.custom or not text:
             return ""
-        keys = sorted(self.custom.keys(), key=len, reverse=True)
-        return next((k for k in keys if k and k in text), "")
+        t = customcmd.normalize(text)
+        return t if self.custom.has(t) else ""
 
     def send_custom(self, where: str, key: str, private: bool = False,
                     msg_id: str | None = None) -> bool:
@@ -1807,14 +1813,14 @@ class Bot:
 
     def try_custom(self, where: str, text: str, private: bool = False,
                    msg_id: str | None = None, at_me: bool = False) -> bool:
-        """命中自定义词就发图，返回是否已处理。
+        """整条消息正好是一个关键词就发图，返回是否已处理。
 
         触发规矩：
-          · 群聊：必须 @ 了机器人（否则「狗」这种短词几乎每屏都会命中，
-            机器人会变成刷图机）；私聊：只认管理号（同「今日菜价」）。
-          · 同一个词在同群有冷却（默认 30s），但**不拦人手动再要**——
-            冷却期内连发同一句话就是真在催，属于用户明确表达，还是发。
-            这条取舍按「宁可多发一张」定：这是人自己加的图，不会烦到他。
+          · 群聊：必须 @ 了机器人，而且整条消息只有这个词；私聊：只认管理号
+            （同「今日菜价」）。
+          · 严格边界，不做包含匹配：关键词「测试」时，「测试1」「我的测试」
+            「测试一下」全都不触发。这是用户明确要的口径。
+          · 同一个词在同群有冷却（默认 30s）：人连着发两次同一个词，第二次不发。
         """
         if not self.custom or not bool(self.cfg.get("custom.enabled", True)):
             return False
@@ -1825,7 +1831,11 @@ class Bot:
         key = self.match_custom(text)
         if not key:
             return False
-        cool = float(self.cfg.get("custom.cooldown_s", 30) or 0)
+        # 严格边界下能命中，就说明人打的就是这个词——这已经是最强的「我要这张」
+        # 信号了。所以冷却默认是 0（不拦），他想再看一张就再点一次。
+        # NapCat 重推同一条事件由 is_dup(mid) 挡住，不靠这里防。
+        # 真觉得刷屏了，用 #设置 图冷却 30 打开。
+        cool = float(self.cfg.get("custom.cooldown_s", 0) or 0)
         now = time.time()
         k = f"{where}#{key}"
         last = self._custom_at.get(k, 0.0)

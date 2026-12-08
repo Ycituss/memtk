@@ -43,6 +43,24 @@ KEY_MAX = 12
 # 而且失败的样子是「没发出去」，看不出是体积问题。
 MAX_BYTES = 4 * 1024 * 1024
 
+# 零宽字符。肉眼完全看不见，但会让「测试」变成「测试\u200b」——整句比较
+# 就永远不相等。QQ 客户端复制粘贴、以及从网页带过来的文字经常夹这些。
+# 归一时一律剔掉，不是只剔首尾：夹在字中间的零宽同样应该被无视，
+# 因为「测\u200b试」和「测试」在屏幕上长得一模一样。
+_ZW = "\u200b\u200c\u200d\u2060\ufeff"
+
+
+def normalize(text: str) -> str:
+    """去掉零宽字符和首尾空白。关键词入库和消息匹配共用这一份口径。
+
+    两处必须用同一个函数：要是入库时留着零宽、匹配时又清掉（或者反过来），
+    存进去的词就永远匹配不上，而界面上看到的字完全一样，没法排查。
+    """
+    t = text or ""
+    for c in _ZW:
+        t = t.replace(c, "")
+    return t.strip()
+
 
 def sniff_ext(data: bytes) -> str:
     for magic, ext in MAGIC:
@@ -57,7 +75,7 @@ def check_key(key: str, reserved: set | None = None) -> str:
     reserved 由调用方补：这里只列「一定会撞」的内置指令，管理命令那套动词
     （状态/设置/群…）在 bot_admin 里，模块之间不互相 import，所以由调用方传。
     """
-    key = (key or "").strip()
+    key = normalize(key)
     if not key:
         return "关键词不能为空"
     if len(key) > KEY_MAX:
@@ -126,7 +144,7 @@ class Store:
                 f.write(data)
         except OSError as e:
             return False, f"存图失败：{e}"
-        key = key.strip()
+        key = normalize(key)
         replaced = key in self.data
         self.data[key] = {"file": name, "by": str(by or ""), "at": time.time(),
                           "hits": int((self.data.get(key) or {}).get("hits") or 0)}
@@ -134,7 +152,7 @@ class Store:
         return True, ("换好了" if replaced else "记下了")
 
     def delete(self, key: str) -> tuple[bool, str]:
-        key = (key or "").strip()
+        key = normalize(key)
         item = self.data.pop(key, None)
         if not item:
             return False, f"没有「{key}」这个词"
@@ -144,7 +162,7 @@ class Store:
         return True, f"删掉了「{key}」"
 
     def get(self, key: str) -> dict | None:
-        return self.data.get((key or "").strip())
+        return self.data.get(normalize(key))
 
     def bump(self, key: str) -> None:
         """命中次数 +1。
@@ -174,7 +192,7 @@ class Store:
         return sorted(self.data)
 
     def has(self, key: str) -> bool:
-        return (key or "").strip() in self.data
+        return normalize(key) in self.data
 
     def orphan_files(self) -> list[str]:
         """目录里没有任何关键词指着、体积还占着的图。
