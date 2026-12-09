@@ -131,9 +131,13 @@ SET_KEYS = {
     "精力衰减": "energy.decay_per_hour", "夜里精力": "energy.night_gain_per_hour",
     # 性格档：说的是提示词里那几行脾气，外形和记忆不变
     "性格": "persona.style", "人格": "persona.style", "脾气": "persona.style",
-    # 表情包也可以当普通配置项改，和 #表情包 是同一个开关
+    # 表情包三项概率。新项名字必须带「图」字：「偷吃概率」早就是
+    # persona.snack_talk_chance（偷吃完嘟囔的概率），「冒泡概率」早先是
+    # chatter 的近邻称呼。同名后写会覆盖前面的字典项，把旧入口顶掉——
+    # 用户报的就是这个。旧别名保持原样，新项只加新名字。
     "表情包概率": "meme.chance", "表情概率": "meme.chance",
-    "冒泡概率": "meme.chance_idle", "偷吃概率": "meme.chance_sneak",
+    "冒泡图概率": "meme.chance_idle", "偷吃图概率": "meme.chance_sneak",
+    "冒泡出图": "meme.chance_idle", "偷吃出图": "meme.chance_sneak",
     # 自定义图：开关和同词冷却
     "图库": "custom.enabled", "自定义图": "custom.enabled",
     "图冷却": "custom.cooldown_s", "图间隔": "custom.cooldown_s",
@@ -146,7 +150,10 @@ SET_KEYS = {
     "连回": "follow.max_reply", "连回上限": "follow.max_reply",
     "窗口": "follow.life_max_min", "窗口分钟": "follow.life_max_min",
     "主人物": "follow.lead_idle_s", "空档": "follow.lead_idle_s",
-    "插话": "follow.join", "让别人插话": "follow.join",
+    # 「插话」从 1.4.1 起就是 follow.join，把 chatter.enabled 的旧名顶掉了。
+    # 这里恢复：chatter.enabled 有「主动」当正名，但「插话」在帮助和老配置里
+    # 都指向它；follow.join 改用「让别人插话」这组名字，语义也更准。
+    "让别人插话": "follow.join", "允许插话": "follow.join",
     # 被 @ 时判关联的门槛：这一轮连回了几条才值得为「不被打断」花一次调用
     "判关联": "follow.join_min_reply", "关联门槛": "follow.join_min_reply",
     "跟聊频率": "follow.max_per_hour",
@@ -217,6 +224,7 @@ HELP = """设置命令（只有管理号能用，且只在私聊生效；群里�
 #设置 偷吃线 28   低于几碗才自己找吃的（默认 28，和「偷吃上限」配对）
 #设置 偷吃上限 28  偷吃最多补到几碗（和上面分开：想「10 碗才吃、能吃多高」就拆着调）
 #设置 偷吃概率 0.3  偷吃完在群里嘟囔一句的概率（0 = 只吃不吭声；台词从 25 条里随机抽）
+#设置 偷吃图概率 0.5  偷吃时用表情包代替嘟囔的概率（和上面那条不是一回事）
 #设置 偷吃台词 开  改成让模型临场编一句（默认关，从本地文案池随机抽）
 #设置 夜耗 5      夜里（默认 0-10 点）几小时掉一碗；白天看「掉饭」
 #设置 精力恢复 0.05  每条真人消息回多少精力（默认 0.05；要它更精神就往上调）
@@ -1207,11 +1215,13 @@ class Admin:
             return self._apply(fn_cur)
 
         NUM = {"概率": "meme.chance", "chance": "meme.chance",
-               # 三种场合分开调。别名给足：「冒泡概率」「偷吃概率」最直白，
-               # 也有 idle/sneak 给习惯英文配置项的人。
-               "冒泡概率": "meme.chance_idle", "冒泡": "meme.chance_idle",
+               # 三种场合分开调。这里是在 #表情包 命令内部，词只跟本命令的
+               # 子命令表比，不会撞 #设置。但短名「偷吃/冒泡」跟 #设置 的
+               # 同名项意思完全不同（那边是嘟囔开关/冒泡分钟），所以只留
+               # 带「概率」的名字，短名不收——免得记混。
+               "冒泡概率": "meme.chance_idle",
                "idle概率": "meme.chance_idle", "idle": "meme.chance_idle",
-               "偷吃概率": "meme.chance_sneak", "偷吃": "meme.chance_sneak",
+               "偷吃概率": "meme.chance_sneak",
                "sneak概率": "meme.chance_sneak", "sneak": "meme.chance_sneak",
                "字数": "meme.max_chars", "上限": "meme.max_per_hour",
                "冷却": "meme.cooldown_s"}
@@ -1221,7 +1231,9 @@ class Admin:
                     "#表情包 关 / 开     开关\n"
                     "#表情包 概率 0.3    被叫/接话时换图的比例（默认 0.18）\n"
                     "#表情包 冒泡概率 0.5  自己冒泡时换图的比例（默认 0.5）\n"
-                    "#表情包 偷吃概率 0.5  偷吃嘟囔时换图的比例（默认 0.5）\n"
+                    "#表情包 偷吃概率 0.5  偷吃时换图的比例（默认 0.5）\n"
+                    "#设置 偷吃概率 0.3    ← 是另一项：嘟囔出声概率，别混\n"
+                    "#设置 冒泡图概率 0.5 / 偷吃图概率 0.5  也能从 #设置 改出图概率\n"
                     "#表情包 上限 3      每群每小时最多几张\n"
                     "#表情包 冷却 240    同群两张图至少隔几秒\n"
                     "#表情包 全量 / 精选  换挑图用的池子（全量靠标题，精选逐张看过）\n"

@@ -207,6 +207,53 @@ ok(B.DEFAULTS["meme"]["max_per_hour"] == 3, "平时上限 3 张/时")
 ok(B.DEFAULTS["meme"]["max_idle_per_hour"] == 2, "冒泡上限 2 张/时")
 ok(B.DEFAULTS["meme"]["max_sneak_per_hour"] == 2, "偷吃上限 2 张/时")
 
+print("\n12. 别名不能顶掉旧指令（用户报的 bug）")
+# Python dict 后写的同名 key 会覆盖前面的。新增表情包概率时把
+# SET_KEYS 里「偷吃概率」的旧含义（嘟囔概率）顶掉了。这组断言同时看：
+# ① SET_KEYS 里没有重复键；② 新旧命令各指自己的配置点。
+import ast as _ast
+_src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                         "bot_admin.py"), encoding="utf-8").read()
+_tree = _ast.parse(_src)
+_dups = []
+for _node in _ast.walk(_tree):
+    if not isinstance(_node, _ast.Assign):
+        continue
+    for _t in _node.targets:
+        if not isinstance(_t, _ast.Name) or _t.id != "SET_KEYS":
+            continue
+        _seen = set()
+        for _k in _node.value.keys:
+            if isinstance(_k, _ast.Constant) and isinstance(_k.value, str):
+                if _k.value in _seen:
+                    _dups.append(_k.value)
+                _seen.add(_k.value)
+ok(not _dups, "SET_KEYS 没有同名 key（不会静默覆盖）", str(_dups))
+
+import bot_admin as BA
+ok(BA.SET_KEYS.get("偷吃概率") == "persona.snack_talk_chance",
+   "「偷吃概率」仍是嘟囔概率（旧功能没被顶掉）", BA.SET_KEYS.get("偷吃概率"))
+ok(BA.SET_KEYS.get("冒泡") == "chatter.idle_minutes",
+   "「冒泡」仍是冒泡分钟（旧功能没被顶掉）", BA.SET_KEYS.get("冒泡"))
+ok(BA.SET_KEYS.get("插话") == "chatter.enabled",
+   "「插话」仍是接话总开关（1.4.1 起被顶掉的旧功能已恢复）", BA.SET_KEYS.get("插话"))
+ok(BA.SET_KEYS.get("偷吃图概率") == "meme.chance_sneak",
+   "新的出图概率用带「图」的名字（不撞旧的）")
+ok(BA.SET_KEYS.get("冒泡图概率") == "meme.chance_idle", "冒泡出图概率也不撞旧名")
+
+# 两条路径真跑一遍：#设置 改旧的，#表情包 改新的
+da = tempfile.mkdtemp()
+ca = B.Config.load(os.path.join(da, "c.json"))
+ca.put("admins", ["100000001"])
+called = []
+admin = BA.Admin(ca, ca.path, dry_run=True)
+admin._set = lambda args, private=False: (called.append(args) or "OK")
+admin._meme = lambda args, qq="": (called.append(("meme",) + tuple(args)) or "OK")
+called.clear(); admin.run("100000001", "设置 偷吃概率 0.9", private=True)
+ok(called == [["偷吃概率", "0.9"]], "#设置 偷吃概率 走 _set（参数原样传下去）", str(called))
+called.clear(); admin.run("100000001", "表情包 偷吃概率 0.9", private=True)
+ok(called and called[0][0] == "meme", "#表情包 偷吃概率 走 _meme（两条路互不干扰）", str(called))
+
 print()
 if fails:
     print(f"{len(fails)} 项失败：")
