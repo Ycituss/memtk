@@ -231,13 +231,60 @@ STR_KEYS = {
 # 「清空」的几种说法：清掉后回落到环境变量 / 内置默认
 CLEAR_WORDS = {"空", "清空", "默认", "-", "none", "null", '""', "''"}
 
+# BOOL / STR 项没有 label 字段（NUM_RULES 才有），#可调 里光秃秃一个
+# 「开 / 关」看不出管什么。这里补一份说明，和 NUM_RULES 的 label 一起用。
+# 写法按「现在是什么状态」而不是「开了会怎样」——第一行已经显示了当前值，
+# 说明接着往下说才不重复。
+TUNABLE_DESC = {
+    "record.enabled": "是否把群聊写进记忆库",
+    "record.all": "记全部消息还是只记 @ 我的",
+    "chatter.enabled": "没人叫时要不要主动接话",
+    "chatter.judge": "接话前要不要先问模型判断",
+    "chatter.echo_enabled": "别人刷同一句话时跟着复读",
+    "portrait.enabled": "是否采集人物画像",
+    "portrait.inject": "是否把画像注入提示词（记归记）",
+    "portrait.self_enabled": "是否让模型定期总结自己的处境",
+    "persona.bowl_affects": "白饭多少要不要影响语气",
+    "persona.snack_enabled": "饿着没人喂时是否自己加饭",
+    "persona.snack_talk_llm": "偷吃台词让模型现编还是从本地池抽",
+    "energy.enabled": "精力系统是否生效",
+    "merge.enabled": "群友连发短句是否合并成一次回答",
+    "meme.enabled": "短回复是否可以换成表情包",
+    "meme.story_online": "查梗文案时是否先联网抓",
+    "follow.enabled": "聊起来后不 @ 是否也接着回",
+    "follow.hard": "窗口里是否强制接话（不管关联）",
+    "follow.judge": "窗口中的话是否判关联",
+    "follow.join": "有窗口时别人能不能被判进来",
+    "follow.lead_judge": "主人物说话时是否也判关联",
+    "reply.embed": "检索时是否用向量（要先回填）",
+    "reply.quote_as_at": "引用回复算不算在叫我",
+    "reply.person_facts": "问「我是谁」时是否读事实卡",
+    "log.recv": "每条群消息打一行收信日志",
+    "log.at_probe": "@ 没认出来时打近似号提示",
+    "custom.enabled": "自定义图功能是否开",
+    "expression.enabled": "是否把学到的说话样子注入",
+    "expression.inject": "表达库是否参与生成",
+    "llm.api_key": "模型密钥，只显示前后几位",
+    "llm.base_url": "接口地址，留空跟随环境变量",
+    "llm.model": "模型名，留空跟随环境变量",
+    "llm.embed_model": "向量模型名，留空不启用向量",
+    "record.group": "记忆库归属哪个群（多群隔离）",
+    "reply.quote": "回复是否带引用原消息",
+    "persona.style": "性格档：乖巧或傲娇",
+}
+
 # #可调 的分组。按配置路径前缀切，不另存一份「可改项清单」——
 # 那份清单要是手写，加配置项时必然漏，而且当前值会过时。
 # 这里只分组，具体项目从 NUM_RULES / BOOL_PATHS / STR_KEYS 现算。
 TUNABLE_GROUPS = [
     ("回复", ("reply.",), "检索、字数、冷却、引用、示例"),
-    ("接话", ("chatter.", "follow.", "merge."), "主动接话、窗口、复读、连发合并"),
-    ("白饭", ("persona.", "energy."), "饭量、偷吃、精力"),
+    ("接话", ("chatter.",), "接话概率、复读、静音时段"),
+    ("窗口", ("follow.", "merge."), "聊起来之后：窗口、连回、插话、合并"),
+    ("白饭", ("persona.bowl", "persona.feed", "persona.night", "persona.per_reply",
+              "persona.style", "persona.va", "persona.decay_hours", "persona.weak_below"),
+     "饭量、投喂、昼夜、性格"),
+    ("偷吃", ("persona.snack",), "偷吃线、间隔、嘟囔概率"),
+    ("精力", ("energy.",), "精力的恢复、消耗、昼夜"),
     ("表情", ("meme.",), "表情包概率、上限、冷却"),
     ("画像", ("portrait.", "expression."), "词表、注入、表达"),
     ("记忆", ("record.",), "记录范围、归属群、整理"),
@@ -980,9 +1027,17 @@ class Admin:
             name = self._tunable_alias(p)
             val = self._tunable_value(p)
             hint = self._tunable_hint(p)
+            # 说明从两处来：NUM_RULES 自带 label；BOOL/STR 用 TUNABLE_DESC。
+            # 没有说明的项不硬凑——空着比编一句错话强。
+            desc = ""
+            rule = NUM_RULES.get(p)
+            if rule:
+                desc = rule[3]
+            if not desc:
+                desc = TUNABLE_DESC.get(p, "")
             lines.append(f"  {name:<10s} {val:<14s} {hint}")
-            if p not in NUM_RULES and p not in BOOL_PATHS and p not in STR_KEYS:
-                lines[-1] += f"   [{p}]"
+            if desc:
+                lines.append(f"      {desc}")
         lines.append("")
         lines.append("改完立刻生效；发 #状态 看整体。")
         return "\n".join(lines)

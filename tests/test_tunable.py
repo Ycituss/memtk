@@ -110,6 +110,36 @@ for name, _pf, _desc in BA.TUNABLE_GROUPS:
 ok(True, "所有数值示例都能直接照抄（不在范围内的已单独报 FAIL）")
 
 print("\n6. 别名表健康")
+# 每项都要有说明，否则 #可调 里只有「开/关」和一串数字，看不出管什么
+allp = set(B.NUM_RULES) | set(B.BOOL_PATHS) | set(BA.STR_KEYS)
+no_desc = sorted(p for p in allp
+                 if not (B.NUM_RULES.get(p, ("", "", "", ""))[3]
+                         or BA.TUNABLE_DESC.get(p, "")))
+ok(not no_desc, f"全部 {len(allp)} 项都有说明", f"没说明的：{no_desc}")
+
+# 分组之间不能重复归属，也不能漏项
+from collections import Counter
+cnt = Counter()
+for name, prefs, _desc in BA.TUNABLE_GROUPS:
+    for p in allp:
+        if p.startswith(prefs):
+            cnt[p] += 1
+multi = [p for p, c in cnt.items() if c > 1]
+ok(not multi, "没有项被分到两个组", str(multi))
+orphan = sorted(allp - set(cnt))
+ok(not orphan, "没有项漏出所有分组（其他组兜底也算）", str(orphan))
+
+# 任意一组的输出里，每个项目下面都得跟着一行说明
+for name, _prefs, _desc in BA.TUNABLE_GROUPS[:3]:
+    out = cmd(f"可调 {name}").splitlines()
+    # 改法行以 #设置/#性格 开头，下一行必须是缩进说明
+    bad = []
+    for i, line in enumerate(out[:-1]):
+        if "#设置 " in line or "#性格 " in line:
+            if not (i + 1 < len(out) and out[i + 1].startswith("      ")):
+                bad.append(line.strip())
+    ok(not bad, f"「{name}」组的每项都有说明行", str(bad[:3]))
+
 src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "bot_admin.py"), encoding="utf-8").read()
 tree = ast.parse(src)
