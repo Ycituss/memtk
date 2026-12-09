@@ -538,7 +538,7 @@ ok(not seen, "多图触发同样不记库不开窗", str(seen))
 
 # ── 5. 配置 ─────────────────────────────────────────────
 print("配置")
-ok(B.CONFIG_VERSION == 20, "配置版本升到 20（新增 custom 段）")
+ok(B.CONFIG_VERSION == 21, "配置版本升到 21（custom 段 + 两类表情包概率）")
 # 默认值直接查 DEFAULTS，别查 cfg：前面几组用例改过同一项，查 cfg 是查不出默认的
 ok(B.DEFAULTS["custom"]["enabled"] is True, "自定义图默认开")
 ok(B.DEFAULTS["custom"]["cooldown_s"] == 0, "默认不冷却（严格边界下他自己点的就是这个词）")

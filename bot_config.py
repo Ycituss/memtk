@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 20
+CONFIG_VERSION = 21
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -158,9 +158,18 @@ DEFAULTS = {
     # 只在短回复上用（长回答换成图，信息就丢了），所以有 max_chars 这道闸。
     "meme": {
         "enabled": True,
-        "chance": 0.18,        # 短回复里用表情包代替文字的比例
+        # 三种场合各自的概率，互不干扰。为什么分开：偷吃/冒泡本来就一天几次，
+        # 跟「被 @ 的回复」用同一个 18% 就变成几天都见不到一张图，
+        # 用户报的就是这个。分开之后各自能调，也不用为了偷吃把平时刷屏。
+        "chance": 0.18,        # 被叫 / 接话 / 投喂：短回复里换成图的比例
+        "chance_idle": 0.5,    # 自己冒泡：本来一天没几句，概率给高些
+        "chance_sneak": 0.5,   # 偷吃嘟囔：一天几次，给高些才看得到
         "max_chars": 24,       # 超过这么多字的回答不用图（信息会丢）
-        "max_per_hour": 3,     # 每群每小时最多几张，防刷屏
+        # 每小时上限也分开。偷吃/冒泡一天没几次，跟平时共用一个上限会被
+        # 平时的话把额度占光——概率调再高也发不出来（用户报的就是这个）。
+        "max_per_hour": 3,
+        "max_idle_per_hour": 2,
+        "max_sneak_per_hour": 2,
         "cooldown_s": 240,     # 同一个群两张图之间至少隔这么久
         # 挑图的池子：curated = 逐张看过画面的 36 张（默认，稳）；
         # all = 目录里 1000 多张（标题能认出情绪的都在里面，但没人看过画面）。
@@ -438,8 +447,12 @@ NUM_RULES = {
     "energy.low": (float, 0.0, 1.0, "精力「累」的阈值"),
     "energy.high": (float, 0.0, 1.0, "精力「精神」的阈值"),
     "meme.chance": (float, 0.0, 1.0, "用表情包代替文字的比例"),
+    "meme.chance_idle": (float, 0.0, 1.0, "冒泡时用表情包的比例"),
+    "meme.chance_sneak": (float, 0.0, 1.0, "偷吃时用表情包的比例"),
     "meme.max_chars": (int, 0, 200, "超过多少字就不换成图"),
     "meme.max_per_hour": (int, 0, 60, "每群每小时最多几张表情包"),
+    "meme.max_idle_per_hour": (int, 0, 60, "每群每小时最多几张冒泡表情包"),
+    "meme.max_sneak_per_hour": (int, 0, 60, "每群每小时最多几张偷吃表情包"),
     "meme.cooldown_s": (int, 0, 3600, "同群两张表情包的间隔秒数"),
     "veg.cache_min": (int, 0, 240, "菜价缓存几分钟"),
     "custom.cooldown_s": (int, 0, 3600, "同一个自定义词两次发图的间隔秒数"),

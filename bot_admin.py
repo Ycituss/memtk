@@ -133,6 +133,7 @@ SET_KEYS = {
     "性格": "persona.style", "人格": "persona.style", "脾气": "persona.style",
     # 表情包也可以当普通配置项改，和 #表情包 是同一个开关
     "表情包概率": "meme.chance", "表情概率": "meme.chance",
+    "冒泡概率": "meme.chance_idle", "偷吃概率": "meme.chance_sneak",
     # 自定义图：开关和同词冷却
     "图库": "custom.enabled", "自定义图": "custom.enabled",
     "图冷却": "custom.cooldown_s", "图间隔": "custom.cooldown_s",
@@ -1147,15 +1148,19 @@ class Admin:
                     i2 = self.meme_info() or {}
                 except Exception:
                     i2 = {}
+            pc = lambda k, d: int(float(i2.get(k, d) or 0) * 100)
             lines = [f"表情包：{'开' if self.cfg.get('meme.enabled', True) else '关'}"
-                     f"（{int(float(self.cfg.get('meme.chance', 0.18) or 0) * 100)}% 的短回复会换成图）"]
+                     f"（平时 {pc('chance', 0.18)}% ／ 冒泡 {pc('chance_idle', 0.5)}%"
+                     f" ／ 偷吃 {pc('chance_sneak', 0.5)}%）"]
             pool = i2.get("pool") or "curated"
             lines.append(f"池子：{'精选（逐张看过）' if pool == 'curated' else '全量（只看标题）'}"
                          f" {i2.get('pool_size', 0)} 张"
                          f"（目录共 {i2.get('catalog', 0)} 张）")
-            lines.append(f"触发：回复 ≤{int(self.cfg.get('meme.max_chars', 24) or 0)} 字"
-                         f" · 同群 {int(self.cfg.get('meme.cooldown_s', 240) or 0)}s 一次"
-                         f" · 每小时最多 {int(self.cfg.get('meme.max_per_hour', 3) or 0)} 张")
+            lines.append(f"触发：回复/接话/冒泡/偷吃 ≤{int(self.cfg.get('meme.max_chars', 24) or 0)} 字"
+                         f" · 同群 {int(self.cfg.get('meme.cooldown_s', 240) or 0)}s 一次")
+            lines.append(f"上限/时：平时 {i2.get('max_per_hour', 3)} 张"
+                         f" · 冒泡 {i2.get('max_idle_per_hour', 2)} 张"
+                         f" · 偷吃 {i2.get('max_sneak_per_hour', 2)} 张（各自分开）")
             if i2:
                 sc = "、".join(f"{k}{v}" for k, v in (i2.get("scenes") or {}).items())
                 lines.append(f"可用的图：{i2.get('total', 0)} 张（{sc}）")
@@ -1202,13 +1207,21 @@ class Admin:
             return self._apply(fn_cur)
 
         NUM = {"概率": "meme.chance", "chance": "meme.chance",
+               # 三种场合分开调。别名给足：「冒泡概率」「偷吃概率」最直白，
+               # 也有 idle/sneak 给习惯英文配置项的人。
+               "冒泡概率": "meme.chance_idle", "冒泡": "meme.chance_idle",
+               "idle概率": "meme.chance_idle", "idle": "meme.chance_idle",
+               "偷吃概率": "meme.chance_sneak", "偷吃": "meme.chance_sneak",
+               "sneak概率": "meme.chance_sneak", "sneak": "meme.chance_sneak",
                "字数": "meme.max_chars", "上限": "meme.max_per_hour",
                "冷却": "meme.cooldown_s"}
         path = NUM.get(key)
         if not path:
             return ("#表情包            看现状\n"
                     "#表情包 关 / 开     开关\n"
-                    "#表情包 概率 0.3    短回复里换成图的比例\n"
+                    "#表情包 概率 0.3    被叫/接话时换图的比例（默认 0.18）\n"
+                    "#表情包 冒泡概率 0.5  自己冒泡时换图的比例（默认 0.5）\n"
+                    "#表情包 偷吃概率 0.5  偷吃嘟囔时换图的比例（默认 0.5）\n"
                     "#表情包 上限 3      每群每小时最多几张\n"
                     "#表情包 冷却 240    同群两张图至少隔几秒\n"
                     "#表情包 全量 / 精选  换挑图用的池子（全量靠标题，精选逐张看过）\n"

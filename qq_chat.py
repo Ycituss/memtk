@@ -551,7 +551,9 @@ class Bot:
         self._sneak_recent: deque = deque(maxlen=6)
         # 表情包：最近用过的编号（避免连着两张一样），以及每群的发送时间和计数
         self._meme_recent: deque = deque(maxlen=8)
-        self._meme_hist: dict[str, list[float]] = {}
+        self._meme_hist: dict[str, list[float]] = {}          # 平时（回复/接话）
+        self._meme_hist_idle: dict[str, list[float]] = {}     # 冒泡
+        self._meme_hist_sneak: dict[str, list[float]] = {}    # 偷吃
         self._meme_last: dict[str, float] = {}
         # 每个群最后发出去的是哪张（编号）。被追问「这什么梗」时要用到它，
         # 不落盘：重启后那张图的上下文已经断了，记着也没意义。
@@ -1514,13 +1516,27 @@ class Bot:
         return line
 
     def say_snack(self, gid: str, amount: float) -> bool:
-        """偷吃被撞见时，从池子里抽一句直发。返回是否发出去。
+        """偷吃被撞见时出声。返回是否发出去。
 
         不走模型是刻意的：这条消息本身没有任何信息量（它刚偷吃完，不需要
-        理解谁说了什么），走模型只会多掏一次调用并稳定复读同一句。直接发
-        本地文案，可控、免费、不会重复。
+        理解谁说了什么），走模型只会多掏一次调用并稳定复读同一句。
+
+        默认发本地文案（抽一条没在最近用过的），偶尔换成一张吃饭表情包——
+        走和回复同一套 maybe_meme 频控，所以不会和别的发言挤在一起刷屏。
+        抽到图时台词不抽（抽了也没发，白占一次「最近用过」的位置）。
         """
         text = self.pick_sneak_line()
+        # sneak 固定吃饭场景，ans_text 传台词只是为了长度闸有个东西可量。
+        # 抽中就不发文字了，一张图代替嘟囔。
+        stem = self.maybe_meme(gid, "sneak", text)
+        if stem:
+            title = MEME.title_of(stem) or MEME.NOTE_OF.get(stem, "")
+            self.persona.push_ctx(gid, "我", f"（发了个表情包：{title}）",
+                                  time.time(), "bot")
+            self.persona.save()
+            print(f"  [snack] 自己吃了 {amount:g} 碗，发了张吃饭表情包 #{stem}")
+            return True
+
         rid = self.reply(gid, text)
         if not rid:
             print(f"  [snack] 嘟囔没发出去（{text}）")
@@ -2168,7 +2184,9 @@ class Bot:
         哪怕它刚好在闹情绪；否则图跟场景对不上，比不发图更奇怪。
         """
         t = ans_text or ""
-        if mode == "feed" or any(w in t for w in ("饿", "饭", "吃", "投喂")):
+        # 偷吃和投喂都是「饭」这件事，必须吃饭图：偷吃完配一张发呆图，
+        # 看着就不像刚偷了嘴，倒像在想事情。
+        if mode in ("feed", "sneak") or any(w in t for w in ("饿", "饭", "吃", "投喂")):
             return "eat"
         if any(w in t for w in ("困", "睡", "打盹")):
             return "sleepy"
@@ -2199,20 +2217,31 @@ class Bot:
         """判定这次要不要用图回复。返回场景名，空串 = 不用。
 
         四道闸，从便宜到贵：
-          1. 开关 / 场合：只在这五种「说话」里用，偷吃嘟囔和冒泡有它们自己的调子；
+          1. 开关 / 场合：只在「说话」里用；偷吃嘟囔（sneak）和冒泡（idle）
+             原来被排除，用户反馈几天没见自主用图，现已放进来——但偷吃走的是
+             本地文案池直发，另有一条路径在 say_snack() 里判。
           2. 长度：长回答换成图，等于把内容吞了；
           3. 概率：默认 18%，不求「每条都发图」，只求偶尔像人；
           4. 频控：同群冷却 + 每小时上限，防一个人连着问几句就被刷屏。
         """
         if not self.cfg.get("meme.enabled", True):
             return ""
-        if mode not in ("reply", "follow", "join", "chatter", "feed"):
+        if mode not in ("reply", "follow", "join", "chatter", "feed",
+                        "idle", "sneak"):
             return ""
         if not ans_text:
             return ""
         if len(ans_text) > int(self.cfg.get("meme.max_chars", 24)):
             return ""
-        if random.random() > float(self.cfg.get("meme.chance", 0.18) or 0):
+        # 三种场合各自的概率：平时 18%，冒泡/偷吃默认 50%。
+        # 它们本来一天没几次，跟平时共用 18% 就会「几天看不到一张图」。
+        if mode == "idle":
+            chance = float(self.cfg.get("meme.chance_idle", 0.5) or 0)
+        elif mode == "sneak":
+            chance = float(self.cfg.get("meme.chance_sneak", 0.5) or 0)
+        else:
+            chance = float(self.cfg.get("meme.chance", 0.18) or 0)
+        if random.random() > chance:
             return ""
         now = time.time() if now is None else now
         gid = str(gid)
@@ -2220,27 +2249,48 @@ class Bot:
         last = float(self._meme_last.get(gid) or 0)
         if cool > 0 and now - last < cool:
             return ""
-        cap = int(self.cfg.get("meme.max_per_hour", 3) or 0)
-        hist = [t for t in (self._meme_hist.get(gid) or []) if now - t < 3600]
-        self._meme_hist[gid] = hist
+        # 上限按场合分开记。偷吃/冒泡本来一天没几次，跟平时共用一个
+        # 「每小时 3 张」会被平时的发言占光额度，概率调再高也出不来。
+        # 冷却仍然共用（防刷屏是全局的事），只把额度拆开。
+        if mode == "idle":
+            cap = int(self.cfg.get("meme.max_idle_per_hour", 2) or 0)
+            bucket = self._meme_hist_idle
+        elif mode == "sneak":
+            cap = int(self.cfg.get("meme.max_sneak_per_hour", 2) or 0)
+            bucket = self._meme_hist_sneak
+        else:
+            cap = int(self.cfg.get("meme.max_per_hour", 3) or 0)
+            bucket = self._meme_hist
+        hist = [t for t in bucket.get(gid, []) if now - t < 3600]
+        bucket[gid] = hist
         if cap > 0 and len(hist) >= cap:
             return ""
         return self.pick_meme_scene(gid, mode, ans_text)
 
-    def maybe_meme(self, gid: str, mode: str, ans_text: str) -> bool:
-        """能用图就用图回，返回是否已经发出去（发出去就别再发文字了）。"""
+    def maybe_meme(self, gid: str, mode: str, ans_text: str) -> str:
+        """能用图就用图回，返回发出去的编号；空串 = 没发（调用方照常发文字）。
+
+        返回编号而不是 bool：调用方要拿它写「我刚才发的是哪张」的上下文记号。
+        原来这里返回 bool、调用方却去读一个从未赋值的局部变量 `stem`——表情包
+        一旦抽中就会 NameError（1.7.0 起就有），图发出去了但扣饭/入库/上下文
+        全断，工作线程还打一串异常。让返回值把编号带出来，是最小的修法。
+        """
         scene = self.meme_gate(gid, mode, ans_text)
         if not scene:
-            return False
+            return ""
         stem = self.pick_meme(scene)
         if not self.send_meme(gid, stem):
-            return False
+            return ""
         now = time.time()
-        self._meme_last[str(gid)] = now
-        self._meme_last_sent[str(gid)] = stem
-        self._meme_hist.setdefault(str(gid), []).append(now)
+        g = str(gid)
+        self._meme_last[g] = now
+        self._meme_last_sent[g] = stem
+        # 记到对应场合的桶里，和 meme_gate 读的是同一份，否则上限永远不生效
+        bucket = (self._meme_hist_idle if mode == "idle" else
+                  self._meme_hist_sneak if mode == "sneak" else self._meme_hist)
+        bucket.setdefault(g, []).append(now)
         self.meme_sent = getattr(self, "meme_sent", 0) + 1
-        return True
+        return stem
 
     def story_cache_dir(self) -> str:
         return os.path.join(self.meme_dir(), "story")
@@ -2350,8 +2400,12 @@ class Bot:
         return {
             "enabled": bool(self.cfg.get("meme.enabled", True)),
             "chance": float(self.cfg.get("meme.chance", 0.18) or 0),
+            "chance_idle": float(self.cfg.get("meme.chance_idle", 0.5) or 0),
+            "chance_sneak": float(self.cfg.get("meme.chance_sneak", 0.5) or 0),
             "max_chars": int(self.cfg.get("meme.max_chars", 24) or 0),
             "max_per_hour": int(self.cfg.get("meme.max_per_hour", 3) or 0),
+            "max_idle_per_hour": int(self.cfg.get("meme.max_idle_per_hour", 2) or 0),
+            "max_sneak_per_hour": int(self.cfg.get("meme.max_sneak_per_hour", 2) or 0),
             "cooldown_s": int(self.cfg.get("meme.cooldown_s", 240) or 0),
             "total": len(MEME.STEMS),
             "pool": str(self.cfg.get("meme.pool", "curated") or "curated"),
@@ -3533,7 +3587,8 @@ class Bot:
             return False
         # 偶尔用一张表情包代替这句话。放在发文字之前判断：图发出去了就不该
         # 再补一条同义的文字，那样等于一句话说两遍。
-        if self.maybe_meme(gid, mode, ans_text):
+        stem = self.maybe_meme(gid, mode, ans_text)
+        if stem:
             if self.profile:
                 self.profile.note_got(gid, qq)
             self.charge_bowl(gid, fed, why="偷吃" if mode == "sneak" else "投喂")
