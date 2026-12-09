@@ -38,6 +38,10 @@ except Exception:
 VERBS = {
     "帮助": "help", "help": "help", "?": "help", "？": "help", "菜单": "help",
     "状态": "status", "status": "status",
+    # 可调：所有能改的值，带当前值和调整命令。和帮助分工——
+    # 帮助管「有哪些命令」，这个管「哪些值能改、现在多少、怎么改」。
+    "可调": "tunable", "可改": "tunable", "配置项": "tunable",
+    "选项": "tunable", "tunable": "tunable",
     "群": "group", "group": "group", "群组": "group",
     "记录": "record", "record": "record",
     "设置": "set", "set": "set",
@@ -121,6 +125,13 @@ SET_KEYS = {
     # 白饭自愈：饿着又没人喂的时候，隔 40 分钟~2 小时自己偷吃 3~8 碗（夜里不吃）
     "偷吃": "persona.snack_enabled", "自愈": "persona.snack_enabled",
     "偷吃线": "persona.snack_below", "偷吃上限": "persona.snack_cap",
+    "开口间隔": "persona.snack_talk_gap_min",
+    # 白饭组剩下的英文项：这些原来只能写全路径，#可调 里显示成英文没法用
+    "饭量起点": "persona.bowl_start", "投喂间隔": "persona.feed_gap_s",
+    "随口投喂": "persona.feed_text", "每句扣饭": "persona.per_reply",
+    "夜里起": "persona.night_from", "夜里止": "persona.night_to",
+    "偷吃最少": "persona.snack_amount_min", "偷吃最多": "persona.snack_amount_max",
+    "偷吃间隔最短": "persona.snack_gap_min", "偷吃间隔最长": "persona.snack_gap_max",
     "偷吃概率": "persona.snack_talk_chance",
     "偷吃台词": "persona.snack_talk_llm",   # 开 = 让模型临场编（默认从文案池抽）
     # 夜里的自然消耗（默认 0-10 点，5 小时掉一碗）
@@ -129,6 +140,7 @@ SET_KEYS = {
     "精力": "energy.enabled", "精力开关": "energy.enabled",
     "精力恢复": "energy.per_msg", "精力消耗": "energy.per_reply",
     "精力衰减": "energy.decay_per_hour", "夜里精力": "energy.night_gain_per_hour",
+    "精力起点": "energy.start", "精神线": "energy.high", "疲累线": "energy.low",
     # 性格档：说的是提示词里那几行脾气，外形和记忆不变
     "性格": "persona.style", "人格": "persona.style", "脾气": "persona.style",
     # 表情包三项概率。新项名字必须带「图」字：「偷吃概率」早就是
@@ -138,6 +150,21 @@ SET_KEYS = {
     "表情包概率": "meme.chance", "表情概率": "meme.chance",
     "冒泡图概率": "meme.chance_idle", "偷吃图概率": "meme.chance_sneak",
     "冒泡出图": "meme.chance_idle", "偷吃出图": "meme.chance_sneak",
+    # 表情包剩下几项原来只能写全路径，#可调 里显示成英文看不懂，补齐
+    "表情开关": "meme.enabled", "表情上限": "meme.max_per_hour",
+    "冒泡图上限": "meme.max_idle_per_hour", "偷吃图上限": "meme.max_sneak_per_hour",
+    "表情字数": "meme.max_chars", "表情冷却": "meme.cooldown_s",
+    "梗文案联网": "meme.story_online",
+    # 记录与记忆：这几个原来只能写全路径，#可调 里是英文
+    "记录开关": "record.enabled", "记录范围": "record.all",
+    "记忆整理阈值": "record.consolidate_floor",
+    "记忆整理半衰期": "record.consolidate_half_life",
+    # 向量检索（是否把向量拼进提示词）
+    "向量注入": "reply.embed",
+    # 菜价
+    "菜价缓存": "veg.cache_min",
+    # @ 探针：排查「明明 @ 了却没认出来」时打开
+    "@探针": "log.at_probe",
     # 自定义图：开关和同词冷却
     "图库": "custom.enabled", "自定义图": "custom.enabled",
     "图冷却": "custom.cooldown_s", "图间隔": "custom.cooldown_s",
@@ -157,6 +184,9 @@ SET_KEYS = {
     # 被 @ 时判关联的门槛：这一轮连回了几条才值得为「不被打断」花一次调用
     "判关联": "follow.join_min_reply", "关联门槛": "follow.join_min_reply",
     "跟聊频率": "follow.max_per_hour",
+    "窗口上限": "follow.abs_max", "接话概率": "follow.chance",
+    "跟聊硬判": "follow.hard", "跟聊判断": "follow.judge",
+    "主人物判断": "follow.lead_judge", "短句长度": "merge.fast_len",
     # 引用回复三档：auto / always / never
     "引用": "reply.quote", "引用方式": "reply.quote",
     # 排查用：把每条群消息打一行（谁、有没有 @ 我、多少字），查完记得关
@@ -164,12 +194,15 @@ SET_KEYS = {
     # 画像三项。注意「画像」在这里是配置键（#设置 画像 关），
     # 单独发 #画像 走的是查看统计的动词分支，两者不冲突。
     "画像": "portrait.enabled", "注入": "portrait.inject",
+    "成员词门槛": "portrait.member_term_min", "回填天数": "portrait.recent_window_days",
+    "自我频率": "portrait.self_every", "自我保留": "portrait.self_keep",
     "自我": "portrait.self_enabled", "自我认知": "portrait.self_enabled",
     "画像预算": "portrait.budget", "说法门槛": "portrait.term_min",
     "半衰期": "portrait.half_life_days", "衰减": "portrait.half_life_days",
     "通用词": "portrait.common_ratio", "通用词比例": "portrait.common_ratio",
     # 表达两项：总开关和每次挑几条
     "表达": "expression.enabled", "语气": "expression.enabled",
+    "表达注入": "expression.inject",
     "表达条数": "expression.pick", "表达预算": "expression.budget",
     # 记忆整理：0 = 不整理
     "整理": "record.consolidate_hours", "记忆整理": "record.consolidate_hours",
@@ -198,85 +231,64 @@ STR_KEYS = {
 # 「清空」的几种说法：清掉后回落到环境变量 / 内置默认
 CLEAR_WORDS = {"空", "清空", "默认", "-", "none", "null", '""', "''"}
 
-HELP = """设置命令（只有管理号能用，且只在私聊生效；群里发这些完全不会有回应）
+# #可调 的分组。按配置路径前缀切，不另存一份「可改项清单」——
+# 那份清单要是手写，加配置项时必然漏，而且当前值会过时。
+# 这里只分组，具体项目从 NUM_RULES / BOOL_PATHS / STR_KEYS 现算。
+TUNABLE_GROUPS = [
+    ("回复", ("reply.",), "检索、字数、冷却、引用、示例"),
+    ("接话", ("chatter.", "follow.", "merge."), "主动接话、窗口、复读、连发合并"),
+    ("白饭", ("persona.", "energy."), "饭量、偷吃、精力"),
+    ("表情", ("meme.",), "表情包概率、上限、冷却"),
+    ("画像", ("portrait.", "expression."), "词表、注入、表达"),
+    ("记忆", ("record.",), "记录范围、归属群、整理"),
+    ("模型", ("llm.",), "key、接口、模型名（key 只显示前后几位）"),
+    ("自定义", ("custom.",), "自定义图开关、冷却"),
+    ("菜价", ("veg.",), "菜价缓存"),
+    ("排查", ("log.",), "收信日志、@ 探针"),
+]
 
-例外：#投喂 谁都能发，那是玩法，不算设置，也只有它在群里会回应
+HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里发一律不回应）
+例外：#投喂 谁都能发，那是玩法，也只有它在群里会回应
 
-#状态        看当前设置、库规模、肥鱼的白饭和心情（私聊发会列出每个群）
-#群          列出两类群
-#群 加 123456   添加一个群（会说话）
-#群 删 123456   移除一个群
-#群 听 加 123456  添加「只听群」：消息照记进库，但绝不在那个群发言
-#群 听 删 123456  移除只听群
-#群 听        列出只听群
-#管理          列出管理号
-#管理 123456    换成只留这一个（旧的立刻失效）
-#管理 加 123456  再加一个（旧的继续有效）
-#管理 删 123456  移掉一个
-#记录 开 / 关     是否把群聊写进记忆库
-#记录 全部 / 仅at  记全部消息，还是只记 @ 我的
-#设置 k 10    改检索条数（budget/冷却/字数/长度/温度 同理）
-#设置 字数 40    回复字数上限（默认 50；真人发言中位数只有 7 个字）
-#设置 示例 4    用群里最近几句真人发言当示例，0 = 不用（去掉会明显变「AI 味」）
-#设置 事实卡 关   关掉「问到我/问关系」时读事实卡，退回字面检索
-#设置 饱腹 关    白饭不再影响提示词里的语气（行为已由「精力」决定，和投喂无关）
-#设置 偷吃 关    饿着没人喂时不再自己加饭（默认开：低于 28 碗、隔 40 分钟~2 小时加 3~8 碗）
-#设置 偷吃线 28   低于几碗才自己找吃的（默认 28，和「偷吃上限」配对）
-#设置 偷吃上限 28  偷吃最多补到几碗（和上面分开：想「10 碗才吃、能吃多高」就拆着调）
-#设置 偷吃概率 0.3  偷吃完在群里嘟囔一句的概率（0 = 只吃不吭声；台词从 25 条里随机抽）
-#设置 偷吃图概率 0.5  偷吃时用表情包代替嘟囔的概率（和上面那条不是一回事）
-#设置 偷吃台词 开  改成让模型临场编一句（默认关，从本地文案池随机抽）
-#设置 夜耗 5      夜里（默认 0-10 点）几小时掉一碗；白天看「掉饭」
-#设置 精力恢复 0.05  每条真人消息回多少精力（默认 0.05；要它更精神就往上调）
-#设置 精力消耗 0.03  自己说一句扣多少（默认 0.03，要比「精力恢复」小，否则聊得越勤越蔫）
-#设置 精力衰减 0.08  白天没人说话时每小时掉多少（夜里换成回血，见「夜里精力」）
-#设置 夜里精力 0.05  夜里每小时恢复多少（默认 0.05，睡一觉回到一半以上）
-#性格          看现在什么性格、能换成哪档；#性格 傲娇 直接换（乖巧/傲娇两档）
-#曾用名 张三    看这个人换过哪些昵称（认现在和以前的昵称，也认 QQ 号）
-#表情包        看表情包开没开、多大概率；#表情包 关 / 概率 0.3 可调
-#梗 1171       查某张表情包是什么梗（也认关键词：#梗 白饭）
-#发言 张三      看这个人最近 7 天每天说了几句、哪天断了；末尾加天数可改（#发言 张三 14）
-#图            看自定义图有哪些词、每个词几张；引用一张图再发「#图 加 关键词」就挂上
-#图 加 关键词    同一个词再加一张 = 攒进随机池，群里 @ 我只发这几个字就随机出一张
-#图 撤 关键词    撤掉最后加的那张（加错了不用整个词重来）
-#图 删 关键词    摘掉整个词（图文件留着，删错了加回来还是那张）
-今日菜价       群聊里 @ 机器人、或私聊管理号发这四个字，出一张订阅菜价卡片（带星空码）
-#设置 性格 乖巧   同上（性格档也能当普通配置项改，两处是同一个开关）
-#设置 频率 4      主动接话每群每小时上限（间隔/冒泡 同理）
-#设置 静音起 0 / 静音止 9    冒泡免打扰起止钟点（默认 0 到 9，凌晨不冒泡）
-#设置 复读 4      同一句话连着刷几次就跟着复读（不扣饭、不占主动额度；复读开关 关 可关闭）
-#设置 合并等待 2   群友连发短句时等几秒再一起看（0 = 不等，逐条回）
-#设置 合并 关      关掉连发合并
-#设置 连回上限 10  一轮聊起来最多连回几条（到顶后每条单独问模型还该不该继续）
-#设置 空档 60     正在聊的那个人多少秒没吭声就散场（默认 60，盯人不盯表）
-#设置 窗口 60     一轮对话最长活多少分钟（兜底，0 = 不限）
-#设置 插话 关      有窗口时别人说话不再判定关联，一律不接
-#设置 判关联 5     一轮连回几条之后，别人 @ 才判一次「跟这段接不接得上」（0=每次都判）
-#设置 跟聊 关      关掉「聊起来后不 @ 也接话」
-#设置 引用 自动   回复要不要引用原消息：自动 / 总是 / 从不
-#设置 key sk-xxx   换模型 key（只能私聊发，回复只显示前后几位）
-#设置 url https://...  换接口地址
-#设置 模型 deepseek-flash
-以上三项发「#设置 key 清空」可恢复成跟随环境变量
-#人物         看说话最多的人（私聊里默认看主群；要看别的群把群号写在最前面）
-#人物 123456   看某个人的详细画像（也可以 #人物 昵称、#人物 称呼；末尾加「简」只看一句话）
-#人物 张三 李四  看两个人熟不熟（谁主动找谁、来往对不对等）
-#人物 称呼     看群里登记过的叫法（老张、印刷佬这类，只有叫法才查得到人）
-#人物 称呼 加 老张 123456   登记一个叫法。别名对不上号的问题就靠这一步解决
-#人物 称呼 删 老张   删掉这个叫法（群里两个老张时，后面再带 QQ 号只删那一条）
-#说法         看这个群反复出现的说法，这些词会拼进提示词
-#画像         画像采集规模、注入预算、自我认知开关
-#表达         看这个群学到了哪些说话的样子、分数、多久前学的
-#表达 学 120   学一遍（只能私聊发，会花 token；跑的时候要等二三十秒）
-#表达 清 40    只留分数最高的 40 条（学多了会稀释，挑中哪条变随机）
-#设置 画像 关   关掉画像采集（#设置 注入 关 只关注入、继续记）
-#设置 自我 开   开启「自我认知」：让模型定期总结自己在群里的处境（会花 token）
-#设置 半衰期 45  口头禅和关系的衰减半衰期（天）。0 = 不衰减
-#设置 表达 关   关掉表达注入（学到的还留着，只是不用）
-#设置 向量 bge-m3   启用向量检索（要先跑 backfill.py --embed-only 回填向量）
-#设置 整理 24   每几小时整理一次记忆（0 = 关，只清从没被检索过的旧碎片）
-#重载         立刻重读配置文件（改文件本来就会自动生效，这个用于马上看结果）
-#帮助         这张表"""
+【先看这个】
+#可调        所有能改的值：分组、当前值、改法（例：#可调 回复、#可调 白饭）
+#状态        整体现状：群、管理号、模型、库规模、白饭和心情
+#帮助        这张表
+
+【管人和群】
+#群          列出应答群和只听群；#群 加 123456 / #群 删 123456
+#群 听 加 123456   加只听群（照记不发言）；#群 听 删 123456 / #群 听 列出
+#管理        列出管理号；#管理 123456 只留一个 / #管理 加 / #管理 删
+#记录 开 / 关   是否写进记忆库；#记录 全部 / 仅at 记哪些消息
+#人物        说话最多的人（私聊默认主群，可带群号）；#人物 张三 看详情
+#人物 称呼    登记过的叫法；#人物 称呼 加 老张 123456 / 删 老张
+#曾用名 张三   这人换过哪些昵称（也认 QQ 号）
+
+【怎么说话】
+#性格        看性格档；#性格 傲娇 / 乖巧 切换（两档）
+#说法        这个群反复出现的说法（会拼进提示词）
+#画像        采集规模、注入预算、自我认知开关
+#表达        学到的说话样子、分数；#表达 学 120 学一遍（花钱，等二三十秒）
+#表达 清 40   只留分数最高的 40 条
+#表情包      开关、三类概率、上限、冷却
+#图          自定义图：词表、每个词几张
+#图 加 关键词  引用一张图再发；同一个词再加就是攒随机池
+#图 撤 / 删 关键词  撤最后一张 / 删掉整个词
+#梗 1171     某张表情包是什么梗（也认关键词，如 #梗 白饭）
+#发言 张三    最近每天说几句；末尾加天数（#发言 张三 14）
+
+【改数值】
+#可调 组名     ← 查当前值和改法，从这里开始
+#设置 名字 值   直接改；认中文别名、英文短名、配置路径
+#设置 k 清空    key / url / 模型 三项清空 = 跟随环境变量（key 只许私聊）
+
+【其他】
+今日菜价     群里 @ 我、或私聊发这四个字，出一张订阅菜价卡片（带星空码）
+#投喂        谁都能发，给肥鱼加饭
+#重载        立刻重读配置文件（平时改文件自动生效，这个用于马上核对）
+#帮助        这张表
+
+数值项有 114 个，不在这里逐条列——发 #可调 看分组，再发 #可调 组名 看那组的当前值和可直接照抄的改法。"""
 
 
 class Admin:
@@ -415,6 +427,8 @@ class Admin:
             return HELP
         if verb == "status":
             return self._status(gid)
+        if verb == "tunable":
+            return self._tunable(args)
         if verb == "persona":
             return self._persona(args)
         if verb == "nicks":
@@ -844,6 +858,135 @@ class Admin:
             return f"{int(d // 3600)} 小时前"
         return f"{int(d // 86400)} 天前"
 
+    # ── 可调项清单 ──────────────────────────────────────
+    def _tunable_alias(self, path: str) -> str:
+        """一个配置点最好用的中文别名。
+
+        优先中文（人记这个），其次英文短名，最后才用配置路径末段。
+        NUM_RULES 的 label 是说明不是名字（「每群每小时最多几张表情包」），
+        太长，放不进一行，所以只在完全没有别名时才拿来截短用。
+        """
+        aliases = [k for k, v in SET_KEYS.items() if v == path]
+        cn = [a for a in aliases if any("\u4e00" <= c <= "\u9fff" for c in a)]
+        if cn:
+            return min(cn, key=len)      # 「条数」比「检索条数」好打
+        if aliases:
+            return min(aliases, key=len)
+        return path.split(".")[-1]
+
+    def _tunable_value(self, path: str) -> str:
+        v = self.cfg.get(path)
+        if path == "llm.api_key":
+            return mask_key(v)
+        if isinstance(v, bool):
+            return "开" if v else "关"
+        if v is None or v == "":
+            return "（未设置）"
+        if isinstance(v, float):
+            return f"{v:g}"
+        return str(v)
+
+    def _tunable_hint(self, path: str) -> str:
+        """调整示例。给当前值一个温和的偏移，而不是范围上限——
+        「#设置 偷吃线 499.5」这种照抄过去直接把玩法改废了。
+        """
+        rule = NUM_RULES.get(path)
+        if rule:
+            kind, lo, hi, _label = rule
+            now = self.cfg.get(path)
+            try:
+                cur = float(now)
+            except (TypeError, ValueError):
+                cur = (lo + hi) / 2
+            # 在原值上动 20%，至少动一格；再夹回合法范围。
+            step = max(abs(cur) * 0.2, 1 if kind is int else 0.05)
+            sample = cur + step if cur + step <= hi else cur - step
+            sample = max(lo, min(hi, sample))
+            # int 项必须给整数：NUM_RULES 的转换用 int(float(raw))，
+            # 写「#设置 字数 60」能过，但显示成「9.6」会让人以为支持小数。
+            if kind is int:
+                sample = int(sample)
+                if sample == cur:
+                    sample = int(max(lo, min(hi, sample + 1)))
+            val = f"{sample:g}" if isinstance(sample, float) else str(sample)
+            return f"#设置 {self._tunable_alias(path)} {val}"
+        if path in BOOL_PATHS:
+            now = bool(self.cfg.get(path))
+            return f"#设置 {self._tunable_alias(path)} {'关' if now else '开'}"
+        if path in STR_KEYS:
+            if path == "llm.api_key":
+                return "#设置 key sk-xxx（只许私聊）"
+            if path == "llm.base_url":
+                return "#设置 url https://..."
+            if path == "reply.quote":
+                return "#设置 引用 自动 / 总是 / 从不"
+            if path == "persona.style":
+                return "#性格 乖巧 / 傲娇"
+            return f"#设置 {self._tunable_alias(path)} <新值>"
+        return ""
+
+    def _tunable(self, args: list[str]) -> str:
+        """#可调 [组名] —— 看能改什么、现在多少、怎么改。
+
+        为什么要它：帮助里只有「#设置 字数 40」这种孤立示例，看不到当前值；
+        状态里只有「回复：50 字以内」，看不到该发什么命令改。两边各说一半，
+        调一个值要来回翻。这里把两半合到一行，并且从规则表现算，不会过时。
+        """
+        from collections import defaultdict
+        allp = set(NUM_RULES) | set(BOOL_PATHS) | set(STR_KEYS)
+        by_group = {}
+        used = set()
+        for name, prefixes, _desc in TUNABLE_GROUPS:
+            paths = sorted(p for p in allp if p.startswith(prefixes))
+            by_group[name] = (prefixes, paths, _desc)
+            used.update(paths)
+        left = sorted(allp - used)          # 新加的配置项不能因为忘了分组就消失
+        if left:
+            by_group["其他"] = ((), left, "新加的、还没归类的项")
+
+        if not args:
+            lines = ["可调：发「#可调 组名」看那组的当前值和改法", ""]
+            for name, (_pf, paths, desc) in by_group.items():
+                if paths:
+                    lines.append(f"  {name:<6s} {len(paths):>3d} 项  {desc}")
+            lines.append("")
+            lines.append(f"共 {len(allp)} 项。例：#可调 回复、#可调 表情、#可调 白饭")
+            lines.append("另一种改法：#设置 字段名 新值（认中英文别名和配置路径）")
+            lines.append("看整体现状发 #状态；看命令清单发 #帮助")
+            return "\n".join(lines)
+
+        q = args[0].lower()
+        picked = []
+        for name, (_pf, paths, _desc) in by_group.items():
+            if name.lower() == q or (name in ("白饭", "画像", "表情") and
+                                     q in ("白饭与精力", "画像与表达", "表情包")):
+                picked = paths
+                title = name
+                break
+        if not picked:
+            # 也认直接输入配置路径末段或别名，比如 #可调 字数
+            alias = SET_KEYS.get(q)
+            if alias and alias in allp:
+                picked = [alias]
+                title = self._tunable_alias(alias)
+            elif q in allp:
+                picked = [q]
+                title = q
+            else:
+                return (f"没有「{args[0]}」这一组。发 #可调 看分组列表。")
+
+        lines = [f"可调 · {title}（{len(picked)} 项）"]
+        for p in picked:
+            name = self._tunable_alias(p)
+            val = self._tunable_value(p)
+            hint = self._tunable_hint(p)
+            lines.append(f"  {name:<10s} {val:<14s} {hint}")
+            if p not in NUM_RULES and p not in BOOL_PATHS and p not in STR_KEYS:
+                lines[-1] += f"   [{p}]"
+        lines.append("")
+        lines.append("改完立刻生效；发 #状态 看整体。")
+        return "\n".join(lines)
+
     # ── 状态 ─────────────────────────────────────────────
     def _status(self, gid: str = "") -> str:
         gs = self.cfg.groups()
@@ -979,6 +1122,9 @@ class Admin:
             lines.append(f"配置：{self.path}（UTC{s['tz']:+.0f}）")
         else:
             lines.append(f"配置：{self.path}")
+        # 状态只列十来个「一眼要看」的值，改法一个都没写；这里给指路，
+        # 不用让人在帮助那 79 行里翻。
+        lines.append("改哪项：#可调 看分组，#可调 组名 看当前值和改法")
         return "\n".join(lines)
 
     # ── 群 ───────────────────────────────────────────────
