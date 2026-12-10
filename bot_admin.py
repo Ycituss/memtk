@@ -177,6 +177,7 @@ SET_KEYS = {
     "连回": "follow.max_reply", "连回上限": "follow.max_reply",
     "窗口": "follow.life_max_min", "窗口分钟": "follow.life_max_min",
     "主人物": "follow.lead_idle_s", "空档": "follow.lead_idle_s",
+    "冒泡窗口": "follow.idle_window_s", "等人接话": "follow.idle_window_s",
     # 「插话」从 1.4.1 起就是 follow.join，把 chatter.enabled 的旧名顶掉了。
     # 这里恢复：chatter.enabled 有「主动」当正名，但「插话」在帮助和老配置里
     # 都指向它；follow.join 改用「让别人插话」这组名字，语义也更准。

@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 21
+CONFIG_VERSION = 22
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -223,6 +223,11 @@ DEFAULTS = {
         # 不吭声了这段就散了，所以盯人不盯表。
         "lead_idle_s": 60,     # 主人物超过这么多秒没说话 → 关窗
         "life_max_min": 60,    # 兜底：一轮最长活多久（防主人物被误判成一直在说的人）
+        # 冒泡开窗是另一回事：冷群里可能半小时才有人回来接一句。这段「等人来」
+        # 的时间不能用 lead_idle_s（60 秒）——那样窗口刚开就自己关了。
+        # 0 = 冒泡不开窗（退回旧行为）。有人接话之后立刻切回普通窗口规则：
+        # 主人物由第一条接话的人接管，后续走 lead_idle_s / life_max_min。
+        "idle_window_s": 1800,
         # 单轮连续回复上限。到顶之后不再无条件接，每条都要单独问一次模型
         # 「还该继续吗」——真人聊久了也会停，凭什么它不会。
         "max_reply": 10,
@@ -461,6 +466,7 @@ NUM_RULES = {
     "merge.fast_len": (int, 0, 200, "直接回不用等待的字数"),
     "follow.chance": (float, 0.0, 1.0, "会话窗口内的接话概率"),
     "follow.lead_idle_s": (int, 10, 3600, "主人物多久不说话就关窗"),
+    "follow.idle_window_s": (int, 0, 14400, "冒泡后等人接话的窗口秒数（0=不开窗）"),
     "follow.life_max_min": (int, 0, 1440, "一轮对话最长活多少分钟（0 不限）"),
     "follow.max_reply": (int, 1, 100, "单轮连续回复上限"),
     "follow.abs_max": (int, 1, 500, "单轮回复绝对上限"),

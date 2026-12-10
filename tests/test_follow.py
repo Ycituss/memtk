@@ -446,4 +446,67 @@ bot._conv_open(GID, U2, now=base + 5, nick="人23", text="插一句", at_me=True
 ok("门槛 0 时短对话也判", "join" in CALLS, str(CALLS))
 cfg.put("follow.join_min_reply", 5)
 
+print("\n══ 16. 冒泡开窗：第一条接话的人当主人物 ══")
+# 冒泡是主动开口，原来不建窗口，别人接话只能走 8% 抽签——说了句自言自语。
+# 现在冒泡成功后开一个「等人来」的窗：lead 空、members 空，
+# 用 follow.idle_window_s 单独计时；第一条真人接话时把他扶正，
+# 之后完全走普通窗口规则。
+cfg.put("follow.idle_window_s", 1800)
+
+reset()
+bot._conv_open(GID, SELF, now=base, from_idle=True)
+w = bot._conv_get(GID, base) or {}
+ok("冒泡开了窗", bool(w))
+ok("成员为空（机器人不算成员）", not (w.get("members") or {}), str(list(w.get("members") or {})))
+ok("主人物留空等第一条", w.get("lead") == "", repr(w.get("lead")))
+ok("等待态标记在", bool(w.get("await_first")))
+ok("开窗那句不计 replied", int(w.get("replied") or 0) == 0)
+
+# 等待态下，普通 lead_idle_s 不该把窗口判死（lead 空、last_lead=0）
+cfg.put("follow.lead_idle_s", 10)
+w = bot._conv_get(GID, base + 600)
+ok("等 10 分钟窗口还在（不走 lead_idle）", bool(w))
+cfg.put("follow.lead_idle_s", 60)
+
+# 第一条接话的人：不带 @ 也得进窗口
+w = bot._conv_get(GID, base + 601, speaker=U1)
+ok("接话时窗口没被判死", bool(w))
+bot._conv_join_member(GID, U1, base + 601, nick="人12")
+w = bot.conv[GID]
+ok("第一条接话的人成为主人物", w.get("lead") == U1, repr(w.get("lead")))
+ok("等待态清掉了", not w.get("await_first"))
+ok("只有他是成员", list(w.get("members") or {}) == [U1], str(list(w.get("members") or {})))
+ok("replied 仍是 0（冒泡不算回应）", int(w.get("replied") or 0) == 0)
+
+# 后续接话规则不变：第二人进来不抢主人物，replied 照常加
+bot._conv_open(GID, U2, now=base + 610, counted=True, nick="人23")
+w = bot.conv[GID]
+ok("第二人没抢主人物", w.get("lead") == U1, repr(w.get("lead")))
+ok("第二人进了成员表", U2 in (w.get("members") or {}))
+ok("replied 正常计 1", int(w.get("replied") or 0) == 1, str(w.get("replied")))
+
+print("\n══ 17. 冒泡窗口超时 ══")
+reset()
+cfg.put("follow.idle_window_s", 120)
+bot._conv_open(GID, SELF, now=base, from_idle=True)
+ok("刚开时在", bool(bot._conv_get(GID, base + 60)))
+w = bot._conv_get(GID, base + 121)
+ok("超过专属时长就关", w is None)
+cfg.put("follow.idle_window_s", 0)
+
+print("\n══ 18. idle_window_s = 0 时冒泡不开窗（退回旧行为）══")
+reset()
+cfg.put("follow.idle_window_s", 0)
+bot.persona.push_ctx(GID, "人12", "有人说过话", base - 20 * 60, "human")
+bot._last_idle_check = 0
+bot.persona.in_quiet_hours = lambda t: False
+bot.persona.chatter_allowed = lambda g, t: (True, "")
+bot.answer = lambda *a, **k: True
+cfg.put("chatter.idle_minutes", 15)
+cfg.put("chatter.enabled", True)
+bot.maybe_idle()
+ok("0 时冒泡后没有窗口", bot.conv.get(GID) is None)
+cfg.put("follow.idle_window_s", 1800)
+cfg.put("chatter.idle_minutes", 0)
+
 print("\n完成")

@@ -1097,6 +1097,18 @@ class Bot:
                 w["members"][sp]["last"] = now
             if str(w.get("lead") or "") == sp:
                 w["last_lead"] = now
+        # 冒泡开窗后还没有人接话：这是一段「等人来」的窗口，不是冷场。
+        # lead 为空就是最常见的情况，但也可能 lead 还挂着机器人号（见
+        # _conv_open 的 from_idle 分支），两种都按等待态处理。
+        waiting = bool(w.get("await_first")) and not any(
+            q != str(self.a.self_id) for q in (w.get("members") or {}))
+        if waiting:
+            limit = float(self.cfg.get("follow.idle_window_s", 1800) or 0)
+            if limit > 0 and now - float(w.get("started") or now) > limit:
+                self._conv_close(gid, f"冒泡后 {int(limit / 60)} 分钟没人接话")
+                return None
+            # 还没人来，别的超时规则都不适用——交回下面正常判定也不该动它。
+            return w
         idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
         lead_last = float(w.get("last_lead") or w.get("last") or 0)
         if idle > 0 and now - lead_last > idle:
@@ -1132,7 +1144,8 @@ class Bot:
 
     def _conv_open(self, gid: str, qq: str, now: float | None = None,
                    counted: bool = False, nick: str = "",
-                   text: str = "", at_me: bool = False) -> None:
+                   text: str = "", at_me: bool = False,
+                   from_idle: bool = False) -> None:
         """开窗 / 续期 / 加人。counted=True 表示这是一次「跟聊」的回复。
 
         已经有一轮开着就并进去，不新开——不然 A 被 @ 一次开一个，B 被 @ 一次
@@ -1176,8 +1189,21 @@ class Bot:
             w = {"round": self._conv_round[gid], "opened_by": qq, "lead": qq,
                  "members": {}, "replied": 0, "started": now, "last": now,
                  "last_lead": now, "lead_key": None}
+            if from_idle:
+                # 机器人自己冒的泡，不是「跟谁聊起来」。lead 留空等第一条
+                # 人话来接管，await_first 让 _conv_get 走冒泡专属的等待窗口。
+                w["lead"] = ""
+                w["last_lead"] = 0.0
+                w["await_first"] = True
+                w["opened_by"] = "bot"
             self.conv[gid] = w
-            print(f"  [follow] 跟 {qq} 聊起来了（第 {w['round']} 轮）")
+            print(f"  [follow] 跟 {qq} 聊起来了（第 {w['round']} 轮）"
+                  f"{'（冒泡开的窗，等人接话）' if from_idle else ''}")
+            if from_idle:
+                # 机器人只是打了第一句招呼，不是这段对话的成员。要是把它
+                # 加进去，第一条真人接话就成了「第二位」——主导权会被它
+                # 自己占住，await_first 也当场被清掉，整个等待态白设计。
+                return
         is_new = self._conv_join_member(gid, qq, now, nick)
         w["last"] = now
         if counted:
@@ -1200,6 +1226,15 @@ class Bot:
         m = members.get(qq)
         if m is None:
             members[qq] = {"last": now, "n": 1, "nick": nick or qq}
+            if w.pop("await_first", False):
+                # 冒泡开的窗，这是第一条接话的人：主导权当场交给他，
+                # 之后完全走普通窗口规则（lead_idle_s / life_max_min）。
+                w["lead"] = qq
+                w["last_lead"] = now
+                w["lead_key"] = "solo"
+                # 开窗那句是机器人自己说的，不算「回了一条」，replied 仍为 0。
+                print(f"  [follow] {nick or qq} 接上了冒泡，成为主人物"
+                      f"（后续按普通窗口规则）")
             if len(members) > 1:
                 print(f"  [follow] {nick or qq} 加入了这一轮"
                       f"（共 {len(members)} 人：{'、'.join(members)}）")
@@ -1440,7 +1475,13 @@ class Bot:
             if not ok:
                 continue
             self.persona.note_chatter(str(gid), now)
-            self.answer(str(gid), "", "", "", "", "idle")
+            sent = self.answer(str(gid), "", "", "", "", "idle")
+            # 冒泡说完就开一个「等人接话」的窗口：否则别人接了这句，
+            # 系统不知道这是在回它，只能走 8% 随机接话，多半不理人。
+            # 时长走 follow.idle_window_s，0 = 不开窗（退回旧行为）。
+            if sent and float(self.cfg.get("follow.idle_window_s", 1800) or 0) > 0:
+                self._conv_open(str(gid), str(self.a.self_id), now=now,
+                                from_idle=True)
             return                                 # 一轮只冒一句
 
     def maybe_snack(self):
