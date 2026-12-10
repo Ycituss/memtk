@@ -1296,7 +1296,18 @@ class Bot:
             if mode == "join":
                 # 插话判定过了才进窗口：没判过就不算「这一轮的人」，
                 # 后面他再不 @ 说话时会再被判一次，不会因为一次没接就永久放行。
-                ok = self._judge_join(gid, qq, p["nick"], text, ctx)
+                #
+                # 例外：冒泡刚开的「等人来」窗口。那句是机器人主动喊「有人在
+                # 吗」，第一条接话的人就是被邀请来的，不是硬插进别人的话题——
+                # 再问「跟当前话题相关吗」等于自己把关上的门焊死（实测：有人
+                # 发张图，模型判「不相关」，窗口 3 分钟后「参与 -」自己关了）。
+                w_now = self.conv.get(gid) or {}
+                invited = (bool(w_now.get("await_first"))
+                           and not (w_now.get("members") or {}))
+                if invited:
+                    ok = True
+                else:
+                    ok = self._judge_join(gid, qq, p["nick"], text, ctx)
             elif mode == "follow":
                 ok = self._judge_follow(gid, qq, p["nick"], text, ctx)
             elif self.cfg.get("chatter.judge"):
@@ -1459,8 +1470,13 @@ class Bot:
                 w["await_first"] = True
                 w["opened_by"] = "bot"
             self.conv[gid] = w
-            print(f"  [follow] 跟 {qq} 聊起来了（第 {w['round']} 轮）"
-                  f"{'（冒泡开的窗，等人接话）' if from_idle else ''}")
+            if from_idle:
+                # 机器人冒的泡，窗口里还没有人。别打印「跟 {自己号} 聊起来了」——
+                # 那是机器人的号，看着像在自言自语（用户真来问过「怎么跟自己
+                # 聊起来了」）。实际 members/lead 都是空的，只是等人来。
+                print(f"  [follow] 冒泡开了窗（第 {w['round']} 轮），等人接话")
+            else:
+                print(f"  [follow] 跟 {qq} 聊起来了（第 {w['round']} 轮）")
             if from_idle:
                 # 机器人只是打了第一句招呼，不是这段对话的成员。要是把它
                 # 加进去，第一条真人接话就成了「第二位」——主导权会被它

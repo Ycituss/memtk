@@ -281,6 +281,57 @@ bot.handle({
 ok(len(DESC_CALLS) == 0, "消息被丢掉时不生成描述（不白花钱）", str(len(DESC_CALLS)))
 Q.describe_image = real_describe
 
+print("\n11. 冒泡窗等人接话：发图的人直接接，不再审关联")
+import time as _time
+d11 = tempfile.mkdtemp()
+cfg11 = B.Config.load(os.path.join(d11, "c.json"))
+G11, S11 = "478263226", "2082207556"
+cfg11.put("groups", [G11]); cfg11.put("admins", ["100000001"])
+cfg11.put("meme.chance", 0); cfg11.put("merge.quiet_s", 0)
+cfg11.put("merge.fast_len", 99999); cfg11.put("reply.cooldown", 0)
+cfg11.put("follow.idle_window_s", 180)
+a11 = types.SimpleNamespace(self_id=S11, napcat_api="http://x", scope="t",
+                            db=os.path.join(d11, "m.db"), dry_run=False)
+bot11 = Q.Bot(a11, cfg11)
+bot11.persona = Persona(os.path.join(d11, "p.json"), cfg11)
+bot11.idx = types.SimpleNamespace(resolve=lambda q: {"nick_last": "路人", "uid": "u"})
+bot11.profile = None; bot11.expression = None; bot11.custom = None
+bot11.store = types.SimpleNamespace(search=lambda *x, **k: [], count=lambda *x, **k: 0)
+bot11.safe_record = lambda *x, **k: "mid"; bot11.reply = lambda *x, **k: "mid"
+bot11.api_call = lambda *x, **k: {"data": {"message_id": "x"}}
+bot11.try_custom = lambda *a, **k: False
+bot11.should_chatter = lambda *a, **k: False
+bot11._download_image = lambda u: PNG
+bot11.vision = Q.VisionCache(os.path.join(d11, "vision"), cfg11)
+CAP11 = []
+
+
+def chat11(msgs, args, **kw):
+    CAP11.append(msgs)
+    if len(msgs) == 1:
+        return "不接"      # 就算模型判不接，受邀的接话也不该被挡
+    return "看到了"
+
+
+Q.M.chat = chat11
+now11 = _time.time()
+bot11._conv_open(G11, S11, now=now11, from_idle=True)
+ok(bool(bot11.conv[G11].get("await_first")), "冒泡开了等待窗")
+ok(not bot11.conv[G11]["members"], "窗口里没有机器人自己（日志文案曾误导）")
+bot11.handle({
+    "post_type": "message", "message_type": "group", "group_id": G11,
+    "user_id": "3069739605", "self_id": S11, "message_id": "m1",
+    "time": now11 + 1, "sender": {"card": "路人"},
+    "message": [{"type": "image", "data": {"url": "https://x.cn/a.png"}}],
+})
+bot11._flush_pending(now11 + 2)
+replies = [m for m in CAP11 if len(m) == 2]
+ok(len(replies) == 1, "发图的人被接住（没被关联判定挡掉）", str(len(CAP11)))
+w11 = bot11.conv.get(G11) or {}
+ok("3069739605" in (w11.get("members") or {}), "发图的人进了窗口")
+ok(w11.get("lead") == "3069739605", "发图的人成了主人物")
+ok(not w11.get("await_first"), "等待态已清除")
+
 print()
 if fails:
     print(f"{len(fails)} 项失败：")
