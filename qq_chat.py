@@ -552,8 +552,146 @@ def extract_image_urls(message) -> list[str]:
     return out[:IMG_MAX_PER_MSG]
 
 
-def image_mark(url: str) -> str:
-    return f"[IMG:{url}]"
+def image_mark(key: str) -> str:
+    """key 是本地缓存的文件名（sha1），不是 URL——URL 里有 ] 和空格会破坏标记。"""
+    return f"[IMG:{key}]"
+
+
+class VisionCache:
+    """群里发的图下载到本地，再以 base64 data URL 送给模型。
+
+    为什么不直接把 QQ 图床 URL 交给模型：那个 URL 带 rkey，几小时就 403；
+    而且 DeepSeek 那边能不能访问腾讯内网地址全看运气。图下载到我们自己的
+    卷上，发送时读文件编码，稳定且可追溯。
+
+    清理策略：容量 max_mb 或年龄 max_days，哪个先到按哪个算，从最旧的删。
+    只在成功写入后触发——读文件不清理，免得刚取出来就被删。
+    """
+
+    def __init__(self, directory: str, cfg=None):
+        self.dir = str(directory or "")
+        self.cfg = cfg
+        self._last_sweep = 0.0
+
+    def _limit_mb(self) -> int:
+        try:
+            return int((self.cfg.get("vision.max_mb", 1024)
+                        if self.cfg else 1024) or 1024)
+        except (TypeError, ValueError):
+            return 1024
+
+    def _limit_days(self) -> int:
+        try:
+            return int((self.cfg.get("vision.max_days", 30)
+                        if self.cfg else 30) or 30)
+        except (TypeError, ValueError):
+            return 30
+
+    def _files(self) -> list:
+        """按 mtime 从旧到新列出缓存文件。目录不存在返回空。"""
+        try:
+            names = [f for f in os.listdir(self.dir)
+                     if re.fullmatch(r"[0-9a-f]{40}\.(jpg|png|gif|webp)", f)]
+        except OSError:
+            return []
+        out = []
+        for n in names:
+            p = os.path.join(self.dir, n)
+            try:
+                out.append((os.path.getmtime(p), os.path.getsize(p), p))
+            except OSError:
+                continue
+        out.sort()
+        return out
+
+    def save(self, data: bytes, url: str = "") -> str:
+        """存一张图，返回文件名（40 位 sha1 + 扩展名）。失败返回空串。"""
+        if not data or len(data) < 1024 or not self.dir:
+            return ""
+        # 用 URL 做 hash：同一 URL 重复发只留一份（刷新 mtime 续命）。
+        # 内容相同但 URL 不同的转发各自留一份，反正会按时间清。
+        import hashlib
+        h = hashlib.sha1((url or data[:512]).encode("utf-8", "replace")).hexdigest()
+        ext = "jpg"
+        if data[:8].startswith(b"\x89PNG"):
+            ext = "png"
+        elif data[:6] in (b"GIF87a", b"GIF89a"):
+            ext = "gif"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            ext = "webp"
+        name = f"{h}.{ext}"
+        path = os.path.join(self.dir, name)
+        if os.path.exists(path):
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+            return name
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            tmp = path + ".part"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except OSError as e:
+            print(f"  [img] 存图失败：{type(e).__name__}: {e}")
+            return ""
+        # 容量超限必须立刻清理，不能等 60 秒节流——那期间可能又写进去几十张。
+        # 时间超限不急，交给节流后的常规扫描。
+        files = self._files()
+        total = sum(x[1] for x in files)
+        self.sweep(force=total > self._limit_mb() * 1024 * 1024 * 0.9)
+        return name
+
+    def load(self, name: str) -> bytes:
+        if not name or not re.fullmatch(r"[0-9a-f]{40}\.(jpg|png|gif|webp)", name):
+            return b""
+        try:
+            with open(os.path.join(self.dir, name), "rb") as f:
+                return f.read()
+        except OSError:
+            return b""
+
+    def sweep(self, force: bool = False) -> int:
+        """按上限清理，返回删掉的文件数。
+
+        条件：① 文件比 max_days 老；② 总大小超过 max_mb。两个都从旧往新删，
+        删到同时满足为止。一轮扫完比分两轮省 IO。
+        """
+        now = time.time()
+        if not force and now - self._last_sweep < 60:
+            return 0                       # 一分钟最多扫一次，别每条消息都遍历
+        self._last_sweep = now
+        files = self._files()
+        if not files:
+            return 0
+        max_bytes = self._limit_mb() * 1024 * 1024
+        cutoff = now - self._limit_days() * 86400
+        total = sum(x[1] for x in files)
+        removed = 0
+        for mtime, size, path in files:
+            if mtime < cutoff or total > max_bytes:
+                try:
+                    os.remove(path)
+                    total -= size
+                    removed += 1
+                except OSError:
+                    pass
+        if removed:
+            print(f"  [img] 清理 {removed} 张旧图（>{self._limit_days()}天 或 超"
+                  f" {self._limit_mb()}MB）")
+        return removed
+
+    def data_url(self, name: str) -> str:
+        """读本地图，转成 DeepSeek 认识的 data: URL。空串=文件没了。"""
+        import base64 as _b64
+        data = self.load(name)
+        if not data:
+            return ""
+        ext = name.rsplit(".", 1)[-1]
+        mime = {"jpg": "image/jpeg", "png": "image/png",
+                "gif": "image/gif", "webp": "image/webp"}.get(ext, "image/jpeg")
+        return f"data:{mime};base64,{_b64.b64encode(data).decode('ascii')}"
 
 
 # 虚词表。二字切片里只要沾上这些字就不算「说了同一件事」——
@@ -663,6 +801,9 @@ class Bot:
         # 管理号加删之后立刻写盘，重启还在。加载失败不拦启动（当空的用）。
         self.custom = None
         self._custom_at: dict[str, float] = {}      # (群,词) → 上次发图时刻
+        # 读图缓存：群里发的图落到 /data/vision，按容量/天数清理。
+        # 只建对象不建目录——真收到图时才 mkdir，免得空目录跟着备份跑。
+        self.vision = VisionCache(self.vision_dir(), self.cfg)
         self._load_custom()
         self._meme_extra_n = 0
         self.reload_meme_catalog()
@@ -1789,6 +1930,10 @@ class Bot:
     def custom_dir(self) -> str:
         return self.data_subdir("custom.dir", "custom")
 
+    def vision_dir(self) -> str:
+        """读图缓存目录。和 memes/custom 同级，挂 /data，更新代码不会冲掉。"""
+        return self.data_subdir("vision.dir", "vision")
+
     def _load_custom(self) -> None:
         """建 Store 并加载索引。失败只降级（当成空的），不拦启动：
         一张图读不出来，不该让整个机器人起不来。
@@ -2860,15 +3005,29 @@ class Bot:
         # 探活失败，这条消息也是一个用户动作——尤其是 @ 我 + 一张图那种，
         # 把它当空消息丢掉，用户看到的就是「@ 了不理人」（真实踩过）。
         raw_imgs = extract_image_urls(ev.get("message"))
-        img_urls = [u for u in raw_imgs if image_url_alive(u)]
-        if raw_imgs or any(
-                isinstance(s, dict) and s.get("type") == "image"
-                for s in (ev.get("message") or []) if isinstance(s, dict)):
-            print(f"  [img] 消息带图（可用 {len(img_urls)} 张）")
-            if not text:
-                # 纯图消息：给流程一个占位，否则会被当空消息丢掉，
-                # 连 @ 都跟着一起没了。记忆库里只留这句，不存图片字节。
-                text = IMG_PLACEHOLDER
+        has_image = bool(raw_imgs) or any(
+            isinstance(s, dict) and s.get("type") == "image"
+            for s in (ev.get("message") or []) if isinstance(s, dict))
+        # 下载到本地再送给模型：QQ 图床 URL 带 rkey 会过期，交给 DeepSeek
+        # 去 fetch 既不稳也泄露不了——本地文件转 data URL 最可靠。
+        img_keys: list[str] = []
+        img_fallback: list[str] = []       # 下载失败时退回旧行为（URL）
+        if has_image and self.cfg.get("vision.enabled", True):
+            for u in raw_imgs:
+                data = self._download_image(u)
+                key = self.vision.save(data, u) if data else ""
+                if key:
+                    img_keys.append(key)
+                else:
+                    img_fallback.append(u)
+            print(f"  [img] 消息带图：本地存 {len(img_keys)} 张，"
+                  f"下载失败 {len(img_fallback)} 张")
+        elif has_image:
+            img_fallback = raw_imgs         # 开关关了，退回 URL 模式
+        if has_image and not text:
+            # 纯图消息：给流程一个占位，否则会被当空消息丢掉，连 @ 都一起没了。
+            # 记忆库里只留这句，图片字节和 URL 都不进库。
+            text = IMG_PLACEHOLDER
         # 命令先认出来，不管有没有 @：
         #   · 只在动词白名单里才算命令，所以「#今天的天气」照常走检索，不会被吞
         #   · 命令一律不进记忆库，否则以后搜「群」会命中一堆配置命令
@@ -3023,8 +3182,11 @@ class Bot:
             # 占位文本（见 write_live），不落 URL 更不落字节——图会过期，
             # 存了也是死链，还白占库。
             ctx_text = text
-            if img_urls:
-                ctx_text = text + " " + " ".join(image_mark(u) for u in img_urls)
+            # 只记本地文件名。下载失败的图不进 ctx——URL 带 rkey 本来就会
+            # 过期，记下来下次也是死链，还把标记撑得到处都是。
+            marks = [image_mark(k) for k in img_keys]
+            if marks:
+                ctx_text = text + " " + " ".join(marks)
             self.persona.push_ctx(gid, nick_now or qq, ctx_text, ts)
         self.persona.note_activity(gid, 1, ts)
 
@@ -3554,7 +3716,7 @@ class Bot:
                mid: str = "", mode: str = "reply", fed: float = 0.0,
                wrote_mid: str | None = None,
                ctx_skip: set | None = None,
-               img_urls: list[str] | None = None) -> bool:
+               img_keys: list[str] | None = None) -> bool:
         """被叫 / 被投喂 / 自己插话 / 会话窗口跟进 走同一条生成路径。
 
         投喂和主动都不检索四年历史：投喂那句「#投喂」本身没有检索价值；自己
@@ -3714,24 +3876,26 @@ class Bot:
                   + "\n  [dry-run] user ↓\n" + user + "\n  [dry-run] 未调用模型")
             return False
 
-        # 图片按消息走：当前这条的图片 + 上下文里还活着的图片，一起作为
-        # image_url 块发给模型。发之前再探一次活——上下文里的老图 rkey 多半
-        # 已经过期，死的直接丢掉，不能让一张死图把整次调用带崩。
-        images: list[str] = []
-        for u in (img_urls or []):
-            if u not in images:
-                images.append(u)
+        # 图片按消息走：当前这条 + 上下文里还留着的图片，都从本地缓存读。
+        # ctx 标记里存的是文件名（不是 URL），本地文件被清掉就读不出来，
+        # 那种情况当没图，不影响文字回复。
+        keys: list[str] = []
+        for k in (img_keys or []):
+            if k not in keys:
+                keys.append(k)
         try:
-            for u in self.persona.context_images(gid, exclude_last=False):
-                if u not in images and image_url_alive(u):
-                    images.append(u)
+            for k in self.persona.context_images(gid, exclude_last=False):
+                if k not in keys and not k.startswith("http"):
+                    keys.append(k)
         except Exception as e:
             print(f"  [img] 取上下文图片失败（忽略）：{type(e).__name__}: {e}")
-        # 不再二次探活：handle 里已经探过，image_url_alive 也带了缓存。
-        # 这里重复一遍既浪费 HEAD，又可能把探活失败（但模型那边能读）的图丢掉。
-        images = images[:IMG_MAX_PER_MSG]
+        images: list[str] = []
+        for k in keys[:IMG_MAX_PER_MSG]:
+            data_url = self.vision.data_url(k)
+            if data_url:
+                images.append(data_url)
         if images:
-            print(f"  [img] 这次带 {len(images)} 张图给模型")
+            print(f"  [img] 这次带 {len(images)} 张本地图给模型")
             user += f"\n（他这轮发了 {len(images)} 张图，图在后面，自己看）"
 
         try:

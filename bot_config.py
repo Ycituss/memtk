@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 22
+CONFIG_VERSION = 23
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -179,6 +179,15 @@ DEFAULTS = {
         # 查「这张图什么梗」时先联网抓站上的文案，抓到的缓存在 /data；
         # 关掉就只用本地兜底（36 张有完整文案，其余只有一句短标题）。
         "story_online": True,
+    },
+    # 读图：群里发的图片download到本地再送给模型，不把会过期的 QQ 图床 URL
+    # 交给对方。目录挂 /data/vision（更新代码不会冲掉），按「容量或天数」
+    # 从旧往新删，哪个先到按哪个算。
+    "vision": {
+        "enabled": True,
+        "dir": "",            # 留空 = 跟数据库放一起（容器里 /data/vision）
+        "max_mb": 1024,       # 目录上限（MB），超了从最旧的删
+        "max_days": 30,       # 文件保留天数，超了从最旧的删
     },
     # 今日菜价：订阅 RSS 汇总成一张卡片。url 换成自己的订阅地址即可。
     # 这个订阅是「越线提醒」的流水（同一个作物会被各种线重复提醒），所以
@@ -459,6 +468,8 @@ NUM_RULES = {
     "meme.max_idle_per_hour": (int, 0, 60, "每群每小时最多几张冒泡表情包"),
     "meme.max_sneak_per_hour": (int, 0, 60, "每群每小时最多几张偷吃表情包"),
     "meme.cooldown_s": (int, 0, 3600, "同群两张表情包的间隔秒数"),
+    "vision.max_mb": (int, 1, 10240, "读图缓存目录上限（MB）"),
+    "vision.max_days": (int, 1, 365, "读图缓存保留天数"),
     "veg.cache_min": (int, 0, 240, "菜价缓存几分钟"),
     "custom.cooldown_s": (int, 0, 3600, "同一个自定义词两次发图的间隔秒数"),
     "merge.quiet_s": (float, 0.0, 30.0, "连发合并的静默秒数"),
@@ -512,6 +523,7 @@ BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge"
               "persona.bowl_affects", "persona.snack_enabled",
               "persona.snack_talk_llm",
               "energy.enabled", "merge.enabled", "meme.enabled", "meme.story_online",
+              "vision.enabled",
               "follow.enabled", "follow.hard", "follow.judge",
               "follow.join", "follow.lead_judge",
               "reply.embed", "reply.quote_as_at", "reply.person_facts",
