@@ -854,32 +854,33 @@ class Persona:
         for ts, nick, text, src in rows:
             hhmm = datetime.fromtimestamp(ts, TZ).strftime("%H:%M")
             who = "我" if src == "bot" else nick
-            # 图片标记不进提示词文本：URL 太长且模型看不懂裸链接，
-            # 由调用方单独转成 image_url 块。这里只留一句占位。
-            text = re.sub(r"\[IMG:[^\]\s]+\]", "（图）", text or "")
+            # 图片按消息分流：当前这句的图由调用方转成 image_url 块，
+            # 窗口里更早的图只留「[之前发过一张图]」文字标记。
+            # 这样模型读上下文时不会看到一堆没有归属的图片块——它分不清
+            # 哪张图对应哪句话（真实踩过：多图时回答张冠李戴）。
+            text = re.sub(r"\[IMG:[^\]\s]+\]", "[之前发过一张图]", text or "")
             out.append(f"[{hhmm}] {who}: {text}")
         return "\n".join(out)
 
-    def context_images(self, gid: str, n: int | None = None,
-                       exclude_last: bool = False,
-                       skip_ts: set | None = None,
+    def context_images(self, gid: str, ts_set: set | None = None,
                        limit: int = 8) -> list[str]:
-        """从最近上下文里取还带着图片标记的图片 URL，按时间从旧到新。
+        """取「这次正在回应的消息」里的图片，不取窗口里的历史图。
 
-        只负责「取」，不判活——探活要发 HEAD，放在调用方做，且带缓存。
-        limit 防止有人连发几十张图把请求体撑爆。
+        为什么要收紧：原来把整个窗口的图片都找出来一起塞给模型，多张图堆在
+        user 末尾，而文字上下文里只有一串「（图）」——模型分不清哪张图是
+        谁在什么时候发的，回答常常张冠李戴。现在只认 ts_set（来自合并槽的
+        精确时间戳）里的图，那些就是「当前这句」带的图，关系天然清楚。
+        ts_set 为空时返回空——不会退回「取全部」那种模糊行为。
         """
+        if not ts_set:
+            return []
         dq = self.ctx.get(str(gid))
         if not dq:
             return []
-        n = int(n if n is not None else self.cfg.get("chatter.context_n", 20))
-        rows = list(dq)[-max(1, n):]
-        if exclude_last and rows:
-            rows = rows[:-1]
-        if skip_ts:
-            rows = [r for r in rows if r[0] not in skip_ts]
         out: list[str] = []
-        for _ts, _nick, text, _src in rows:
+        for ts, _nick, text, _src in dq:
+            if float(ts) not in {float(t) for t in ts_set}:
+                continue
             for u in re.findall(r"\[IMG:([^\]\s]+)\]", text or ""):
                 if u not in out:
                     out.append(u)

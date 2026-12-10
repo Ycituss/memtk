@@ -3876,26 +3876,27 @@ class Bot:
                   + "\n  [dry-run] user ↓\n" + user + "\n  [dry-run] 未调用模型")
             return False
 
-        # 图片按消息走：当前这条 + 上下文里还留着的图片，都从本地缓存读。
-        # ctx 标记里存的是文件名（不是 URL），本地文件被清掉就读不出来，
-        # 那种情况当没图，不影响文字回复。
+        # 只把「当前这句消息」带的图发给模型。窗口里更早的图已经在
+        # context_text 里转成「[之前发过一张图]」文字标记，不再作为图片块——
+        # 多张图堆在末尾时模型分不清哪张是谁发的，回答会张冠李戴。
+        # 显式传进来的 img_keys 优先（测试/特殊路径用），否则从 ctx_skip
+        # （合并槽里当前消息的精确时间戳）取，绝不退回「取全部历史图」。
         keys: list[str] = []
         for k in (img_keys or []):
             if k not in keys:
                 keys.append(k)
-        try:
-            for k in self.persona.context_images(gid, exclude_last=False):
-                if k not in keys and not k.startswith("http"):
-                    keys.append(k)
-        except Exception as e:
-            print(f"  [img] 取上下文图片失败（忽略）：{type(e).__name__}: {e}")
+        if not keys and ctx_skip:
+            try:
+                keys = self.persona.context_images(gid, ts_set=ctx_skip)
+            except Exception as e:
+                print(f"  [img] 取当前消息图片失败（忽略）：{type(e).__name__}: {e}")
         images: list[str] = []
         for k in keys[:IMG_MAX_PER_MSG]:
             data_url = self.vision.data_url(k)
             if data_url:
                 images.append(data_url)
         if images:
-            print(f"  [img] 这次带 {len(images)} 张本地图给模型")
+            print(f"  [img] 这次带 {len(images)} 张当前消息的本地图给模型")
             user += f"\n（他这轮发了 {len(images)} 张图，图在后面，自己看）"
 
         try:

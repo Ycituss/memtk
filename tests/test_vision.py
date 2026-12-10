@@ -108,11 +108,26 @@ ps.push_ctx("751244359", "张三", "看图 " + Q.image_mark(key), 1000, "human")
 ps.push_ctx("751244359", "李四", "纯文字", 1010, "human")
 ctx = ps.context_text("751244359", n=5)
 ok("[IMG:" not in ctx, "提示词文本里不带标记")
-ok("（图）" in ctx, "图片位置留（图）占位")
-ok(ps.context_images("751244359", n=5) == [key], "取回的是文件名不是 URL")
+ok("[之前发过一张图]" in ctx, "图片位置留文字标记", ctx)
+ok(ps.context_images("751244359", ts_set={1000}) == [key],
+   "按时间戳取回当前消息的文件名")
+ok(ps.context_images("751244359", ts_set={1010}) == [],
+   "历史消息不会被当成当前图取走")
+ok(ps.context_images("751244359", ts_set=set()) == [], "不传时间戳不取图")
 ps2 = Persona(os.path.join(d, "p2.json"), cfg)
 ps2.push_ctx("751244359", "张三", "没有图片的老消息", 1000, "human")
-ok(ps2.context_images("751244359") == [], "老 ctx 不报错")
+ok(ps2.context_images("751244359", ts_set={1000}) == [], "老 ctx 不报错")
+
+print("\n5b. 多图分流：历史图只留文字标记")
+old_keys = [vc.save(PNG, f"hist{i}") for i in range(3)]
+for i, k in enumerate(old_keys):
+    ps.push_ctx("751244359", "张三", f"旧图{i} " + Q.image_mark(k), 2000 + i, "human")
+ps.push_ctx("751244359", "李四", "新图 " + Q.image_mark(key), 2010, "human")
+txt = ps.context_text("751244359", n=4)
+ok(txt.count("[之前发过一张图]") == 4, "四条消息里的图都转成文字标记", txt)
+ok("[IMG:" not in txt, "上下文里不裸奔文件名")
+ok(ps.context_images("751244359", ts_set={2010}) == [key],
+   "当前消息只取回 1 张新图，不带历史图")
 
 print("\n6. 多模态消息构造")
 a = types.SimpleNamespace(self_id="999999999", napcat_api="http://x",
@@ -138,7 +153,7 @@ def fake_chat(msgs, args, **kw):
 
 
 Q.M.chat = fake_chat
-bot.answer("751244359", "123", "张三", "看图", mode="reply")
+bot.answer("751244359", "123", "张三", "看图", mode="reply", img_keys=[key])
 m = CAP[-1]
 ok(isinstance(m[0]["content"], str), "system 是纯文本")
 ok([b["type"] for b in m[1]["content"]] == ["text", "image_url"], "user 是文字+图")
@@ -158,7 +173,7 @@ def fail_vision(msgs, args, **kw):
 
 
 Q.M.chat = fail_vision
-r = bot.answer("751244359", "123", "张三", "看图", mode="reply")
+r = bot.answer("751244359", "123", "张三", "看图", mode="reply", img_keys=[key])
 ok(len(CAP) == 2, "调用两次（带图失败后重试）", str(len(CAP)))
 ok(isinstance(CAP[0][1]["content"], list) and isinstance(CAP[1][1]["content"], str),
    "第一次带图，第二次纯文字")
