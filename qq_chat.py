@@ -481,33 +481,51 @@ IMG_CACHE_TTL = 300            # 探活结果缓存秒数；同一 URL 短时间
 
 
 def image_url_alive(url: str) -> bool:
-    """URL 还活着吗。只探不下载：HEAD 拿个状态就够，省流量也省时间。
+    """这个 URL 值不值得塞给模型。
 
-    失败一律当死图忽略——QQ 图床的 URL 带 rkey，几小时就失效，拿不到是常态，
-    不能让一条过期图把整次模型调用带崩。缓存 5 分钟：同一张图在上下文里会
-    被反复带进每次对话，每次都 HEAD 一遍是白花钱。
+    经验教训（用户报「@ + 图不回」）：QQ 图床的 URL 经常 **HEAD 被拒但 GET
+    正常**，而且 NapCat 在容器里给的往往是它自己的内网转发地址——本机 HEAD
+    不通，但 DeepSeek 那边根本不需要访问这个 URL 的话（比如图是 base64），
+    或者它自己的网络能通。所以早期版本「HEAD 403 就当没发图」是错的：
+    图照样要传给模型，让模型那边判断。
+
+    这里只挡两类明显没用的：非 http(s)、超长 URL（官方文档上限 8192）。
+    网络探测失败只记日志，不再决定要不要发图。缓存探活结果仅用于日志，
+    不影响返回值。
     """
     if not url or not url.startswith(("http://", "https://")):
+        return False
+    if len(url) > 8192:
         return False
     now = time.time()
     hit = getattr(image_url_alive, "_cache", None)
     if hit is None:
         hit = image_url_alive._cache = {}
     rec = hit.get(url)
-    if rec:
-        alive, till = rec
-        if now < till:
-            return bool(alive)
+    if rec and now < rec[1]:
+        return rec[0]
+
+    alive = True                  # 默认交给模型，不因本机网络问题丢图
     try:
         req = urllib.request.Request(url, method="HEAD", headers={
             "User-Agent": "Mozilla/5.0 (memtk)",
             "Referer": "https://qq.com/"})
         with urllib.request.urlopen(req, timeout=IMG_ALIVE_TIMEOUT) as r:
-            ok = 200 <= r.status < 400
+            alive = 200 <= r.status < 400
     except Exception:
-        ok = False
-    hit[url] = (ok, now + (IMG_CACHE_TTL if ok else 30))
-    return ok
+        # HEAD 不通不代表图死。再用带 Range 的 GET 试一次（有的图床只认 GET）。
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (memtk)",
+                "Referer": "https://qq.com/", "Range": "bytes=0-1023"})
+            with urllib.request.urlopen(req, timeout=IMG_ALIVE_TIMEOUT) as r:
+                alive = 200 <= r.status < 400
+        except Exception:
+            alive = True           # 两边都不通也照发——让模型自己试
+    hit[url] = (alive, now + IMG_CACHE_TTL)
+    if not alive:
+        print(f"  [img] URL 探测失败但照发给模型（{url[-32:]}）")
+    return alive
 
 
 def extract_image_urls(message) -> list[str]:
@@ -2837,20 +2855,20 @@ class Bot:
             print(f"  [delay] 这条排队 {time.time() - t_ev:.0f}s 才轮到")
 
         at_me, text, at_list, reply_id = parse_rich(ev.get("message"), self_id)
-        # 读图：图按消息走原有流程，不另开一套分支。URL 只探活不落盘，
-        # 死的/过期的直接当没发图——QQ 图床 rkey 会过期，这是常态。
-        # 标记先不放进 text：命令识别、复读判断、投喂识别都按纯文字走，
-        # 图片不能把「#帮助」变成一条永远匹配不上的怪命令。
-        img_urls = [u for u in extract_image_urls(ev.get("message"))
-                    if image_url_alive(u)]
-        if img_urls:
-            print(f"  [img] {len(img_urls)} 张图可用（{', '.join(x[-24:] for x in img_urls)}）")
+        # 读图：图按消息走原有流程，不另开一套分支。
+        # 注意：「有图」和「图能探活」是两回事。QQ 图床 URL 常失效，但即便
+        # 探活失败，这条消息也是一个用户动作——尤其是 @ 我 + 一张图那种，
+        # 把它当空消息丢掉，用户看到的就是「@ 了不理人」（真实踩过）。
+        raw_imgs = extract_image_urls(ev.get("message"))
+        img_urls = [u for u in raw_imgs if image_url_alive(u)]
+        if raw_imgs or any(
+                isinstance(s, dict) and s.get("type") == "image"
+                for s in (ev.get("message") or []) if isinstance(s, dict)):
+            print(f"  [img] 消息带图（可用 {len(img_urls)} 张）")
             if not text:
-                # 纯图消息：给流程一个占位，否则会被当空消息丢掉。
-                # 记忆库里也只留这句，不存 URL 更不存字节。
+                # 纯图消息：给流程一个占位，否则会被当空消息丢掉，
+                # 连 @ 都跟着一起没了。记忆库里只留这句，不存图片字节。
                 text = IMG_PLACEHOLDER
-        else:
-            img_urls = []
         # 命令先认出来，不管有没有 @：
         #   · 只在动词白名单里才算命令，所以「#今天的天气」照常走检索，不会被吞
         #   · 命令一律不进记忆库，否则以后搜「群」会命中一堆配置命令
@@ -3709,7 +3727,9 @@ class Bot:
                     images.append(u)
         except Exception as e:
             print(f"  [img] 取上下文图片失败（忽略）：{type(e).__name__}: {e}")
-        images = [u for u in images if image_url_alive(u)][:IMG_MAX_PER_MSG]
+        # 不再二次探活：handle 里已经探过，image_url_alive 也带了缓存。
+        # 这里重复一遍既浪费 HEAD，又可能把探活失败（但模型那边能读）的图丢掉。
+        images = images[:IMG_MAX_PER_MSG]
         if images:
             print(f"  [img] 这次带 {len(images)} 张图给模型")
             user += f"\n（他这轮发了 {len(images)} 张图，图在后面，自己看）"

@@ -55,13 +55,13 @@ ok(len(Q.extract_image_urls(many)) == Q.IMG_MAX_PER_MSG, "一次最多读几张�
 ok(Q.extract_image_urls([{"type": "image", "data": {"file": "/tmp/a.jpg"}}]) == [],
    "本地路径不发给模型")
 
-print("\n2. 探活")
-HITS = []
+print("\n2. 探活（只影响日志，不影响发不发图）")
+HEADS = []
 
 
 class H(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
-        HITS.append(self.path)
+        HEADS.append(self.path)
         self.send_response(200 if "ok" in self.path else 403)
         self.end_headers()
 
@@ -75,14 +75,15 @@ PORT = srv.server_address[1]
 GOOD = f"http://127.0.0.1:{PORT}/ok.jpg"
 DEAD = f"http://127.0.0.1:{PORT}/bad.jpg"
 
-ok(Q.image_url_alive(GOOD), "200 判活")
-ok(not Q.image_url_alive(DEAD), "403 判死（忽略，不当图）")
+ok(Q.image_url_alive(GOOD) is True, "200 判活")
+ok(Q.image_url_alive(DEAD) is True,
+   "403 也照发给模型（本机 HEAD 不通≠图死；用户报过这个坑）")
 before = len(Q.image_url_alive._cache)
-cached = Q.image_url_alive(DEAD)
-ok(cached is False and len(Q.image_url_alive._cache) == before,
-   "探活结果缓存，不重复 HEAD")
-ok(not Q.image_url_alive("base64://abc"), "非 http 直接判死")
-ok(not Q.image_url_alive("http://127.0.0.1:1/x.jpg"), "连接失败不抛异常")
+Q.image_url_alive(DEAD)
+ok(len(Q.image_url_alive._cache) == before, "探活结果缓存，不重复 HEAD")
+ok(Q.image_url_alive("base64://abc") is False, "非 http 直接判死")
+ok(Q.image_url_alive("http://127.0.0.1:1/x.jpg") is True,
+   "连接失败也不丢图，交给模型试")
 
 print("\n3. ctx 标记")
 d = tempfile.mkdtemp()
@@ -154,14 +155,26 @@ ok(isinstance(CAP[0][1]["content"], list), "第一次带图")
 ok(isinstance(CAP[1][1]["content"], str), "第二次去图")
 ok(r is True, "去图后正常回复，不是静默")
 
-print("\n7. 403 的图不进请求")
+print("\n7. @ + 图但探活失败：仍要回复（用户报的 bug）")
 CAP.clear()
 Q.M.chat = fake_chat
-ps3 = Persona(os.path.join(d, "p3.json"), cfg)
-ps3.push_ctx("751244359", "张三", "看图 " + Q.image_mark(DEAD), 1000, "human")
-bot.persona = ps3
-bot.answer("751244359", "123", "张三", "看图", mode="reply")
-ok(isinstance(CAP[-1][1]["content"], str), "死图直接当没图，走纯文字")
+ps4 = Persona(os.path.join(d, "p4.json"), cfg)
+bot.persona = ps4
+bot.should_chatter = lambda *a, **k: False
+bot.try_custom = lambda *a, **k: False
+bot.handle({
+    "post_type": "message", "message_type": "group", "group_id": "751244359",
+    "user_id": "123456789", "self_id": "999999999", "message_id": "m1",
+    "time": 1000, "sender": {"card": "秀吉"},
+    "message": [{"type": "at", "data": {"qq": "999999999"}},
+                {"type": "image", "data": {"url": DEAD}}],
+})
+bot._flush_pending(1010)
+ok(len(CAP) == 1, "@ + 图探活失败仍走模型（不是静默）", str(len(CAP)))
+if CAP:
+    ok([b["type"] for b in CAP[-1][1]["content"]] == ["text", "image_url"],
+       "图块照带，让模型自己判断能不能读")
+ok("（发了一张图）" in ps4.ctx["751244359"][-2][2], "纯图消息有占位，@ 不丢")
 
 print("\n8. 不落盘")
 # 图片字节不写任何文件：代码里只有 URL 标记进 ctx，没有 open(...,'wb') 图片路径
