@@ -164,6 +164,7 @@ SET_KEYS = {
     # 菜价
     "菜价缓存": "veg.cache_min",
     "读图": "vision.enabled", "读图开关": "vision.enabled",
+    "图片描述": "vision.describe", "图描述": "vision.describe",
     "图缓存大小": "vision.max_mb", "图缓存容量": "vision.max_mb",
     "图缓存天数": "vision.max_days", "图保留天数": "vision.max_days",
     # @ 探针：排查「明明 @ 了却没认出来」时打开
@@ -269,6 +270,7 @@ TUNABLE_DESC = {
     "expression.enabled": "是否把学到的说话样子注入",
     "expression.inject": "表达库是否参与生成",
     "vision.enabled": "图片是否下载到本地再送给模型",
+    "vision.describe": "是否为图片生成文字描述存进上下文",
     "llm.api_key": "模型密钥，只显示前后几位",
     "llm.base_url": "接口地址，留空跟随环境变量",
     "llm.model": "模型名，留空跟随环境变量",

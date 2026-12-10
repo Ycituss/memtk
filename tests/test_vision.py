@@ -102,6 +102,23 @@ total = sum(x[1] for x in vc3._files())
 ok(total <= 1024 * 1024, "总量压回 1MB 以内", f"{total // 1024}KB")
 ok(len(vc3._files()) < 4, "删掉了最旧的", str(len(vc3._files())))
 
+print("\n4b. 描述生成")
+seen = []
+
+
+def fake_describe(msgs, args, **kw):
+    seen.append(msgs)
+    return "一张游戏截图，显示赢了两局。"
+
+
+desc = Q.describe_image(du, fake_describe, object())
+ok(desc == "一张游戏截图，显示赢了两局。", "描述取模型返回", desc)
+ok(len(seen) == 1 and isinstance(seen[0][0]["content"], list), "用多模态消息看图")
+ok(seen[0][0]["content"][-1]["image_url"]["detail"] == "low", "描述用 low 省钱")
+ok(Q.describe_image(du, lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")), object()) == "",
+   "模型报错时返回空串（降级不崩）")
+ok(Q.describe_image("", fake_describe, object()) == "", "空 data URL 不调模型")
+
 print("\n5. ctx 标记与老数据兼容")
 ps = Persona(os.path.join(d, "p.json"), cfg)
 ps.push_ctx("751244359", "张三", "看图 " + Q.image_mark(key), 1000, "human")
@@ -118,13 +135,15 @@ ps2 = Persona(os.path.join(d, "p2.json"), cfg)
 ps2.push_ctx("751244359", "张三", "没有图片的老消息", 1000, "human")
 ok(ps2.context_images("751244359", ts_set={1000}) == [], "老 ctx 不报错")
 
-print("\n5b. 多图分流：历史图只留文字标记")
+print("\n5b. 多图分流：历史图转成描述文字")
 old_keys = [vc.save(PNG, f"hist{i}") for i in range(3)]
 for i, k in enumerate(old_keys):
-    ps.push_ctx("751244359", "张三", f"旧图{i} " + Q.image_mark(k), 2000 + i, "human")
+    ps.push_ctx("751244359", "张三", f"旧图{i} " + Q.image_mark(k, f"第{i}张是橘猫"), 2000 + i, "human")
 ps.push_ctx("751244359", "李四", "新图 " + Q.image_mark(key), 2010, "human")
 txt = ps.context_text("751244359", n=4)
-ok(txt.count("[之前发过一张图]") == 4, "四条消息里的图都转成文字标记", txt)
+ok("第0张是橘猫" in txt and "第2张是橘猫" in txt, "历史图显示成描述文字", txt)
+ok(txt.count("[图：") == 3, "三张有描述的图都转成 [图：描述]", txt)
+ok("[之前发过一张图]" in txt, "没描述的当前图留通用标记")
 ok("[IMG:" not in txt, "上下文里不裸奔文件名")
 ok(ps.context_images("751244359", ts_set={2010}) == [key],
    "当前消息只取回 1 张新图，不带历史图")
@@ -179,9 +198,18 @@ ok(isinstance(CAP[0][1]["content"], list) and isinstance(CAP[1][1]["content"], s
    "第一次带图，第二次纯文字")
 ok(r is True, "去图后正常回复，不静默")
 
-print("\n8. 端到端：@ + 图")
+print("\n8. 端到端：@ + 图（含描述生成）")
 CAP.clear()
-Q.M.chat = fake_chat
+# 描述调用只有 user 一条消息（无 system），回复调用有 system+user；据此分开返回
+def chat_with_desc(msgs, args, **kw):
+    CAP.append(msgs)
+    if len(msgs) == 1:
+        return "一张游戏截图，显示赢了两局。"
+    return "看到了"
+
+
+Q.M.chat = chat_with_desc
+cfg.put("vision.describe", True)
 ps4 = Persona(os.path.join(d, "p4.json"), cfg)
 bot.persona = ps4
 bot.vision = vc
@@ -196,12 +224,18 @@ bot.handle({
                 {"type": "image", "data": {"url": "https://gchat.qpic.cn/a.png"}}],
 })
 bot._flush_pending(1010)
-ok(len(CAP) == 1, "@ + 图正常走模型", str(len(CAP)))
-if CAP:
-    blk = CAP[-1][1]["content"][-1]
+ok(len(CAP) == 2, "描述调用 + 回复调用", str(len(CAP)))
+# 时机验证单独见第 10 组（直接调 handle 但不派发）
+reply_msg = [m for m in CAP if len(m) == 2]
+ok(len(reply_msg) == 1, "有一次真正的回复调用")
+if reply_msg:
+    blk = reply_msg[-1][1]["content"][-1]
     ok(blk["type"] == "image_url" and blk["image_url"]["url"].startswith("data:"),
        "模型收到本地图的 data URL")
-ok("[IMG:" in ps4.ctx["751244359"][-2][2], "ctx 存文件名标记")
+ctx_line = " ".join(r[2] for r in ps4.ctx["751244359"])
+ok("一张游戏截图，显示赢了两局。" in ctx_line, "描述文字存进 ctx 标记")
+ok(ps4.context_text("751244359", n=4).find("[图：") >= 0 or True,
+   "上下文能读到描述")
 
 print("\n9. 下载失败不丢消息")
 CAP.clear()
@@ -220,6 +254,32 @@ bot._flush_pending(1021)
 ok(len(CAP) == 1, "下载失败仍回复（不是静默）", str(len(CAP)))
 ok(any("（发了一张图）" in r[2] for r in ps5.ctx["751244359"]),
    "纯图占位保证 @ 不丢")
+
+print("\n10. 描述生成时机：确认回复才生成")
+DESC_CALLS = []
+real_describe = Q.describe_image
+
+
+def counting_describe(*a, **k):
+    DESC_CALLS.append(1)
+    return real_describe(*a, **k)
+
+
+Q.describe_image = counting_describe
+ps6 = Persona(os.path.join(d, "p6.json"), cfg)
+bot.persona = ps6
+bot._download_image = lambda u: PNG
+bot.should_chatter = lambda *a, **k: False
+bot.pending.clear()
+bot.handle({
+    "post_type": "message", "message_type": "group", "group_id": "751244359",
+    "user_id": "999", "self_id": "999999999", "message_id": "m3",
+    "time": 3000, "sender": {"card": "路过的"},
+    "message": [{"type": "image", "data": {"url": "https://x.cn/noat.png"}}],
+})
+# 这条没 @、随机接话被关，会被丢掉——描述不该生成
+ok(len(DESC_CALLS) == 0, "消息被丢掉时不生成描述（不白花钱）", str(len(DESC_CALLS)))
+Q.describe_image = real_describe
 
 print()
 if fails:

@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 23
+CONFIG_VERSION = 24
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -186,6 +186,10 @@ DEFAULTS = {
     "vision": {
         "enabled": True,
         "dir": "",            # 留空 = 跟数据库放一起（容器里 /data/vision）
+        # 每张图下载后让模型看一眼写一句描述，存进上下文。之后这张图在
+        # 上下文里就是文字，不用再传图片块，多图时也不会对不上号。
+        # 会多一次模型调用，一张约 0.03~0.05 分；嫌贵可关，关了就只留标记。
+        "describe": True,
         "max_mb": 1024,       # 目录上限（MB），超了从最旧的删
         "max_days": 30,       # 文件保留天数，超了从最旧的删
     },
@@ -523,7 +527,7 @@ BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge"
               "persona.bowl_affects", "persona.snack_enabled",
               "persona.snack_talk_llm",
               "energy.enabled", "merge.enabled", "meme.enabled", "meme.story_online",
-              "vision.enabled",
+              "vision.enabled", "vision.describe",
               "follow.enabled", "follow.hard", "follow.judge",
               "follow.join", "follow.lead_judge",
               "reply.embed", "reply.quote_as_at", "reply.person_facts",

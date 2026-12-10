@@ -473,7 +473,7 @@ def parse_rich(message, self_id: str) -> tuple[bool, str, list[str], str]:
 #   [IMG:<url>]
 # 渲染提示词时识别并剥掉，URL 单独收集成 image_url 块。这样老 ctx（没有
 # 标记）天然兼容，记忆库里也只是「发了一张图」这种占位，不落图片字节。
-IMG_MARK = re.compile(r"\[IMG:([^\]\s]+)\]")
+IMG_MARK = re.compile(r"\[IMG:([^\]]+)\]")
 IMG_PLACEHOLDER = "（发了一张图）"
 IMG_ALIVE_TIMEOUT = 6          # 探活超时秒数；QQ 图床偶尔慢，不能卡住工作线程
 IMG_MAX_PER_MSG = 4            # 一条消息最多读几张，防刷图
@@ -552,9 +552,14 @@ def extract_image_urls(message) -> list[str]:
     return out[:IMG_MAX_PER_MSG]
 
 
-def image_mark(key: str) -> str:
-    """key 是本地缓存的文件名（sha1），不是 URL——URL 里有 ] 和空格会破坏标记。"""
-    return f"[IMG:{key}]"
+def image_mark(key: str, desc: str = "") -> str:
+    """标记格式：[IMG:文件名|描述]。
+
+    文件名在前、描述在后，用 | 分隔：取图时只认第一段，描述不参与文件读取。
+    描述里不能出现 ]（会破坏正则），生成时统一替换掉。
+    """
+    desc = re.sub(r"[\]\[|]", " ", str(desc or "")).strip()
+    return f"[IMG:{key}|{desc}]" if desc else f"[IMG:{key}]"
 
 
 class VisionCache:
@@ -692,6 +697,35 @@ class VisionCache:
         mime = {"jpg": "image/jpeg", "png": "image/png",
                 "gif": "image/gif", "webp": "image/webp"}.get(ext, "image/jpeg")
         return f"data:{mime};base64,{_b64.b64encode(data).decode('ascii')}"
+
+
+IMG_DESCRIBE = """用一句中文描述这张图里有什么，给没看到图的人听。
+只说画面内容（人、物、文字、场景），不要猜测用途、不要评价、不要解释。
+20 字以内，不要引号，不要 Markdown。例如：一张游戏结算截图，显示赢了两局。"""
+
+
+def describe_image(data_url: str, chat_fn, args) -> str:
+    """让模型看一眼图，生成一句描述。失败返回空串（调用方降级为通用标记）。
+
+    为什么单独调一次：描述要存进 ctx 长期用，必须是一次性生成、之后只读文字。
+    如果等到下次对话再让模型「顺便回忆」，那图还得再传一遍，等于每次都付费。
+    low 细节 + 20 字上限，一张约 0.03~0.05 分。
+    """
+    if not data_url:
+        return ""
+    try:
+        ans = chat_fn([
+            {"role": "user", "content": [
+                {"type": "text", "text": IMG_DESCRIBE},
+                {"type": "image_url",
+                 "image_url": {"url": data_url, "detail": "low"}},
+            ]},
+        ], args, temperature=0.0, max_tokens=80)
+    except Exception as e:
+        print(f"  [img] 生成描述失败：{type(e).__name__}: {e}")
+        return ""
+    ans = re.sub(r"\[|\]|\||[\r\n]+", " ", str(ans or "")).strip()
+    return ans[:80]
 
 
 # 虚词表。二字切片里只要沾上这些字就不算「说了同一件事」——
@@ -3022,6 +3056,8 @@ class Bot:
                     img_fallback.append(u)
             print(f"  [img] 消息带图：本地存 {len(img_keys)} 张，"
                   f"下载失败 {len(img_fallback)} 张")
+            # 描述不在这里生成：收图时还不知道这条会不会被回复。等确认要
+            # 调模型（进窗口/被接话选中）时再生成，被丢掉的消息不花这份钱。
         elif has_image:
             img_fallback = raw_imgs         # 开关关了，退回 URL 模式
         if has_image and not text:
@@ -3898,6 +3934,22 @@ class Bot:
         if images:
             print(f"  [img] 这次带 {len(images)} 张当前消息的本地图给模型")
             user += f"\n（他这轮发了 {len(images)} 张图，图在后面，自己看）"
+            # 只有在确认要用图回复时，才让模型看一眼写描述，回写 ctx。
+            # 收图当下还不知道这条会不会被回复（8% 抽签可能丢掉），那时生成
+            # 就是白花钱。这里能走到，说明已经被选中作为一次回复。
+            if self.cfg.get("vision.describe", True) and ctx_skip:
+                for k in keys[:IMG_MAX_PER_MSG]:
+                    # 已有描述就不重复花钱（同图可能被回复多次）
+                    already = any(
+                        f"[IMG:{k}|" in (r[2] or "")
+                        for r in (self.persona.ctx.get(gid) or []))
+                    if already:
+                        continue
+                    desc = describe_image(
+                        self.vision.data_url(k), M.chat, self.llm_args)
+                    if desc:
+                        self.persona.attach_image_desc(gid, ctx_skip, k, desc)
+                        print(f"  [img] 记下描述：{desc}")
 
         try:
             if images:

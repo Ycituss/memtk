@@ -855,10 +855,13 @@ class Persona:
             hhmm = datetime.fromtimestamp(ts, TZ).strftime("%H:%M")
             who = "我" if src == "bot" else nick
             # 图片按消息分流：当前这句的图由调用方转成 image_url 块，
-            # 窗口里更早的图只留「[之前发过一张图]」文字标记。
-            # 这样模型读上下文时不会看到一堆没有归属的图片块——它分不清
-            # 哪张图对应哪句话（真实踩过：多图时回答张冠李戴）。
-            text = re.sub(r"\[IMG:[^\]\s]+\]", "[之前发过一张图]", text or "")
+            # 窗口里更早的图用生成好的文字描述代替——模型记住「那张图是什么」，
+            # 不用再传图片块，也不会对不上号。没描述成功才留通用标记。
+            def _img_text(m):
+                parts = m.group(1).split("|", 1)
+                return f"[图：{parts[1]}]" if len(parts) > 1 and parts[1] else "[之前发过一张图]"
+
+            text = re.sub(r"\[IMG:([^\]]+)\]", _img_text, text or "")
             out.append(f"[{hhmm}] {who}: {text}")
         return "\n".join(out)
 
@@ -881,10 +884,38 @@ class Persona:
         for ts, _nick, text, _src in dq:
             if float(ts) not in {float(t) for t in ts_set}:
                 continue
-            for u in re.findall(r"\[IMG:([^\]\s]+)\]", text or ""):
-                if u not in out:
-                    out.append(u)
+            for u in re.findall(r"\[IMG:([^\]]+)\]", text or ""):
+                # 标记格式 [IMG:文件名|描述]，只取文件名
+                key = u.split("|", 1)[0]
+                if key not in out:
+                    out.append(key)
         return out[-max(1, limit):]
+
+    def attach_image_desc(self, gid: str, ts_set: set, key: str,
+                          desc: str) -> bool:
+        """给当前消息的那条 ctx 记录补上图片描述，返回有没有改到。
+
+        描述只在确认要回复时才生成（收图时还不知道会不会用）。生成后写回
+        ctx，之后这张图在上下文里就是「[图：描述]」文字，不必再传图片块。
+        只改 ts_set 里的记录——那是当前正在回应的消息，别误改别人的。
+        """
+        if not desc or not ts_set or not key:
+            return False
+        dq = self.ctx.get(str(gid))
+        if not dq:
+            return False
+        wanted = {float(t) for t in ts_set}
+        mark_old = f"[IMG:{key}]"
+        mark_new = f"[IMG:{key}|{desc}]"
+        hit = False
+        for i, (ts, nick, text, src) in enumerate(dq):
+            if float(ts) not in wanted or mark_old not in (text or ""):
+                continue
+            dq[i] = (ts, nick, text.replace(mark_old, mark_new), src)
+            hit = True
+        if hit:
+            self.dirty = True
+        return hit
 
     # ── 状态小结（给 #状态 用）────────────────────────────
     def status_line(self, gid: str, now: float | None = None) -> str:
