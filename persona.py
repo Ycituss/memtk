@@ -31,6 +31,7 @@ Bot 那边会按概率让它小声嘟囔一句偷吃的话（台词从 25 条池
 import json
 import os
 import random
+import re
 import tempfile
 import time
 from collections import deque
@@ -853,8 +854,36 @@ class Persona:
         for ts, nick, text, src in rows:
             hhmm = datetime.fromtimestamp(ts, TZ).strftime("%H:%M")
             who = "我" if src == "bot" else nick
+            # 图片标记不进提示词文本：URL 太长且模型看不懂裸链接，
+            # 由调用方单独转成 image_url 块。这里只留一句占位。
+            text = re.sub(r"\[IMG:[^\]\s]+\]", "（图）", text or "")
             out.append(f"[{hhmm}] {who}: {text}")
         return "\n".join(out)
+
+    def context_images(self, gid: str, n: int | None = None,
+                       exclude_last: bool = False,
+                       skip_ts: set | None = None,
+                       limit: int = 8) -> list[str]:
+        """从最近上下文里取还带着图片标记的图片 URL，按时间从旧到新。
+
+        只负责「取」，不判活——探活要发 HEAD，放在调用方做，且带缓存。
+        limit 防止有人连发几十张图把请求体撑爆。
+        """
+        dq = self.ctx.get(str(gid))
+        if not dq:
+            return []
+        n = int(n if n is not None else self.cfg.get("chatter.context_n", 20))
+        rows = list(dq)[-max(1, n):]
+        if exclude_last and rows:
+            rows = rows[:-1]
+        if skip_ts:
+            rows = [r for r in rows if r[0] not in skip_ts]
+        out: list[str] = []
+        for _ts, _nick, text, _src in rows:
+            for u in re.findall(r"\[IMG:([^\]\s]+)\]", text or ""):
+                if u not in out:
+                    out.append(u)
+        return out[-max(1, limit):]
 
     # ── 状态小结（给 #状态 用）────────────────────────────
     def status_line(self, gid: str, now: float | None = None) -> str:

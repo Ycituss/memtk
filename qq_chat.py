@@ -469,6 +469,75 @@ def parse_rich(message, self_id: str) -> tuple[bool, str, list[str], str]:
     return at_me, "".join(parts).strip(), at_list, reply_id
 
 
+# 图片标记。ctx 里沿用四元组不动，把 URL 藏在 text 的这个标记里：
+#   [IMG:<url>]
+# 渲染提示词时识别并剥掉，URL 单独收集成 image_url 块。这样老 ctx（没有
+# 标记）天然兼容，记忆库里也只是「发了一张图」这种占位，不落图片字节。
+IMG_MARK = re.compile(r"\[IMG:([^\]\s]+)\]")
+IMG_PLACEHOLDER = "（发了一张图）"
+IMG_ALIVE_TIMEOUT = 6          # 探活超时秒数；QQ 图床偶尔慢，不能卡住工作线程
+IMG_MAX_PER_MSG = 4            # 一条消息最多读几张，防刷图
+IMG_CACHE_TTL = 300            # 探活结果缓存秒数；同一 URL 短时间内不重复 HEAD
+
+
+def image_url_alive(url: str) -> bool:
+    """URL 还活着吗。只探不下载：HEAD 拿个状态就够，省流量也省时间。
+
+    失败一律当死图忽略——QQ 图床的 URL 带 rkey，几小时就失效，拿不到是常态，
+    不能让一条过期图把整次模型调用带崩。缓存 5 分钟：同一张图在上下文里会
+    被反复带进每次对话，每次都 HEAD 一遍是白花钱。
+    """
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    now = time.time()
+    hit = getattr(image_url_alive, "_cache", None)
+    if hit is None:
+        hit = image_url_alive._cache = {}
+    rec = hit.get(url)
+    if rec:
+        alive, till = rec
+        if now < till:
+            return bool(alive)
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={
+            "User-Agent": "Mozilla/5.0 (memtk)",
+            "Referer": "https://qq.com/"})
+        with urllib.request.urlopen(req, timeout=IMG_ALIVE_TIMEOUT) as r:
+            ok = 200 <= r.status < 400
+    except Exception:
+        ok = False
+    hit[url] = (ok, now + (IMG_CACHE_TTL if ok else 30))
+    return ok
+
+
+def extract_image_urls(message) -> list[str]:
+    """从 NapCat 事件里取图片 URL，只取能用的 http(s) 直链。
+
+    base64:// 那种是 NapCat 本地文件，模型端读不到；CQ 码字符串那条路
+    （Array 格式关掉时）也认，正则和 _image_of 里的是同一套。
+    """
+    out: list[str] = []
+    if isinstance(message, str):
+        for u in re.findall(r"\[CQ:image,[^\]]*url=([^,\]]+)", message):
+            if u.startswith(("http://", "https://")) and u not in out:
+                out.append(u)
+        return out[:IMG_MAX_PER_MSG]
+    for seg in message or []:
+        if not isinstance(seg, dict) or seg.get("type") != "image":
+            continue
+        d = seg.get("data") or {}
+        u = str(d.get("url") or "")
+        if u.startswith(("http://", "https://")) and u not in out:
+            out.append(u)
+        if len(out) >= IMG_MAX_PER_MSG:
+            break
+    return out[:IMG_MAX_PER_MSG]
+
+
+def image_mark(url: str) -> str:
+    return f"[IMG:{url}]"
+
+
 # 虚词表。二字切片里只要沾上这些字就不算「说了同一件事」——
 # 「你还记得我吗」和「今天吃了吗」共享「了吗」，但那不叫相关。
 _FUNC_CHARS = set("我你他她它吗呢吧啊的了是不这那就都也还说要会能有个什么怎嘛呀哦嗯")
@@ -2768,6 +2837,20 @@ class Bot:
             print(f"  [delay] 这条排队 {time.time() - t_ev:.0f}s 才轮到")
 
         at_me, text, at_list, reply_id = parse_rich(ev.get("message"), self_id)
+        # 读图：图按消息走原有流程，不另开一套分支。URL 只探活不落盘，
+        # 死的/过期的直接当没发图——QQ 图床 rkey 会过期，这是常态。
+        # 标记先不放进 text：命令识别、复读判断、投喂识别都按纯文字走，
+        # 图片不能把「#帮助」变成一条永远匹配不上的怪命令。
+        img_urls = [u for u in extract_image_urls(ev.get("message"))
+                    if image_url_alive(u)]
+        if img_urls:
+            print(f"  [img] {len(img_urls)} 张图可用（{', '.join(x[-24:] for x in img_urls)}）")
+            if not text:
+                # 纯图消息：给流程一个占位，否则会被当空消息丢掉。
+                # 记忆库里也只留这句，不存 URL 更不存字节。
+                text = IMG_PLACEHOLDER
+        else:
+            img_urls = []
         # 命令先认出来，不管有没有 @：
         #   · 只在动词白名单里才算命令，所以「#今天的天气」照常走检索，不会被吞
         #   · 命令一律不进记忆库，否则以后搜「群」会命中一堆配置命令
@@ -2918,7 +3001,13 @@ class Bot:
         # 精力按「群里有多少人在说话」恢复，和「有没有人投喂」无关——
         # 这就是白饭与精力分家的落点。
         if text:
-            self.persona.push_ctx(gid, nick_now or qq, text, ts)
+            # ctx 里带图片标记，供下次对话拼 image_url 块。记忆库那边只存
+            # 占位文本（见 write_live），不落 URL 更不落字节——图会过期，
+            # 存了也是死链，还白占库。
+            ctx_text = text
+            if img_urls:
+                ctx_text = text + " " + " ".join(image_mark(u) for u in img_urls)
+            self.persona.push_ctx(gid, nick_now or qq, ctx_text, ts)
         self.persona.note_activity(gid, 1, ts)
 
         # 这个人正在连发（合并槽里还有他的上一句）→ 这条并进去，不再重新判断。
@@ -3432,6 +3521,8 @@ class Bot:
             if src != "human":
                 continue
             t = CQ_ANY.sub("", text or "").strip()
+            # 图片标记是给多模态请求用的，不能当「真人原话示例」照抄
+            t = IMG_MARK.sub("", t).strip()
             if not (2 <= len(t) <= 40) or t in seen:
                 continue
             seen.add(t)
@@ -3444,7 +3535,8 @@ class Bot:
     def answer(self, gid: str, qq: str, nick_now: str, text: str,
                mid: str = "", mode: str = "reply", fed: float = 0.0,
                wrote_mid: str | None = None,
-               ctx_skip: set | None = None) -> bool:
+               ctx_skip: set | None = None,
+               img_urls: list[str] | None = None) -> bool:
         """被叫 / 被投喂 / 自己插话 / 会话窗口跟进 走同一条生成路径。
 
         投喂和主动都不检索四年历史：投喂那句「#投喂」本身没有检索价值；自己
@@ -3604,16 +3696,63 @@ class Bot:
                   + "\n  [dry-run] user ↓\n" + user + "\n  [dry-run] 未调用模型")
             return False
 
+        # 图片按消息走：当前这条的图片 + 上下文里还活着的图片，一起作为
+        # image_url 块发给模型。发之前再探一次活——上下文里的老图 rkey 多半
+        # 已经过期，死的直接丢掉，不能让一张死图把整次调用带崩。
+        images: list[str] = []
+        for u in (img_urls or []):
+            if u not in images:
+                images.append(u)
         try:
+            for u in self.persona.context_images(gid, exclude_last=False):
+                if u not in images and image_url_alive(u):
+                    images.append(u)
+        except Exception as e:
+            print(f"  [img] 取上下文图片失败（忽略）：{type(e).__name__}: {e}")
+        images = [u for u in images if image_url_alive(u)][:IMG_MAX_PER_MSG]
+        if images:
+            print(f"  [img] 这次带 {len(images)} 张图给模型")
+            user += f"\n（他这轮发了 {len(images)} 张图，图在后面，自己看）"
+
+        try:
+            if images:
+                # OpenAI 兼容格式：content 从字符串换成块数组。system 保持
+                # 纯文本（图片放 user 里，DeepSeek 文档明确支持）。
+                user_content = ([{"type": "text", "text": user}]
+                                + [{"type": "image_url",
+                                    "image_url": {"url": u, "detail": "low"}}
+                                   for u in images])
+                messages = [{"role": "system", "content": sys_p},
+                            {"role": "user", "content": user_content}]
+            else:
+                messages = [{"role": "system", "content": sys_p},
+                            {"role": "user", "content": user}]
             ans = M.chat(
-                [{"role": "system", "content": sys_p},
-                 {"role": "user", "content": user}],
+                messages,
                 self.llm_args,
                 temperature=float(self.cfg.get("reply.temperature", 0.7)),
                 max_tokens=int(self.cfg.get("reply.max_tokens", 800)),
             )
         except Exception as e:
             print(f"  [llm] 调用失败: {type(e).__name__}: {e}")
+            if images:
+                # 图片可能导致 400（格式/过期/安全策略）。去掉图再试一次，
+                # 别让「带图的消息」变成机器人完全不理人。
+                try:
+                    print("  [img] 带图失败，去掉图片重试一次")
+                    ans = M.chat(
+                        [{"role": "system", "content": sys_p},
+                         {"role": "user", "content": user}],
+                        self.llm_args,
+                        temperature=float(self.cfg.get("reply.temperature", 0.7)),
+                        max_tokens=int(self.cfg.get("reply.max_tokens", 800)),
+                    )
+                except Exception as e2:
+                    print(f"  [llm] 纯文字重试也失败：{type(e2).__name__}: {e2}")
+                    ans = ""
+            else:
+                ans = ""
+        if not ans:
             if mode == "reply":
                 txt = "脑子卡住了…等下再说。"
                 return bool(self.reply(gid, txt, mid or None,
