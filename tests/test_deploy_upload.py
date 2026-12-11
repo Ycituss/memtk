@@ -102,6 +102,17 @@ ok(b"memtk-9.9.9.tar.gz.sha256" in sent[1] and b"deadbeef" in sent[1],
    "第二个请求带 sha256 文件名和内容")
 ok(b"memtk-9.9.9.tar.gz\"\r\n" in sent[0], "第一个请求仍是包本身")
 
+print("\n3c. 运维脚本单独上传到指定目录/改名（update.sh 不随包走）")
+seen2 = {}
+def rename_opener(req, timeout):
+    seen2["body"] = req.data
+    return Resp(json.dumps({"code": 200, "message": "success", "data": None}))
+c2 = dict(conf, target_dir="/opt/qqbot", _rename="update.sh")
+r4 = U.upload(pkg, c2, rename_opener)
+ok(r4["ok"] and "/opt/qqbot/update.sh" in r4["message"], "目标目录与改名生效", str(r4))
+ok(b'name="path"\r\n\r\n/opt/qqbot' in seen2["body"], "远端目录进了 path 字段")
+ok(b'filename="update.sh"' in seen2["body"], "远端文件名是 update.sh")
+
 print("\n4. 配置没填就跳过，不影响打包")
 ok(not U.ready(None), "没配置文件跳过")
 ok(not U.ready({"enabled": True, "base_url": "https://1panel.example.com:9000",

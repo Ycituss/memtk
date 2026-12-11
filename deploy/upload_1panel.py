@@ -103,9 +103,11 @@ def upload(package: Path | str, conf: dict, opener=None) -> dict:
     if "/" not in dest:
         dest = "/" + dest
     ts = str(int(time.time()))
+    # 运维脚本单独上传时可能需要改远端文件名（本地 staging 名 → update.sh）
+    remote_file = str(conf.get("_rename") or p.name)
     boundary, body = multipart(
         {"path": dest, "overwrite": "true" if conf.get("overwrite", True) else "false"},
-        p.name, p.read_bytes())
+        remote_file, p.read_bytes())
     headers = {
         "1Panel-Token": sign(key, ts, conf.get("auth", "hmac")),
         "1Panel-Timestamp": ts,
@@ -125,7 +127,7 @@ def upload(package: Path | str, conf: dict, opener=None) -> dict:
             return {"ok": False, "message": f"返回不是 JSON：{text[:120]}"}
         code = data.get("code")
         if code == 200:
-            return {"ok": True, "message": f"已上传到 {dest}/{p.name}"}
+            return {"ok": True, "message": f"已上传到 {dest}/{remote_file}"}
         return {"ok": False,
                 "message": f"1Panel 返回 code={code}：{data.get('message') or text[:120]}"}
     except urllib.error.HTTPError as e:
@@ -147,7 +149,34 @@ def upload_many(paths, conf: dict, opener=None) -> list[dict]:
 
 def main() -> int:
     c = load_conf()
-    args = [Path(x) for x in sys.argv[1:]]
+    # --ops：把运维脚本（update.sh 等）单独送到服务器的 /opt/qqbot/。
+    # update.sh 在 deploy/ 里，而服务器 rsync 排除 deploy/，靠包永远带不上去。
+    # 路径写死在代码里，不收命令行参数——Git Bash 会把 `/opt/qqbot` 这种
+    # 参数自动转成 Windows 路径（C:/.../PortableGit/opt/qqbot），传错地方。
+    # 可选 --dir <目录> --name <文件名> 供测试/特殊场景用（同样有上述转换风险）。
+    remote_dir = remote_name = None
+    argv = list(sys.argv[1:])
+    if "--ops" in argv:
+        argv.remove("--ops")
+        remote_dir = "/opt/qqbot"
+        # 文件名沿用源文件（update.sh 就是 update.sh），不改名
+    for flag, key in (("--dir", "dir"), ("--name", "name")):
+        if flag in argv:
+            i = argv.index(flag)
+            if i + 1 < len(argv):
+                val = argv.pop(i + 1)
+                argv.pop(i)
+                if key == "dir":
+                    remote_dir = val
+                else:
+                    remote_name = val
+    if remote_dir:
+        c = dict(c or {})
+        c["target_dir"] = remote_dir
+    if remote_name:
+        c = dict(c or {})
+        c["_rename"] = remote_name
+    args = [Path(x) for x in argv]
     if args:
         pkgs = args
     else:

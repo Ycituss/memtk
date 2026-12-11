@@ -158,8 +158,9 @@ def main() -> int:
     print(f"大小   {size/1024:.1f} KB / {len(files)} 个文件")
     print(f"sha256 {digest}")
     print()
-    print("服务器上更新（手动执行）：")
-    print(f"  bash /opt/qqbot/update.sh /tmp/{name}")
+    print("服务器上更新（手动执行，指令固定）：")
+    print("  bash /opt/qqbot/update.sh")
+    print(f"  # 自动选 /tmp 里版本号最高的包（本次 {name}）")
     print()
 
     # 配置填好后自动传到服务器 /tmp；包和 .sha256 一起传，服务器那边能直接
