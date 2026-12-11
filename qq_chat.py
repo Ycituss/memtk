@@ -475,6 +475,9 @@ def parse_rich(message, self_id: str) -> tuple[bool, str, list[str], str]:
 # 标记）天然兼容，记忆库里也只是「发了一张图」这种占位，不落图片字节。
 IMG_MARK = re.compile(r"\[IMG:([^\]]+)\]")
 IMG_PLACEHOLDER = "（发了一张图）"
+# 半角 / 缺字的变体也一起认：这个占位只是流程内部的补位，凡是要给模型看的
+# 地方一律清掉，认宽一点没坏处。
+IMG_PH_ANY = re.compile(r"[（(]\s*发\s*了\s*[一1]?\s*张图\s*[)）]")
 IMG_ALIVE_TIMEOUT = 6          # 探活超时秒数；QQ 图床偶尔慢，不能卡住工作线程
 IMG_MAX_PER_MSG = 4            # 一条消息最多读几张，防刷图
 IMG_CACHE_TTL = 300            # 探活结果缓存秒数；同一 URL 短时间内不重复 HEAD
@@ -560,6 +563,20 @@ def image_mark(key: str, desc: str = "") -> str:
     """
     desc = re.sub(r"[\]\[|]", " ", str(desc or "")).strip()
     return f"[IMG:{key}|{desc}]" if desc else f"[IMG:{key}]"
+
+
+def strip_img_placeholder(text: str) -> str:
+    """去掉纯图占位符，只留真正的文字。
+
+    这个占位符只是流程内部的补位：没它，「一张没有文字的图」会被当空消息
+    丢掉，连 @ 一起丢，用户看到的就是「@ 了不理人」。但它绝不能被模型看见——
+
+    真实踩过：示例块是从真人发言里抽原话的，抽到「（发了一张图）」之后，
+    模型把这种全角括号动作当成「这个群说话的格式」照抄，机器人自己发了一句
+    「（发了一张图）」，看着像它给群里发了张图，其实什么都没发。
+    """
+    t = IMG_PH_ANY.sub(" ", text or "")
+    return " ".join(t.split())
 
 
 class VisionCache:
@@ -755,6 +772,11 @@ def clean_reply(text: str, limit: int) -> str:
     text = re.sub(r"`([^`]*)`", r"\1", text)
     text = re.sub(r"^#{1,6}\s*", "", text, flags=re.M)
     text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.M)
+    # 最后一道闸：模型偶尔把纯图占位符照着念出来（「（发了一张图）」），群里
+    # 看到的就是机器人声称自己发了张图，其实什么都没发。它在群里没有正当
+    # 用途——机器人发图另有「（发了个表情包：…）」的写法。
+    if IMG_PH_ANY.search(text):
+        text = " ".join(IMG_PH_ANY.sub(" ", text).split())
     if len(text) > limit:
         text = text[:limit].rstrip() + "…"
     return text
@@ -2936,6 +2958,12 @@ class Bot:
         """写库失败绝不影响回复——记忆是附加价值，回话才是主流程。"""
         if not self.live or not self.live.enabled:
             return None
+        # 纯图占位符不进库：它不是谁说的话，只是流程补位。进了库就会被检索
+        # 出来当「群里有人这么说过」，模型于是也照着说一句（真实踩过：
+        # 机器人自己发了「（发了一张图）」，群里其实什么都没发）。
+        if not strip_img_placeholder(text):
+            print("  [live] 纯图消息不入库（没有文字内容）")
+            return None
         try:
             return self.live.record(qq, nick, text, ts, msg_id, src)
         except Exception as e:
@@ -2956,7 +2984,7 @@ class Bot:
         return False
 
     # ── 正文开头的 uid 换成昵称 ──
-    def relabel(self, row: dict):
+    def relabel(self, row: dict) -> bool:
         """把正文开头的极简 uid（形如 "JI: 原神垫了七十小保底"）换成昵称。
 
         注意 uid 在 text 开头，不在 label 里——label 只有 [时间] 前缀，
@@ -2965,20 +2993,32 @@ class Bot:
 
         机器人自己的回复要单独标成「我」：它和真人发言共用同一个 QQ 号（GT），
         只靠 uid 分不出来。不标的话模型会把自己的旧回答当成群友的证词去引用。
+
+        返回 False 表示这条剥掉纯图占位符后什么都不剩（老库里存过「（发了一张
+        图）」），调用方该把它丢掉——不然模型会把这句话当群友原话再复述一遍。
         """
         text = row.get("text") or ""
         m = LAB_UID.match(text)
         if not m:
-            return
+            body = strip_img_placeholder(text)
+            if not body:
+                return False
+            row["text"] = body
+            return True
         uid = m.group(1)
+        body = strip_img_placeholder(text[m.end():])
+        if not body:
+            return False
         meta = row.get("meta")
         if isinstance(meta, dict) and meta.get("src") == "bot":
-            row["text"] = f"我（{self.nick.get(uid, uid)}）: {text[m.end():]}"
-            return
+            row["text"] = f"我（{self.nick.get(uid, uid)}）: {body}"
+            return True
         nick = self.nick.get(uid)
         if not nick or nick == uid:
-            return
-        row["text"] = f"{nick}({uid}): {text[m.end():]}"
+            row["text"] = f"{uid}: {body}"
+            return True
+        row["text"] = f"{nick}({uid}): {body}"
+        return True
 
     # ── 主流程 ──
     def observe_profile(self, gid: str, qq: str, nick: str, text: str, ts: float,
@@ -3233,12 +3273,18 @@ class Bot:
             # ctx 里带图片标记，供下次对话拼 image_url 块。记忆库那边只存
             # 占位文本（见 write_live），不落 URL 更不落字节——图会过期，
             # 存了也是死链，还白占库。
-            ctx_text = text
-            # 只记本地文件名。下载失败的图不进 ctx——URL 带 rkey 本来就会
-            # 过期，记下来下次也是死链，还把标记撑得到处都是。
+            #
+            # 纯图消息的占位符不进 ctx：图本身由标记表示，再留一句
+            # 「（发了一张图）」就是同一件事说两遍，而且它长得像动作描写，
+            # 模型会当成自己的句式照抄（见 strip_img_placeholder 的说明）。
             marks = [image_mark(k) for k in img_keys]
+            ctx_text = strip_img_placeholder(text)
             if marks:
-                ctx_text = text + " " + " ".join(marks)
+                ctx_text = (ctx_text + " " + " ".join(marks)).strip()
+            elif not ctx_text:
+                # 图没下下来（URL 失效 / 开关关了）：至少留一个「这里本来有图」，
+                # 否则这句在窗口里等于空行，模型以为他什么都没发。
+                ctx_text = "[图，没取到]"
             self.persona.push_ctx(gid, nick_now or qq, ctx_text, ts)
         self.persona.note_activity(gid, 1, ts)
 
@@ -3685,6 +3731,8 @@ class Bot:
             body = body.split(":", 1)[1] if ":" in body else body
             for seg in body.split(" / "):
                 t = self.profile.clean_text(gid, seg) if self.profile else seg.strip()
+                # 老库里纯图消息存成了「（发了一张图）」，那不是谁说的话
+                t = strip_img_placeholder(t)
                 if 2 <= len(t) <= 60:
                     out.append(t)
         if hint:
@@ -3755,6 +3803,9 @@ class Bot:
             t = CQ_ANY.sub("", text or "").strip()
             # 图片标记是给多模态请求用的，不能当「真人原话示例」照抄
             t = IMG_MARK.sub("", t).strip()
+            # 纯图占位符同样不能当示例：模型会把「（发了一张图）」当成这个群
+            # 说话的动作格式，对着它回一句一模一样的（真实踩过）。
+            t = strip_img_placeholder(t)
             if not (2 <= len(t) <= 40) or t in seen:
                 continue
             seen.add(t)
@@ -3830,8 +3881,18 @@ class Bot:
                     rows = [r for r in rows if r.get("id") != wrote_mid]
                 if mins > 0:
                     rows = [r for r in rows if r.get("score", 0) >= mins]
-                for r in rows:      # 正文开头的 uid 换成昵称，否则模型只看到代号
-                    self.relabel(r)
+                # 正文开头的 uid 换成昵称，否则模型只看到代号；顺手丢掉
+                # 只剩「（发了一张图）」的老数据（那时候还往库里写占位符）。
+                dropped_ph = 0
+                kept = []
+                for r in rows:
+                    if self.relabel(r):
+                        kept.append(r)
+                    else:
+                        dropped_ph += 1
+                rows = kept
+                if dropped_ph:
+                    print(f"  [search] 丢掉 {dropped_ph} 条纯图占位（老数据）")
                 memory = M.render_block(rows, budget=int(self.cfg.get("reply.budget", 300)),
                                         header=BLOCK_HEADER)
                 print(f"  [search] 命中 {len(rows)} 条，{int((time.time() - t0) * 1000)}ms，"
@@ -4014,8 +4075,15 @@ class Bot:
 
         ans_text = clean_reply(ans, max_chars)
         if not ans_text:
-            # 模型回了空串（多数是内容审核拦了）。不发，也不占冷却——
+            # 模型回了空串（多数是内容审核拦了），或者整句只是「（发了一张图）」
+            # 这种被清掉的占位符。不发，也不占冷却——
             # 否则这句被拦之后 8 秒内再叫一次，会连兜底话都说不上。
+            #
+            # 但被 @ 的那条什么（都没有）会让人以为「@ 了不理人」，用兜底话顶上。
+            if mode == "reply":
+                txt = "脑子卡住了…等下再说。"
+                return bool(self.reply(gid, txt, mid or None,
+                                       quote=self._quote_on(mode, txt, gid)))
             print("  [llm] 返回空文本，这次不发")
             return False
         # 偶尔用一张表情包代替这句话。放在发文字之前判断：图发出去了就不该

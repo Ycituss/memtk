@@ -39,6 +39,10 @@ from datetime import datetime, timedelta, timezone
 
 TZ = timezone(timedelta(hours=float(os.environ.get("QQ_TZ_OFFSET", "8"))))
 
+# 纯图消息的占位符（qq_chat.IMG_PLACEHOLDER）。老 ctx 里存过它，这里渲染时
+# 清掉：它长得像全角括号动作，留着会被模型当成自己的句式照抄。
+IMG_PH = re.compile(r"[（(]\s*发\s*了\s*[一1]?\s*张图\s*[)）]")
+
 # 情绪 → (给模型看的说法, 默认持续时间分钟)
 # 这些不是给用户看的标签，是喂给提示词的内心状态；输出里绝不出现「【情绪】」。
 #
@@ -862,6 +866,11 @@ class Persona:
                 return f"[图：{parts[1]}]" if len(parts) > 1 and parts[1] else "[之前发过一张图]"
 
             text = re.sub(r"\[IMG:([^\]]+)\]", _img_text, text or "")
+            # 老 ctx 里可能还留着「（发了一张图）」：图已由上面的标记表示，
+            # 这句只是重复，而且会被模型照抄成自己的动作。
+            text = " ".join(IMG_PH.sub(" ", text).split())
+            if not text:
+                text = "[图]"
             out.append(f"[{hhmm}] {who}: {text}")
         return "\n".join(out)
 

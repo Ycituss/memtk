@@ -252,8 +252,9 @@ bot.handle({
 })
 bot._flush_pending(1021)
 ok(len(CAP) == 1, "下载失败仍回复（不是静默）", str(len(CAP)))
-ok(any("（发了一张图）" in r[2] for r in ps5.ctx["751244359"]),
-   "纯图占位保证 @ 不丢")
+ok(len(ps5.ctx["751244359"]) >= 1,
+   "纯图消息没被当空消息丢掉（@ 不丢）",
+   str([r[2] for r in ps5.ctx["751244359"]]))
 
 print("\n10. 描述生成时机：确认回复才生成")
 DESC_CALLS = []
@@ -331,6 +332,73 @@ w11 = bot11.conv.get(G11) or {}
 ok("3069739605" in (w11.get("members") or {}), "发图的人进了窗口")
 ok(w11.get("lead") == "3069739605", "发图的人成了主人物")
 ok(not w11.get("await_first"), "等待态已清除")
+
+print("\n12. 纯图占位符不外泄（模型不会跟着说「发了一张图」）")
+# 用户在群里看到机器人自己发了一句「（发了一张图）」。根因是占位符进了
+# 三个给模型看的地方：ctx、少样本示例、记忆库检索结果。
+d12 = tempfile.mkdtemp()
+cfg12 = B.Config.load(os.path.join(d12, "c.json"))
+cfg12.put("groups", ["1"]); cfg12.put("record.all", True)
+a12 = types.SimpleNamespace(self_id="2082207556", napcat_api="http://x",
+                            scope="t", db=os.path.join(d12, "m.db"), dry_run=False)
+bot12 = Q.Bot(a12, cfg12)
+bot12.persona = Persona(os.path.join(d12, "p.json"), cfg12)
+bot12.idx = types.SimpleNamespace(resolve=lambda q: {"nick_last": "路人", "uid": "u"})
+bot12.profile = None; bot12.expression = None; bot12.custom = None
+bot12.store = types.SimpleNamespace(search=lambda *x, **k: [],
+                                    count=lambda *x, **k: 0)
+b12_rec = []
+bot12.live = types.SimpleNamespace(enabled=True,
+                                   record=lambda *x, **k: b12_rec.append(x[2]) or 1)
+bot12.reply = lambda *x, **k: "mid"
+bot12.api_call = lambda *x, **k: {"data": {"message_id": "x"}}
+bot12.try_custom = lambda *a, **k: False
+bot12.should_chatter = lambda *a, **k: False
+bot12._download_image = lambda u: PNG
+bot12.vision = Q.VisionCache(os.path.join(d12, "vision"), cfg12)
+Q.M.chat = lambda m, a, **k: "看到了"
+now12 = _time.time()
+bot12.handle({
+    "post_type": "message", "message_type": "group", "group_id": "1",
+    "user_id": "3069739605", "self_id": "2082207556", "message_id": "m2",
+    "time": now12, "sender": {"card": "路人"},
+    "message": [{"type": "image", "data": {"url": "https://x.cn/b.png"}}],
+})
+raw12 = [r[2] for r in bot12.persona.ctx["1"]]
+ok(all("发了一张图" not in t for t in raw12), "ctx 里不存占位符", str(raw12))
+ok(any("[IMG:" in t for t in raw12), "图仍然由标记表示", str(raw12))
+ok("发了一张图" not in bot12.persona.context_text("1", n=5),
+   "渲染给模型的上下文里没有占位符", bot12.persona.context_text("1", n=5))
+ok(not b12_rec, "纯图消息不入记忆库", str(b12_rec))
+
+# 老 ctx（升级前存过占位符）也不能露出来
+bot12.persona.push_ctx("1", "张三", "（发了一张图）", 1000, "human")
+old12 = bot12.persona.context_text("1", n=5)
+ok("发了一张图" not in old12 and "[图]" in old12,
+   "老 ctx 里的占位符被换成 [图]", old12)
+
+# 少样本示例：真需要老数据混着占位符时，不能把占位符当例句
+ps12 = bot12.persona
+ps12.ctx["2"] = __import__("collections").deque()
+for i, t in enumerate(["（发了一张图）", "这料又断丝了", "含水率多少", "我先去吃饭"]):
+    ps12.push_ctx("2", "老张", t, 2000 + i, "human")
+ps12.push_ctx("2", "老李", "最新一句", 2010, "human")
+ex12 = bot12.examples_block("2")
+ok("发了一张图" not in ex12, "示例块不含占位符", ex12)
+ok("这料又断丝了" in ex12, "真实发言仍作示例", ex12)
+
+# 记忆库老数据：检索命中的纯图行要丢掉
+r_ph = {"text": "JI: （发了一张图）", "meta": {"src": "human"}}
+r_ok = {"text": "JI: 含水率超标了", "meta": {"src": "human"}}
+ok(bot12.relabel(r_ph) is False, "老库纯图行被标记丢弃")
+ok(bot12.relabel(r_ok) is True and "含水率超标了" in r_ok["text"],
+   "正常老数据保留", r_ok["text"])
+
+# 出口闸：模型真回了这句也不许发
+ok(Q.clean_reply("（发了一张图）", 100) == "", "整句只有占位符 → 清成空")
+ok(Q.clean_reply("（发了一张图）这猫好胖", 100) == "这猫好胖",
+   "占位符混在句子里 → 剥掉保留正文",
+   Q.clean_reply("（发了一张图）这猫好胖", 100))
 
 print()
 if fails:
