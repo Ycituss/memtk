@@ -977,8 +977,20 @@ class Bot:
         return c
 
     # ── token 账单（给 #账单 用）──
-    def bill_summary(self, days: float = 0, gid: str | None = None) -> dict:
-        return BILL.summary(self.a.db, days=days, gid=gid)
+    def bill_summary(self, days: float = 0, gid: str | None = None,
+                     t0: float | None = None, t1: float | None = None,
+                     hours: tuple[int, int] | None = None) -> dict:
+        s = BILL.summary(self.a.db, days=days, gid=gid, t0=t0, t1=t1, hours=hours)
+        # 官方余额对账：余额是账户级的，不按群/时段筛。基线取查询区间起点，
+        # 这样「实扣」和上面的本地估算才是同一段时间。
+        if self.cfg.get("billing.balance_check", True):
+            base = t0 if t0 is not None else (time.time() - days * 86400 if days > 0 else None)
+            conf = getattr(self, "llm_conf", None) or {}
+            s["balance"] = BILL.reconcile(
+                self.a.db, t0=base,
+                base_url=conf.get("base_url", ""), api_key=conf.get("api_key", ""),
+                cfg=self.cfg)
+        return s
 
     # ── 运行时状态（给 #状态 用）──
     def stats(self) -> dict:

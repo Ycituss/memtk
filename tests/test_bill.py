@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""token 账单测试：真实 usage → 落库 → #账单 输出。全程不打网络。"""
+"""token 账单测试：真实 usage → 落库 → 分时段查询 → 官方余额对账。全程不打网络。"""
 import os
 import sys
 import tempfile
 import time
 import json
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QQ_TZ_OFFSET", "8")
@@ -85,30 +86,97 @@ print("\n4. 记账失败不影响主流程")
 BILL.record("/no/such/dir/bill.db", {"prompt_tokens": 10}, "m", cfg)
 ok(True, "库路径不存在也不抛异常")
 
-print("\n5. #账单 指令输出")
+print("\n5. 分时段查询：自然日 / 日期区间 / 小时段 / 峰谷")
+TZ8 = timezone(timedelta(hours=8))
+db2 = os.path.join(d, "period.db")
+ts_am = datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc).timestamp()   # 北京 10:00 高峰
+ts_pm = datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc).timestamp()  # 北京 19:00 空闲
+day0 = datetime(2026, 12, 10, tzinfo=TZ8).timestamp()
+with BILL.mark("G1", "reply"):
+    BILL.record(db2, {"prompt_tokens": 1000, "completion_tokens": 100}, "m", cfg, ts=ts_am)
+with BILL.mark("G1", "judge"):
+    BILL.record(db2, {"prompt_tokens": 200, "completion_tokens": 20}, "m", cfg, ts=ts_pm)
+ok(BILL.summary(db2, t0=day0, t1=day0 + 86400)["total"] == 2, "按日查到两条")
+ok(BILL.summary(db2, t0=day0 + 86400)["total"] == 0, "区间外查不到")
+ok(BILL.summary(db2, hours=(9, 12))["total"] == 1, "小时段 9-12 只剩一条")
+ok(BILL.summary(db2, hours=(18, 24))["total"] == 1, "小时段 18-24 只剩一条")
+sp = BILL.summary(db2)
+ok({r["label"] for r in sp["by_peak"]} == {"高峰", "空闲"}, "峰谷分组",
+   str(sp["by_peak"]))
+ok({r["label"] for r in sp["by_hour"]} == {"上午 6-12", "晚上 18-24"}, "四时段分组",
+   str(sp["by_hour"]))
+
+print("\n6. 官方余额：URL / 快照 / 对账 / 失败兜底")
+ok(BILL._balance_url("https://api.deepseek.com/v1") == "https://api.deepseek.com/user/balance",
+   "/v1 后缀自动去掉", BILL._balance_url("https://api.deepseek.com/v1"))
+ok(not BILL.fetch_balance("", "k")["ok"], "没 key 直接失败不抛")
+orig_fetch = BILL.fetch_balance
+try:
+    seq = [{"ok": True, "total": 100.5, "granted": 0.5, "topped": 100.0,
+            "available": True, "currency": "CNY"}]
+    BILL.fetch_balance = lambda *a, **kw: seq[0]
+    BILL.save_balance(db2, dict(seq[0], total=101.0), ts=now - 3600)
+    r = BILL.reconcile(db2, t0=now - 7200, base_url="https://api.deepseek.com/v1",
+                       api_key="fake", cfg=cfg, now=now)
+    ok(r["ok"] and abs(r["total"] - 100.5) < 1e-6, "拉到余额")
+    ok(r["delta"] is not None and abs(r["delta"] - 0.5) < 1e-6, "区间实扣 = 上次 - 本次",
+       str(r["delta"]))
+    cfg2 = C.Config.load(os.path.join(tempfile.mkdtemp(), "c2.json"))
+    cfg2.put("billing.balance_check", False)
+    ok(BILL.reconcile(db2, cfg=cfg2, now=now).get("disabled"), "开关关掉不请求")
+    seq[0] = {"ok": False, "error": "HTTP 401"}
+    ok(not BILL.reconcile(db2, cfg=cfg, now=now)["ok"], "拉取失败正常返回")
+finally:
+    BILL.fetch_balance = orig_fetch
+
+print("\n7. #账单 指令输出（分时段 + 对账）")
 cfg.put("admins", ["100000001"])
 cfg.put("groups", ["G1"])
-ad = Admin(cfg, cfg.path, on_bill=lambda days=0, gid=None: BILL.summary(db, days, gid))
+fake_bal = {"ok": True, "total": 88.8, "granted": 0.0, "topped": 88.8,
+            "available": True, "delta": 0.12, "since": now - 86400}
+
+
+def bill_cb(days=0, gid=None, t0=None, t1=None, hours=None):
+    r = BILL.summary(db2, days, gid, t0, t1, hours)
+    r["balance"] = fake_bal
+    return r
+
+
+ad = Admin(cfg, cfg.path, on_bill=bill_cb)
 out = ad.run("100000001", "#账单", private=True)
 ok("账单" in out and "¥" in out, "账单有金额", out[:60])
 ok("回复" in out and "判定" in out, "按用途显示中文名")
+ok("官方对账" in out and "区间实扣" in out and "¥88.80" in out, "带官方余额对账", out)
+ok("分时段" in out and "高峰" in out and "空闲" in out, "默认带峰谷拆分")
+outp = ad.run("100000001", "#账单 时段", private=True)
+ok("上午 6-12" in outp and "晚上 18-24" in outp, "#账单 时段 出四段时间", outp)
+outd = ad.run("100000001", "#账单 12-10", private=True)
+ok("12-10" in outd and "调用 2 次" in outd, "按日期查询", outd)
+outr = ad.run("100000001", "#账单 12-08~12-10", private=True)
+ok("12-08 ~ 12-10" in outr, "按日期区间查询", outr)
+outh = ad.run("100000001", "#账单 9点-12点", private=True)
+ok("9点-12点" in outh and "调用 1 次" in outh, "按小时段查询", outh)
+outy = ad.run("100000001", "#账单 昨天", private=True)
+ok("调用" in outy, "昨天能解析不报错", outy[:40])
 out7 = ad.run("100000001", "#账单 7 群", private=True)
-ok("近 7 天" in out7 and "本群" in out7, "参数解析：天数 + 本群")
+ok("近 7 天" in out7 and "本群" in out7, "老参数：天数 + 本群")
 empty_db = os.path.join(d, "empty.db")
-ad2 = Admin(cfg, cfg.path, on_bill=lambda days=0, gid=None: BILL.summary(empty_db, days, gid))
+ad2 = Admin(cfg, cfg.path,
+            on_bill=lambda days=0, gid=None, t0=None, t1=None, hours=None: BILL.summary(empty_db, days, gid, t0, t1, hours))
 ok("还没有" in ad2.run("100000001", "#账单", private=True), "空库给提示不报错")
 cfg.put("billing.enabled", False)
-ad3 = Admin(cfg, cfg.path, on_bill=lambda days=0, gid=None: BILL.summary(db, days, gid))
+ad3 = Admin(cfg, cfg.path, on_bill=bill_cb)
 ok("关着" in ad3.run("100000001", "#账单", private=True), "开关关掉有提示")
 
-print("\n6. 配置升级 v24 → v25")
+print("\n8. 配置升级 v24 → v26")
 d2 = tempfile.mkdtemp()
 p = os.path.join(d2, "c.json")
 json.dump({"version": 24, "reply": {"max_chars": 33}}, open(p, "w", encoding="utf-8"))
 c = C.Config.load(p)
-ok(c.get("version") == 25, "版本升到 25")
+ok(c.get("version") == 26, "版本升到 26")
 ok(c.get("reply.max_chars") == 33, "手调项保留")
-ok(c.get("billing.enabled") is True and c.get("billing.price_out") == 4.2, "新组有默认值")
+ok(c.get("billing.enabled") is True and c.get("billing.price_out") == 4.2, "账单基础项保留")
+ok(c.get("billing.balance_check") is True, "新增余额对账开关有默认值")
 
 print()
 if fails:

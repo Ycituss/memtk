@@ -87,6 +87,7 @@ SET_KEYS = {
     "账单": "billing.enabled", "记账": "billing.enabled",
     "输入单价": "billing.price_in", "输出单价": "billing.price_out",
     "缓存单价": "billing.price_cached", "高峰倍数": "billing.peak_x",
+    "对账": "billing.balance_check", "余额对账": "billing.balance_check",
     "k": "reply.k", "条数": "reply.k", "检索条数": "reply.k",
     "budget": "reply.budget", "预算": "reply.budget",
     "min_score": "reply.min_score", "分数": "reply.min_score",
@@ -248,6 +249,7 @@ CLEAR_WORDS = {"空", "清空", "默认", "-", "none", "null", '""', "''"}
 # 说明接着往下说才不重复。
 TUNABLE_DESC = {
     "billing.enabled": "是否记录每次模型调用的 token 用量",
+    "billing.balance_check": "查账单时是否拉官方余额做实扣对账",
     "record.enabled": "是否把群聊写进记忆库",
     "record.all": "记全部消息还是只记 @ 我的",
     "chatter.enabled": "没人叫时要不要主动接话",
@@ -291,7 +293,7 @@ TUNABLE_DESC = {
 # 那份清单要是手写，加配置项时必然漏，而且当前值会过时。
 # 这里只分组，具体项目从 NUM_RULES / BOOL_PATHS / STR_KEYS 现算。
 TUNABLE_GROUPS = [
-    ("账单", ("billing.",), "token 记账开关、输入/输出/缓存单价、高峰倍数"),
+    ("账单", ("billing.",), "token 记账开关、单价、高峰倍数、余额对账"),
     ("回复", ("reply.",), "检索、字数、冷却、引用、示例"),
     ("接话", ("chatter.",), "接话概率、复读、静音时段"),
     ("窗口", ("follow.", "merge."), "聊起来之后：窗口、连回、插话、合并"),
@@ -316,7 +318,8 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 【先看这个】
 #可调        所有能改的值：分组、当前值、改法（例：#可调 回复、#可调 白饭）
 #状态        整体现状：群、管理号、模型、库规模、白饭和心情
-#账单        模型 token 用量和估算花费（#账单 7 看近 7 天，#账单 群 看本群）
+#账单        token 用量、估算花费、官方余额实扣对账
+#账单 昨天    也认：7（近7天）、群、12-10、12-08~12-10、时段（峰谷/小时）
 #帮助        这张表
 
 【管人和群】
@@ -350,7 +353,8 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 今日菜价     群里 @ 我、或私聊发这四个字，出一张订阅菜价卡片（带星空码）
 #投喂        谁都能发，给肥鱼加饭
 #重载        立刻重读配置文件（平时改文件自动生效，这个用于马上核对）
-#账单        模型 token 用量和估算花费（#账单 7 看近 7 天，#账单 群 看本群）
+#账单        token 用量、估算花费、官方余额实扣对账
+#账单 昨天    也认：7（近7天）、群、12-10、12-08~12-10、时段（峰谷/小时）
 #帮助        这张表
 
 数值项有 114 个，不在这里逐条列——发 #可调 看分组，再发 #可调 组名 看那组的当前值和可直接照抄的改法。"""
@@ -1066,19 +1070,103 @@ class Admin:
 
     # ── 状态 ─────────────────────────────────────────────
     def _bill(self, args: list[str], gid: str = "") -> str:
-        """#账单：token 用量与估算花费。
+        """#账单：token 用量、分时段统计、官方余额对账。
 
-        #账单        全部群、全部时间
-        #账单 7      近 7 天（也认 1 / 30）
-        #账单 群      只看当前/主群
-        #账单 7 群    两个都带
+        #账单                全部时间、全部群，带峰谷拆分；加「时段」看四时段
+        #账单 7 / 30          近 7 / 30 天（也认 1）
+        #账单 群              只看当前/主群（私聊回落到主群）
+        #账单 今天/昨天/前天    按自然日（QQ_TZ_OFFSET，默认北京时间）
+        #账单 12-10           某一天；#账单 12-08~12-10 一段日期
+        #账单 上午/下午/晚上/凌晨  只看那几个小时
+        #账单 9点-12点         指定小时段（也认 9:00-12:00）
+        #账单 时段            专门看峰谷和小时分布
+        参数可组合，例：#账单 昨天 群 时段
         """
+        now = datetime.now(TZ)
         days = 0
         only_gid = False
+        show_period = False
+        t0 = t1 = None
+        hours = None
+        hint = ""
+
+        def day_start(y, m, d, flex=False):
+            try:
+                dt = datetime(int(y), int(m), int(d), tzinfo=TZ)
+            except (ValueError, TypeError):
+                return None
+            # 只写月日时，把未来的日期当去年（跨年那几天）
+            if flex and dt.timestamp() > now.timestamp() + 86400:
+                try:
+                    dt = dt.replace(year=now.year - 1)
+                except ValueError:
+                    pass
+            return dt.timestamp()
+
         for a in args:
-            if a in ("群", "本群", "group") or a.isdigit() and len(a) <= 10 and len(a) >= 9:
+            a = str(a).strip()
+            if a in ("群", "本群", "group") or (a.isdigit() and 9 <= len(a) <= 10):
                 only_gid = True
-            elif a.isdigit():
+            elif a in ("时段", "分段", "峰谷", "period"):
+                show_period = True
+            elif a in ("今天", "今日", "today"):
+                t0 = day_start(now.year, now.month, now.day)
+                t1 = t0 + 86400 if t0 is not None else None
+            elif a in ("昨天", "昨日", "yesterday"):
+                d = now.date() - timedelta(days=1)
+                t0 = day_start(d.year, d.month, d.day)
+                t1 = t0 + 86400 if t0 is not None else None
+            elif a == "前天":
+                d = now.date() - timedelta(days=2)
+                t0 = day_start(d.year, d.month, d.day)
+                t1 = t0 + 86400 if t0 is not None else None
+            elif a in ("凌晨", "上午", "下午", "晚上", "晚"):
+                show_period = True
+                hours = {"凌晨": (0, 6), "上午": (6, 12), "下午": (12, 18),
+                         "晚上": (18, 24), "晚": (18, 24)}[a]
+            elif (re.match(r"^\d{1,2}\s*点\s*[-~]\s*\d{1,2}\s*点$", a)
+                  or re.match(r"^\d{1,2}:\d{2}\s*[-~]\s*\d{1,2}:\d{2}$", a)):
+                if ":" in a:
+                    hh = [int(x.split(":")[0]) for x in re.split(r"[-~]", a)]
+                else:
+                    hh = [int(x) for x in re.findall(r"\d+", a)[:2]]
+                if len(hh) == 2 and 0 <= hh[0] < hh[1] <= 24:
+                    hours, show_period = (hh[0], hh[1]), True
+                else:
+                    hint = "小时段写成 9点-12点 这种"
+            elif (re.match(r"^\d{1,2}-\d{1,2}\s*[~～-]\s*\d{1,2}-\d{1,2}$", a)
+                  or re.match(r"^\d{4}-\d{1,2}-\d{1,2}\s*[~～]\s*\d{4}-\d{1,2}-\d{1,2}$", a)):
+                parts = re.split(r"\s*[~～]\s*", a)
+                if len(parts) != 2:
+                    parts = [a[:5], a[6:]]
+
+                def parse_day(s):
+                    p = s.split("-")
+                    if len(p) == 3:
+                        return day_start(*p)
+                    if len(p) == 2:
+                        return day_start(now.year, p[0], p[1], flex=True)
+                    return None
+
+                x, y = parse_day(parts[0]), parse_day(parts[1])
+                if x is not None and y is not None and x <= y:
+                    t0, t1 = x, y + 86400
+                else:
+                    hint = "日期没认出来，用 12-10 或 12-08~12-10"
+            elif re.match(r"^\d{4}-\d{1,2}-\d{1,2}$", a):
+                x = day_start(*a.split("-"))
+                if x is not None:
+                    t0, t1 = x, x + 86400
+                else:
+                    hint = "日期没认出来，用 2026-12-10 这种写法"
+            elif re.match(r"^\d{1,2}-\d{1,2}$", a):
+                m, d = a.split("-")
+                x = day_start(now.year, m, d, flex=True)
+                if x is not None:
+                    t0, t1 = x, x + 86400
+                else:
+                    hint = "日期没认出来，用 12-10 这种写法"
+            elif a.isdigit() and len(a) <= 3:
                 days = int(a)
             elif a in ("天", "近7天"):
                 days = 7
@@ -1088,10 +1176,8 @@ class Admin:
             return "账单还没接上，等重启"
         # 私聊里没有「当前群」，本群要回落到主群，否则拿空串去查一条也查不到
         want_gid = (gid or self._main_group()) if only_gid else None
-        s = self.on_bill(days=days, gid=want_gid)
+        s = self.on_bill(days=days, gid=want_gid, t0=t0, t1=t1, hours=hours) or {}
         total = int(s.get("total") or 0)
-        if not total:
-            return "还没有账单记录——发出第一条模型回复后就有了。"
 
         def n(x) -> str:
             x = int(x or 0)
@@ -1100,9 +1186,24 @@ class Admin:
         def cny(x) -> str:
             return f"¥{float(x or 0):.4f}"
 
+        bal = s.get("balance") or {}
+        if not total:
+            msg = "还没有账单记录——发出第一条模型回复后就有了。"
+            if bal.get("ok"):
+                msg += f"\n账户余额 ¥{float(bal['total']):.2f}"
+            return msg
+
         inp = int(s.get("fresh") or 0) + int(s.get("cached") or 0)
-        scope = (f"近 {days} 天" if days else "全部时间")
+        if t0 is not None and t1 is not None:
+            scope = (f"{datetime.fromtimestamp(t0, TZ):%m-%d} ~ "
+                     f"{datetime.fromtimestamp(t1 - 1, TZ):%m-%d}")
+        elif days:
+            scope = f"近 {days} 天"
+        else:
+            scope = "全部时间"
         scope += (" · 本群" if only_gid else " · 全部群")
+        if hours:
+            scope += f" · {hours[0]}点-{hours[1]}点"
         lines = [
             f"账单 · {scope}（估算，按平台账单核对）",
             f"调用 {total} 次 · 输入 {n(inp)} · 输出 {n(s.get('out'))}"
@@ -1115,11 +1216,39 @@ class Admin:
                 label = TAG_CN.get(r["tag"], r["tag"])
                 lines.append(f"  {label}  {r['n']}次  "
                              f"入{n(r['in'])} 出{n(r['out'])} {cny(r['cost'])}")
-        if days and s.get("by_day"):
+        if (days or t0 is not None) and s.get("by_day"):
             lines.append("按天（最近）：")
             for r in s["by_day"][:5]:
                 lines.append(f"  {r['day'][5:]}  入{n(r['in'])} 出{n(r['out'])} {cny(r['cost'])}")
+        if s.get("by_peak") or (show_period and s.get("by_hour")):
+            lines.append("分时段（估算）：")
+            for r in s.get("by_peak") or []:
+                lines.append(f"  {r['label']}  {r['n']}次  "
+                             f"入{n(r['in'])} 出{n(r['out'])} {cny(r['cost'])}")
+            if show_period or hours:
+                for r in s.get("by_hour") or []:
+                    lines.append(f"  {r['label']}  {r['n']}次  "
+                                 f"入{n(r['in'])} 出{n(r['out'])} {cny(r['cost'])}")
+        if bal:
+            lines.append("官方对账：")
+            if not bal.get("ok"):
+                if not bal.get("disabled"):
+                    lines.append(f"  余额没取到：{bal.get('error', '未知原因')}")
+            else:
+                flag = "可用" if bal.get("available") else "余额不足"
+                lines.append(f"  账户余额 ¥{float(bal['total']):.2f}（{flag}）")
+                if hours or t0 is not None:
+                    lines.append("  注：余额实扣是账户全量，不随筛选变化")
+                if bal.get("delta") is not None:
+                    since = (datetime.fromtimestamp(bal["since"], TZ).strftime("%m-%d %H:%M")
+                             if bal.get("since") else "?")
+                    lines.append(f"  区间实扣 ¥{float(bal['delta']):.4f}（自 {since}）"
+                                 f"｜本地估算 {cny(s.get('cost'))}")
+                else:
+                    lines.append("  下一次查账单可看区间实扣")
         lines.append("单价：#可调 账单 看（官方价会变，可改）")
+        if hint:
+            lines.append(hint)
         return "\n".join(lines)
 
     def _status(self, gid: str = "") -> str:

@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 25
+CONFIG_VERSION = 26
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -66,6 +66,10 @@ DEFAULTS = {
         "price_out": 4.2,      # 输出（含 reasoning）
         "price_cached": 0.021, # 输入·缓存命中
         "peak_x": 2.0,         # 高峰时段倍数（官方高峰=空闲×2）
+        # 查 #账单 时拉一次官方 GET /user/balance 存快照，和本地估算对照。
+        # DeepSeek 没有用量明细 API，余额差值是唯一官方实扣数据；拉不到就
+        # 只显示本地估算，不影响账单和回复。
+        "balance_check": True,
     },
     # 模型接口。放这里是为了能在 QQ 里改：换 key、换端点不用上服务器重启。
     # 三项留空 = 跟随环境变量 MEMKIT_*，再空则用内置默认，见 llm()
@@ -536,7 +540,7 @@ ENUM_RULES = {
     "meme.pool": ("curated", "all"),
 }
 
-BOOL_PATHS = ("billing.enabled",
+BOOL_PATHS = ("billing.enabled", "billing.balance_check",
               "record.enabled", "record.all", "chatter.enabled", "chatter.judge",
               "chatter.echo_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
