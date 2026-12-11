@@ -84,6 +84,24 @@ ok(not r2["ok"] and "401" in r2["message"], "HTTP 200 + body.code!=200 要当失
 r3 = U.upload(pkg, conf, lambda req, timeout: Resp("not json"))
 ok(not r3["ok"], "返回非 JSON 不当成功")
 
+print("\n3b. 包 + sha256 一次传，两个文件都进请求")
+sha = Path(d) / "memtk-9.9.9.tar.gz.sha256"
+sha.write_text("deadbeef  memtk-9.9.9.tar.gz\n", encoding="utf-8")
+sent = []
+
+
+def many_opener(req, timeout):
+    sent.append(req.data)
+    return Resp(json.dumps({"code": 200, "message": "success", "data": None}))
+
+
+many = U.upload_many([pkg, sha], conf, many_opener)
+ok(len(many) == 2 and all(r["ok"] for r in many), "upload_many 返回两条成功")
+ok(len(sent) == 2, "确实发了两次上传请求")
+ok(b"memtk-9.9.9.tar.gz.sha256" in sent[1] and b"deadbeef" in sent[1],
+   "第二个请求带 sha256 文件名和内容")
+ok(b"memtk-9.9.9.tar.gz\"\r\n" in sent[0], "第一个请求仍是包本身")
+
 print("\n4. 配置没填就跳过，不影响打包")
 ok(not U.ready(None), "没配置文件跳过")
 ok(not U.ready({"enabled": True, "base_url": "https://1panel.example.com:9000",
@@ -99,6 +117,11 @@ files = [p.name for p in P.collect()]
 ok("1panel.json" not in files, "带密钥的配置不进包")
 ok("upload_1panel.py" in files, "上传脚本进包")
 ok("bot_config.example.json" in files, "原有示例配置仍进包")
+
+# pack.py 打包后要把包和它对应的 .sha256 一起交给上传脚本
+src = (ROOT / "deploy" / "pack.py").read_text(encoding="utf-8")
+ok('str(DIST / (name + ".sha256"))' in src,
+   "pack.py 调用上传时带上了 sha256 路径")
 
 print()
 if fails:

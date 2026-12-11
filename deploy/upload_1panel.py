@@ -140,11 +140,20 @@ def latest_package() -> Path | None:
     return ps[0] if ps else None
 
 
+def upload_many(paths, conf: dict, opener=None) -> list[dict]:
+    """一次传多个文件（包 + 它对应的 .sha256），逐个返回 {"ok", "message"}。"""
+    return [upload(p, conf, opener) for p in paths]
+
+
 def main() -> int:
     c = load_conf()
-    arg = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-    pkg = arg or latest_package()
-    if pkg is None:
+    args = [Path(x) for x in sys.argv[1:]]
+    if args:
+        pkgs = args
+    else:
+        p = latest_package()
+        pkgs = [p] if p else []
+    if not pkgs:
         print("  [1panel] dist 下没有包，先跑 python deploy/pack.py")
         return 0
     if not c:
@@ -153,9 +162,10 @@ def main() -> int:
     if not ready(c):
         print(f"  [1panel] 配置没填完整，跳过上传。改 {CONF}")
         return 0
-    r = upload(pkg, c)
-    print(("  [1panel] " if r["ok"] else "  [1panel] 上传失败：") + r["message"])
-    return 0 if r["ok"] else 1
+    results = upload_many(pkgs, c)
+    for r in results:
+        print(("  [1panel] " if r["ok"] else "  [1panel] 上传失败：") + r["message"])
+    return 0 if all(r["ok"] for r in results) else 1
 
 
 if __name__ == "__main__":

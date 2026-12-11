@@ -162,11 +162,13 @@ def main() -> int:
     print(f"  bash /opt/qqbot/update.sh /tmp/{name}")
     print()
 
-    # 配置填好后自动传到服务器 /tmp；没填或传失败都不影响本地打包
+    # 配置填好后自动传到服务器 /tmp；包和 .sha256 一起传，服务器那边能直接
+    # sha256sum -c 校验。没填或传失败都不影响本地打包。
     up = ROOT / "deploy" / "upload_1panel.py"
     if up.exists():
         import subprocess
-        r = subprocess.run([sys.executable, str(up), str(out)],
+        r = subprocess.run([sys.executable, str(up), str(out),
+                            str(DIST / (name + ".sha256"))],
                            capture_output=True, text=True,
                            encoding="utf-8", errors="replace")
         if r.stdout.strip():
