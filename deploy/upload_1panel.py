@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""把打好的更新包通过 1Panel API 传到服务器 /tmp（只上传，不执行更新）。
+
+接口依据官方文档 + 后端源码核实：
+  · 鉴权 header：1Panel-Token / 1Panel-Timestamp
+    https://docs.fit2cloud.com/1panel/dev_manual/api_manual/
+    新接入推荐 HMAC-SHA256：hmac_sha256(API-Key, '1panel:' + 秒级时间戳)
+    老版本兼容 MD5：md5('1panel' + API-Key + 秒级时间戳)
+  · 上传接口：POST {base_url}{api_prefix}/files/upload，multipart/form-data
+    文件字段名 file、目标目录字段名 path、覆盖开关 overwrite
+    源码 backend/app/api/v1/file.go 的 UploadFiles
+  · 业务错误是 HTTP 200 + body.code != 200，不能只看状态码
+
+配置文件 deploy/1panel.json（地址/密钥只放这里，绝不进发布包）。
+用法：
+    python deploy/upload_1panel.py                    # 传 dist 里最新的包
+    python deploy/upload_1panel.py dist/memtk-1.18.1.tar.gz
+配置没填时不报错、不阻断打包，只提示一行。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONF = Path(os.environ.get("MEMTK_1PANEL_CONF") or (ROOT / "deploy" / "1panel.json"))
+
+# 这些值说明用户还没填，跳过而不是拿假密钥去请求
+# 注意别把空串放进来："" in any_string 永远是 True，会把所有配置都判成没填
+PLACEHOLDERS = ("填", "replace", "example", "your_", "change", "xxx", "todo")
+
+
+def load_conf(path: Path | None = None) -> dict | None:
+    p = Path(path or CONF)
+    if not p.exists():
+        return None
+    try:
+        c = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"  [1panel] 配置读不了：{type(e).__name__}: {e}")
+        return None
+    return c if isinstance(c, dict) else None
+
+
+def ready(c: dict | None) -> bool:
+    """配置填好了才传。没填/关掉都当跳过。"""
+    if not c or not c.get("enabled", True):
+        return False
+    key = str(c.get("api_key") or "").strip()
+    url = str(c.get("base_url") or "").strip()
+    if any(x in key.lower() for x in PLACEHOLDERS) or len(key) < 8:
+        return False
+    if any(x in url.lower() for x in ("example", "replace", "your_", "xxx")):
+        return False
+    return url.startswith(("http://", "https://"))
+
+
+def sign(api_key: str, ts: str, auth: str = "hmac") -> str:
+    """两种官方算法都支持；默认推荐 HMAC-SHA256。"""
+    if str(auth).lower() in ("md5", "legacy"):
+        return hashlib.md5(f"1panel{api_key}{ts}".encode()).hexdigest()
+    return hmac.new(api_key.encode(), f"1panel:{ts}".encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def multipart(fields: dict, file_name: str, file_data: bytes) -> tuple[str, bytes]:
+    """手工拼 multipart，零第三方依赖。字段名按 1Panel 后端源码。"""
+    b = "----memtk" + uuid.uuid4().hex
+    buf = bytearray()
+    for k, v in fields.items():
+        buf += (f"--{b}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n"
+                f"{v}\r\n").encode("utf-8")
+    buf += (f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; "
+            f"filename=\"{file_name}\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n").encode("utf-8")
+    buf += file_data
+    buf += f"\r\n--{b}--\r\n".encode("utf-8")
+    return b, bytes(buf)
+
+
+def upload(package: Path | str, conf: dict, opener=None) -> dict:
+    """传一个包。opener 可注入用于测试；返回 {"ok":..., "message":...}。"""
+    p = Path(package)
+    if not p.exists():
+        return {"ok": False, "message": f"包不存在：{p}"}
+    key = str(conf.get("api_key") or "").strip()
+    base = str(conf.get("base_url") or "").rstrip("/")
+    prefix = str(conf.get("api_prefix") or "/api/v2").rstrip("/")
+    url = base + prefix + "/files/upload"
+    dest = str(conf.get("target_dir") or "/tmp")
+    # 1Panel 后端要求 path 里带 "/"，否则直接 BadRequest
+    if "/" not in dest:
+        dest = "/" + dest
+    ts = str(int(time.time()))
+    boundary, body = multipart(
+        {"path": dest, "overwrite": "true" if conf.get("overwrite", True) else "false"},
+        p.name, p.read_bytes())
+    headers = {
+        "1Panel-Token": sign(key, ts, conf.get("auth", "hmac")),
+        "1Panel-Timestamp": ts,
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    ctx = None
+    if not conf.get("verify_ssl", True):
+        ctx = ssl._create_unverified_context()
+    try:
+        open_it = opener or urllib.request.urlopen
+        with open_it(req, timeout=float(conf.get("timeout", 30))) as r:
+            text = r.read().decode("utf-8", "replace")
+        try:
+            data = json.loads(text)
+        except Exception:
+            return {"ok": False, "message": f"返回不是 JSON：{text[:120]}"}
+        code = data.get("code")
+        if code == 200:
+            return {"ok": True, "message": f"已上传到 {dest}/{p.name}"}
+        return {"ok": False,
+                "message": f"1Panel 返回 code={code}：{data.get('message') or text[:120]}"}
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "message": f"HTTP {e.code}（检查 API 接口是否启用、IP 白名单、api_prefix）"}
+    except Exception as e:
+        return {"ok": False, "message": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+def latest_package() -> Path | None:
+    ps = sorted((ROOT / "dist").glob("memtk-*.tar.gz"),
+                key=lambda p: p.stat().st_mtime, reverse=True)
+    return ps[0] if ps else None
+
+
+def main() -> int:
+    c = load_conf()
+    arg = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    pkg = arg or latest_package()
+    if pkg is None:
+        print("  [1panel] dist 下没有包，先跑 python deploy/pack.py")
+        return 0
+    if not c:
+        print(f"  [1panel] 没找到配置文件 {CONF}，跳过上传（不影响打包）")
+        return 0
+    if not ready(c):
+        print(f"  [1panel] 配置没填完整，跳过上传。改 {CONF}")
+        return 0
+    r = upload(pkg, c)
+    print(("  [1panel] " if r["ok"] else "  [1panel] 上传失败：") + r["message"])
+    return 0 if r["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

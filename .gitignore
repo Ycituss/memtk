@@ -6,6 +6,7 @@ data/
 bot_config.json
 persona_state.json
 .env
+deploy/1panel.json
 
 # 构建产物与离线镜像（584MB，绝不能进仓库）
 dist/

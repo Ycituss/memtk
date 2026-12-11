@@ -41,6 +41,8 @@ TEXT_EXT = {".sh", ".md", ".json", ".yml", ".yaml", ".txt", ".example", ".py"}
 
 SKIP_DIRS = {"__pycache__", ".git", ".workbuddy", "dist", "venv", ".venv", "__MACOSX"}
 SKIP_SUFFIX = {".db", ".db-wal", ".db-shm", ".pyc", ".log", ".bak"}
+# 1Panel 的地址和密钥只留在本机，绝不能进包（包会传到服务器）
+SKIP_NAMES = {"1panel.json"}
 
 
 def read_version(explicit: str | None) -> str:
@@ -79,6 +81,8 @@ def collect() -> list[Path]:
             if any(part in SKIP_DIRS for part in p.relative_to(ROOT).parts):
                 continue
             if p.suffix in SKIP_SUFFIX or p.name.endswith(".sha256"):
+                continue
+            if p.name in SKIP_NAMES:
                 continue
             out.append(p)
     return out
@@ -154,10 +158,21 @@ def main() -> int:
     print(f"大小   {size/1024:.1f} KB / {len(files)} 个文件")
     print(f"sha256 {digest}")
     print()
-    print("传到服务器并更新：")
-    print(f"  scp {out} <用户>@<服务器>:/tmp/")
-    print(f"  ssh <用户>@<服务器> 'bash /opt/qqbot/update.sh /tmp/{name}'")
+    print("服务器上更新（手动执行）：")
+    print(f"  bash /opt/qqbot/update.sh /tmp/{name}")
     print()
+
+    # 配置填好后自动传到服务器 /tmp；没填或传失败都不影响本地打包
+    up = ROOT / "deploy" / "upload_1panel.py"
+    if up.exists():
+        import subprocess
+        r = subprocess.run([sys.executable, str(up), str(out)],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        if r.stdout.strip():
+            print(r.stdout.rstrip())
+        if r.returncode:
+            print("  [pack] 上传失败，包已在本地：" + (r.stderr or "").strip()[:200])
     print("（首次部署用 bootstrap.sh，见 deploy/DEPLOY.md）")
     return 0
 
