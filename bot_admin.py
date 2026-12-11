@@ -50,6 +50,8 @@ VERBS = {
     "设置": "set", "set": "set",
     "管理": "admin", "admin": "admin",
     "重载": "reload", "reload": "reload", "重读": "reload",
+    # 更新：私聊触发服务器上的 update.sh（走文件信箱，见 update_bridge）
+    "更新": "update", "update": "update", "升级": "update",
     # 画像三件：谁是谁（人物）、群里怎么说（说法）、整体统计（画像）
     "人物": "who", "who": "who", "成员": "who",
     "说法": "style", "style": "style", "口头禅": "style", "黑话": "style",
@@ -353,6 +355,7 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 今日菜价     群里 @ 我、或私聊发这四个字，出一张订阅菜价卡片（带星空码）
 #投喂        谁都能发，给肥鱼加饭
 #重载        立刻重读配置文件（平时改文件自动生效，这个用于马上核对）
+#更新        私聊触发服务器更新（自动选最新包，重启后把简化日志私聊回你）
 #账单        token 用量、估算花费、官方余额实扣对账
 #账单 昨天    也认：7（近7天）、群、12-10、12-08~12-10、时段（峰谷/小时）
 #帮助        这张表
@@ -369,7 +372,7 @@ class Admin:
                  resolver=None, nicks=None, meme_info=None, meme_story=None,
                  meme_refresh=None, speak_stats=None, custom_info=None,
                  custom_add=None, custom_del=None, custom_keys=None,
-                 msg_image=None, custom_undo=None, on_bill=None):
+                 msg_image=None, custom_undo=None, on_bill=None, on_update=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -416,6 +419,9 @@ class Admin:
         self.custom_undo = custom_undo
         # () -> dict：token 账单汇总。只有 Bot 知道 db 路径，所以走回调。
         self.on_bill = on_bill
+        # (qq) -> {"ok":bool,"message":str}：私聊 #更新 发起服务器更新。
+        # 真正执行在宿主机的计划任务里，回调只负责往 /data 写信箱文件。
+        self.on_update = on_update
         self.custom_keys = custom_keys
         # 这条命令要读「引用那条消息里的图」，只能从 NapCat 的 get_msg 拿
         # （事件里的 message 段只有那张图的临时 URL，几小时就 403）。
@@ -522,6 +528,12 @@ class Admin:
             return self._admin(qq, args)
         if verb == "reload":
             return self._reload()
+        if verb == "update":
+            if not private:
+                return "#更新 只在私聊里能用（更新会重启我，别在群里发）。"
+            if not self.on_update:
+                return "更新通道还没接上，等重启。"
+            return self.on_update(qq)
         if verb == "who":
             return self._who(args, gid)
         if verb == "style":

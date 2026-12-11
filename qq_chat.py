@@ -71,6 +71,7 @@ import customcmd
 import rssprice
 import memory as M
 import token_ledger as BILL
+import update_bridge as UBRIDGE
 from bot_admin import Admin, VERBS
 from bot_config import Config, ConfigError, mask_key
 from qq_import import QQIndex
@@ -900,7 +901,8 @@ class Bot:
                            custom_keys=self.custom_keys,
                            custom_undo=self.custom_undo,
                            msg_image=self.fetch_msg_image,
-                           on_bill=self.bill_summary)
+                           on_bill=self.bill_summary,
+                           on_update=self.request_update)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -991,6 +993,37 @@ class Bot:
                 base_url=conf.get("base_url", ""), api_key=conf.get("api_key", ""),
                 cfg=self.cfg)
         return s
+
+    # ── 服务器更新（私聊 #更新，文件信箱）──
+    def request_update(self, qq: str) -> str:
+        """只往 /data 写信箱文件，不碰宿主机。真正的执行在计划任务里。"""
+        try:
+            r = UBRIDGE.request(qq)
+        except Exception as e:
+            print(f"[update] 写请求失败：{type(e).__name__}: {e}")
+            return "更新请求写不进去，检查 /data 权限。"
+        return r.get("message") or "更新请求已记下，完成后私聊回你。"
+
+    def report_update_result(self):
+        """每轮开头检查：更新完成/失败的结果私聊回发起号，且只回一次。
+        放在 pre_steps 里而不是单独起线程：worker 是唯一碰 DB 和发信的地方，
+        更新重建容器后新进程的 worker 也会跑到这一步，天然覆盖「重启后回报」。"""
+        try:
+            r = UBRIDGE.take_result()
+        except Exception as e:
+            print(f"[update] 读结果失败：{type(e).__name__}: {e}")
+            return
+        if not r:
+            return
+        qq = r.get("qq") or ""
+        if not qq:
+            print("[update] 结果里没有发起号，跳过回报")
+            return
+        try:
+            self.send_private(qq, r.get("summary") or "更新已结束")
+            print(f"[update] 已把更新结果私聊给 {qq}（{r.get('id')}）")
+        except Exception as e:
+            print(f"[update] 回报私聊失败：{type(e).__name__}: {e}")
 
     # ── 运行时状态（给 #状态 用）──
     def stats(self) -> dict:
@@ -1130,7 +1163,8 @@ class Bot:
         现在一步失败只丢这一轮，返回这轮失败了几步。
         """
         failed = 0
-        for step, fn in (("热更新", self.maybe_reload),
+        for step, fn in (("更新回报", self.report_update_result),
+                         ("热更新", self.maybe_reload),
                          ("记忆整理", self.maybe_consolidate),
                          ("补发连发", self._flush_pending),
                          ("白饭自愈", self.maybe_snack)):

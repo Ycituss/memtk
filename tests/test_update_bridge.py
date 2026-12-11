@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""更新桥接测试：状态机 / 原子回报 / 防重复 / 简化日志。全程不打网络、不跑 update.sh。"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import update_bridge as B
+
+fails = []
+
+
+def ok(cond, name, extra=""):
+    print(("  ok   " if cond else "  FAIL ") + name + (f"  {extra}" if extra else ""))
+    if not cond:
+        fails.append(name)
+
+
+d = Path(tempfile.mkdtemp())
+p = d / "bridge.json"
+log_ok = """[update] 更新 memtk
+[ok] sha256 abc
+[ok] 更新完成：1.18.3 → 1.18.4
+    some docker line
+[ver] memtk 1.18.4
+"""
+log_fail = """[update] 更新 memtk
+[fail] sha256 对不上，包可能没传完
+    记录值 aaa
+    实际值 bbb
+Traceback (most recent call last):
+  File "x.py", line 1
+"""
+
+
+print("1. 发起请求")
+r = B.request("2082207556", p)
+ok(r["ok"], "发起成功", str(r))
+s = B.read(p)
+ok(s["state"] == "pending" and s["qq"] == "2082207556", "状态 pending、记下发起号")
+
+r2 = B.request("999", p)
+ok(not r2["ok"], "pending 期间拒绝第二次请求（防重复更新）")
+
+print("\n2. watcher 执行成功")
+res = B.watch(p, runner=lambda: (log_ok, 0))
+ok(res["ok"] and res["action"] == "ran", "领走并执行", str(res)[:80])
+s = B.read(p)
+ok(s["state"] == "done" and s["ok"] is True, "状态 done")
+ok("1.18.3 → 1.18.4" in s["summary"], "简化日志留了版本行")
+ok("some docker line" not in s["summary"], "无关日志被裁掉")
+ok(len(s["summary"].splitlines()) <= 13, "简化日志不超长")
+
+print("\n3. 回报只发一次")
+r1 = B.take_result(p)
+ok(r1 and r1["qq"] == "2082207556" and r1["ok"], "取到待回报结果")
+r2 = B.take_result(p)
+ok(r2 is None, "同一条不再回报（reported 标记）")
+
+print("\n4. 失败路径")
+B.request("111", p)
+B.watch(p, runner=lambda: (log_fail, 1))
+s = B.read(p)
+ok(s["state"] == "fail" and s["ok"] is False, "退出码非 0 记 fail")
+ok("sha256 对不上" in s["summary"], "失败原因进了简化日志")
+f = B.take_result(p)
+ok(f and not f["ok"], "失败也会回报")
+
+print("\n5. 过期请求可被新请求顶替")
+s = B.read(p)
+s["state"] = "pending"
+s["requested_at"] = 0  # 很久以前
+B._write(p, s)
+ok(B.request("222", p)["ok"], "过期 pending 允许重新发起")
+
+print("\n6. watcher 空转与无文件")
+ok(B.watch(p, runner=lambda: ("", 0))["action"] == "ran", "有 pending 才执行")
+ok(B.watch(p, runner=lambda: ("", 0))["action"] == "skip", "没有 pending 就跳过")
+ok(B.take_result(d / "none.json") is None, "不存在的信箱文件不回报")
+
+print("\n6b. #更新 指令分派（仅私聊、管理号、走回调）")
+from bot_admin import Admin
+from bot_config import Config
+cf = d / "cfg.json"
+cf.write_text('{"admins":["2082207556"],"groups":["751244359"]}', encoding="utf-8")
+cfg = Config.load(str(cf))
+got = []
+ad = Admin(cfg, str(cf), on_update=lambda qq: (got.append(qq) or "已记下"))
+r = ad.run("2082207556", "#更新", private=True)
+ok(r and "已记下" in r and got == ["2082207556"], "私聊 #更新 调用回调并带回执")
+got.clear()
+r2 = ad.run("2082207556", "#更新", private=False)
+ok(r2 and "私聊" in r2 and not got, "群里 #更新 被拒，不触发")
+r3 = ad.run("999", "#更新", private=True)
+ok(r3 is None and not got, "非管理号静默")
+
+print("\n7. 日志裁剪的极端情况")
+ok("无日志输出" in B._summary("", True), "空日志有兜底文案")
+long = "\n".join("[ok] " + "x" * 200 for _ in range(30))
+ok(all(len(x) <= 140 for x in B._summary(long, True).splitlines()), "每行截断到 140")
+
+print()
+if fails:
+    print(f"{len(fails)} 项失败：{fails}")
+    sys.exit(1)
+print("全部通过")
