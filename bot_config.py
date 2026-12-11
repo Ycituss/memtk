@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 24
+CONFIG_VERSION = 25
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -56,6 +56,17 @@ DEFAULTS = {
     "listen_only": [],
     # 命令前缀。管理动词本身也有中文别名，但带前缀更好认
     "prefix": "#",
+    # token 账单。只记 API 返回的 usage，估算的不用。单价单位：元/百万 token。
+    # 默认值是 2026-12-11 查到的 deepseek-flash 官方价按汇率 7 折算的参考值：
+    # 输入未命中 ¥1.05（高峰 ¥2.1）/ 输出 ¥4.2（高峰 ¥8.4）/ 缓存命中 ¥0.021。
+    # 官方价会变、还分峰谷，请按平台实际账单校对；#设置 里能改。
+    "billing": {
+        "enabled": True,       # 总开关，关掉就不记（不影响正常回复）
+        "price_in": 1.05,      # 输入·缓存未命中（空闲）
+        "price_out": 4.2,      # 输出（含 reasoning）
+        "price_cached": 0.021, # 输入·缓存命中
+        "peak_x": 2.0,         # 高峰时段倍数（官方高峰=空闲×2）
+    },
     # 模型接口。放这里是为了能在 QQ 里改：换 key、换端点不用上服务器重启。
     # 三项留空 = 跟随环境变量 MEMKIT_*，再空则用内置默认，见 llm()
     "llm": {
@@ -429,6 +440,10 @@ def _upgrade_defaults(data: dict, raw: dict) -> None:
 # 数值项白名单：(类型, 下限, 上限, 中文名)。校验和 #设置 命令共用这一份，
 # 免得两处范围不一致——那种 bug 表现是「命令说改了但启动就报错」。
 NUM_RULES = {
+    "billing.price_in": (float, 0.0, 1000.0, "输入单价（元/百万token）"),
+    "billing.price_out": (float, 0.0, 1000.0, "输出单价（元/百万token）"),
+    "billing.price_cached": (float, 0.0, 1000.0, "缓存命中单价（元/百万token）"),
+    "billing.peak_x": (float, 1.0, 10.0, "高峰倍数"),
     "reply.k": (int, 1, 30, "检索条数"),
     "reply.budget": (int, 100, 4000, "注入 token 预算"),
     "reply.min_score": (float, 0.0, 1.0, "最低分"),
@@ -521,7 +536,8 @@ ENUM_RULES = {
     "meme.pool": ("curated", "all"),
 }
 
-BOOL_PATHS = ("record.enabled", "record.all", "chatter.enabled", "chatter.judge",
+BOOL_PATHS = ("billing.enabled",
+              "record.enabled", "record.all", "chatter.enabled", "chatter.judge",
               "chatter.echo_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "persona.bowl_affects", "persona.snack_enabled",

@@ -571,6 +571,16 @@ def chat(messages: list[dict], args, temperature: float = 0.0,
     )
     with urllib.request.urlopen(req, timeout=90) as r:
         data = json.loads(r.read().decode())
+    # 记一笔真实账。usage 是 API 返回的计量，不自己数 token——估算再准也是错的。
+    # 整段包 try：账单是附加价值，绝不能因为记账失败就让群里这条回复没了。
+    try:
+        import token_ledger
+        bill_db = getattr(args, "bill_db", "") or ""
+        if bill_db and data.get("usage"):
+            token_ledger.record(bill_db, data["usage"], model,
+                                getattr(args, "bill_cfg", None))
+    except Exception as e:
+        print(f"  [bill] 记账失败（不影响回复）：{type(e).__name__}: {e}")
     msg = data["choices"][0]["message"]
     content = msg.get("content") or ""
     if not content.strip() and msg.get("reasoning_content"):

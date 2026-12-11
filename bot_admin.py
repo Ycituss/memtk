@@ -24,6 +24,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from bot_config import BOOL_PATHS, NUM_RULES, Config, ConfigError, mask_key
+from token_ledger import TAG_CN
 
 # 和 persona/portrait 同一个时区口径：QQ_TZ_OFFSET 默认 +8。
 TZ = timezone(timedelta(hours=float(os.environ.get("QQ_TZ_OFFSET", "8"))))
@@ -38,6 +39,8 @@ except Exception:
 VERBS = {
     "帮助": "help", "help": "help", "?": "help", "？": "help", "菜单": "help",
     "状态": "status", "status": "status",
+    "账单": "bill", "bill": "bill", "花费": "bill", "token": "bill",
+    "消耗": "bill", "用了多少": "bill",
     # 可调：所有能改的值，带当前值和调整命令。和帮助分工——
     # 帮助管「有哪些命令」，这个管「哪些值能改、现在多少、怎么改」。
     "可调": "tunable", "可改": "tunable", "配置项": "tunable",
@@ -81,6 +84,9 @@ REC_AT = {"仅at", "at", "只at", "atonly", "仅@"}
 
 # #设置 的键别名 → 配置点路径
 SET_KEYS = {
+    "账单": "billing.enabled", "记账": "billing.enabled",
+    "输入单价": "billing.price_in", "输出单价": "billing.price_out",
+    "缓存单价": "billing.price_cached", "高峰倍数": "billing.peak_x",
     "k": "reply.k", "条数": "reply.k", "检索条数": "reply.k",
     "budget": "reply.budget", "预算": "reply.budget",
     "min_score": "reply.min_score", "分数": "reply.min_score",
@@ -241,6 +247,7 @@ CLEAR_WORDS = {"空", "清空", "默认", "-", "none", "null", '""', "''"}
 # 写法按「现在是什么状态」而不是「开了会怎样」——第一行已经显示了当前值，
 # 说明接着往下说才不重复。
 TUNABLE_DESC = {
+    "billing.enabled": "是否记录每次模型调用的 token 用量",
     "record.enabled": "是否把群聊写进记忆库",
     "record.all": "记全部消息还是只记 @ 我的",
     "chatter.enabled": "没人叫时要不要主动接话",
@@ -284,6 +291,7 @@ TUNABLE_DESC = {
 # 那份清单要是手写，加配置项时必然漏，而且当前值会过时。
 # 这里只分组，具体项目从 NUM_RULES / BOOL_PATHS / STR_KEYS 现算。
 TUNABLE_GROUPS = [
+    ("账单", ("billing.",), "token 记账开关、输入/输出/缓存单价、高峰倍数"),
     ("回复", ("reply.",), "检索、字数、冷却、引用、示例"),
     ("接话", ("chatter.",), "接话概率、复读、静音时段"),
     ("窗口", ("follow.", "merge."), "聊起来之后：窗口、连回、插话、合并"),
@@ -308,6 +316,7 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 【先看这个】
 #可调        所有能改的值：分组、当前值、改法（例：#可调 回复、#可调 白饭）
 #状态        整体现状：群、管理号、模型、库规模、白饭和心情
+#账单        模型 token 用量和估算花费（#账单 7 看近 7 天，#账单 群 看本群）
 #帮助        这张表
 
 【管人和群】
@@ -341,6 +350,7 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 今日菜价     群里 @ 我、或私聊发这四个字，出一张订阅菜价卡片（带星空码）
 #投喂        谁都能发，给肥鱼加饭
 #重载        立刻重读配置文件（平时改文件自动生效，这个用于马上核对）
+#账单        模型 token 用量和估算花费（#账单 7 看近 7 天，#账单 群 看本群）
 #帮助        这张表
 
 数值项有 114 个，不在这里逐条列——发 #可调 看分组，再发 #可调 组名 看那组的当前值和可直接照抄的改法。"""
@@ -355,7 +365,7 @@ class Admin:
                  resolver=None, nicks=None, meme_info=None, meme_story=None,
                  meme_refresh=None, speak_stats=None, custom_info=None,
                  custom_add=None, custom_del=None, custom_keys=None,
-                 msg_image=None, custom_undo=None):
+                 msg_image=None, custom_undo=None, on_bill=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -400,6 +410,8 @@ class Admin:
         self.custom_del = custom_del
         # custom_undo(key) -> (bool, str)：撤掉最后加的那张
         self.custom_undo = custom_undo
+        # () -> dict：token 账单汇总。只有 Bot 知道 db 路径，所以走回调。
+        self.on_bill = on_bill
         self.custom_keys = custom_keys
         # 这条命令要读「引用那条消息里的图」，只能从 NapCat 的 get_msg 拿
         # （事件里的 message 段只有那张图的临时 URL，几小时就 403）。
@@ -482,6 +494,8 @@ class Admin:
             return HELP
         if verb == "status":
             return self._status(gid)
+        if verb == "bill":
+            return self._bill(args, gid)
         if verb == "tunable":
             return self._tunable(args)
         if verb == "persona":
@@ -1051,6 +1065,63 @@ class Admin:
         return "\n".join(lines)
 
     # ── 状态 ─────────────────────────────────────────────
+    def _bill(self, args: list[str], gid: str = "") -> str:
+        """#账单：token 用量与估算花费。
+
+        #账单        全部群、全部时间
+        #账单 7      近 7 天（也认 1 / 30）
+        #账单 群      只看当前/主群
+        #账单 7 群    两个都带
+        """
+        days = 0
+        only_gid = False
+        for a in args:
+            if a in ("群", "本群", "group") or a.isdigit() and len(a) <= 10 and len(a) >= 9:
+                only_gid = True
+            elif a.isdigit():
+                days = int(a)
+            elif a in ("天", "近7天"):
+                days = 7
+        if not self.cfg.get("billing.enabled", True):
+            return "账单关着（#设置 账单 开 打开）"
+        if not self.on_bill:
+            return "账单还没接上，等重启"
+        # 私聊里没有「当前群」，本群要回落到主群，否则拿空串去查一条也查不到
+        want_gid = (gid or self._main_group()) if only_gid else None
+        s = self.on_bill(days=days, gid=want_gid)
+        total = int(s.get("total") or 0)
+        if not total:
+            return "还没有账单记录——发出第一条模型回复后就有了。"
+
+        def n(x) -> str:
+            x = int(x or 0)
+            return f"{x/1000:.1f}k" if x >= 1000 else str(x)
+
+        def cny(x) -> str:
+            return f"¥{float(x or 0):.4f}"
+
+        inp = int(s.get("fresh") or 0) + int(s.get("cached") or 0)
+        scope = (f"近 {days} 天" if days else "全部时间")
+        scope += (" · 本群" if only_gid else " · 全部群")
+        lines = [
+            f"账单 · {scope}（估算，按平台账单核对）",
+            f"调用 {total} 次 · 输入 {n(inp)} · 输出 {n(s.get('out'))}"
+            f"（缓存命中 {n(s.get('cached'))}）",
+            f"合计 {cny(s.get('cost'))}",
+        ]
+        if s.get("by_tag"):
+            lines.append("按用途：")
+            for r in s["by_tag"][:8]:
+                label = TAG_CN.get(r["tag"], r["tag"])
+                lines.append(f"  {label}  {r['n']}次  "
+                             f"入{n(r['in'])} 出{n(r['out'])} {cny(r['cost'])}")
+        if days and s.get("by_day"):
+            lines.append("按天（最近）：")
+            for r in s["by_day"][:5]:
+                lines.append(f"  {r['day'][5:]}  入{n(r['in'])} 出{n(r['out'])} {cny(r['cost'])}")
+        lines.append("单价：#可调 账单 看（官方价会变，可改）")
+        return "\n".join(lines)
+
     def _status(self, gid: str = "") -> str:
         gs = self.cfg.groups()
         ad = self.cfg.admins()

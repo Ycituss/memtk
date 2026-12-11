@@ -53,6 +53,7 @@ import os
 import queue
 import random
 import base64
+from contextlib import contextmanager
 import re
 import signal
 import sys
@@ -69,6 +70,7 @@ import meme_pack as MEME
 import customcmd
 import rssprice
 import memory as M
+import token_ledger as BILL
 from bot_admin import Admin, VERBS
 from bot_config import Config, ConfigError, mask_key
 from qq_import import QQIndex
@@ -897,7 +899,8 @@ class Bot:
                            custom_del=self.custom_del,
                            custom_keys=self.custom_keys,
                            custom_undo=self.custom_undo,
-                           msg_image=self.fetch_msg_image)
+                           msg_image=self.fetch_msg_image,
+                           on_bill=self.bill_summary)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -935,8 +938,9 @@ class Bot:
         t0 = time.time()
         n = int(samples or 120)
         print(f"  [expression] 开始学：gid={gid} / 样本 {n} 条 / batch={batch}")
-        r = expr_teach(self.expression, self.store.conn, self.cfg, gid,
-                       M.chat, self.llm_args, n, int(batch or 60), bool(dry_run))
+        with BILL.mark(gid, "learn"):
+            r = expr_teach(self.expression, self.store.conn, self.cfg, gid,
+                           M.chat, self.llm_args, n, int(batch or 60), bool(dry_run))
         if isinstance(r, dict) and r.get("error"):
             self._last_learn = 0.0
         print(f"  [expression] 学完（{time.time() - t0:.1f}s）：{r}")
@@ -956,6 +960,10 @@ class Bot:
         self.llm_args = types.SimpleNamespace(
             base_url=c["base_url"], api_key=c["api_key"],
             model=c["model"], embed_model=c.get("embed_model") or None,
+            # 账单：memory.chat 从这两个字段取库和单价。db 跟主库放一起，
+            # 配置对象传引用（热更新改价后下一次调用就按新价记）。
+            bill_db=self.a.db if self.cfg.get("billing.enabled", True) else "",
+            bill_cfg=self.cfg,
         )
         # 在 QQ 里 `#设置 向量 xxx` 之后要立刻知道库里有不有向量，否则新配的
         # 模型要等重启才生效，而重启恰恰是用户想避免的事。__init__ 里还没
@@ -967,6 +975,10 @@ class Bot:
             except Exception:
                 self._vec_ready = False
         return c
+
+    # ── token 账单（给 #账单 用）──
+    def bill_summary(self, days: float = 0, gid: str | None = None) -> dict:
+        return BILL.summary(self.a.db, days=days, gid=gid)
 
     # ── 运行时状态（给 #状态 用）──
     def stats(self) -> dict:
@@ -1626,9 +1638,10 @@ class Bot:
             names = "、".join(
                 f"{(w['members'].get(q) or {}).get('nick') or q}({q})"
                 for q in active)
-            ans = M.chat([{"role": "user",
-                           "content": CONV_LEAD.format(context=ctx, names=names)}],
-                         self.llm_args, temperature=0.0, max_tokens=16)
+            with BILL.mark(gid, "judge"):
+                ans = M.chat([{"role": "user",
+                               "content": CONV_LEAD.format(context=ctx, names=names)}],
+                             self.llm_args, temperature=0.0, max_tokens=16)
         except Exception as e:
             print(f"  [follow] 主人物判定失败，保持原样：{type(e).__name__}: {e}")
             return
@@ -1664,8 +1677,9 @@ class Bot:
         nick = nick or qq
         prompt = CONV_JOIN.format(nick=nick, context=ctx, text=(text or "")[:200])
         try:
-            ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
-                         temperature=0.0, max_tokens=12)
+            with BILL.mark(gid, "judge"):
+                ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
+                             temperature=0.0, max_tokens=12)
         except Exception as e:
             print(f"  [join] 判断失败，这次{'按接得上处理' if fallback else '不接'}"
                   f"：{type(e).__name__}: {e}")
@@ -1699,8 +1713,9 @@ class Bot:
         prompt = tpl.format(nick=nick, context=ctx, text=(text or "")[:200],
                             n=replied)
         try:
-            ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
-                         temperature=0.0, max_tokens=12)
+            with BILL.mark(gid, "judge"):
+                ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
+                             temperature=0.0, max_tokens=12)
         except Exception as e:
             print(f"  [follow] 判断失败，这次不接：{type(e).__name__}: {e}")
             return False
@@ -3058,7 +3073,8 @@ class Bot:
             self._reflect_count[gid] = n
             return
         self._reflect_count[gid] = 0
-        self.profile.maybe_reflect(gid, M.chat, self.llm_args)
+        with BILL.mark(gid, "reflect"):
+            self.profile.maybe_reflect(gid, M.chat, self.llm_args)
 
     def handle(self, ev: dict):
         if ev.get("post_type") != "message":
@@ -3546,8 +3562,9 @@ class Bot:
         ctx = self.persona.context_text(gid, 8) or "（还没聊起来）"
         prompt = CHATTER_JUDGE.format(context=ctx, nick=nick, text=(text or "")[:200])
         try:
-            ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
-                         temperature=0.0, max_tokens=12)
+            with BILL.mark(gid, "judge"):
+                ans = M.chat([{"role": "user", "content": prompt}], self.llm_args,
+                             temperature=0.0, max_tokens=12)
         except Exception as e:
             print(f"  [chatter] 判断失败，这次不接：{type(e).__name__}: {e}")
             return False
@@ -4022,31 +4039,33 @@ class Bot:
                         for r in (self.persona.ctx.get(gid) or []))
                     if already:
                         continue
-                    desc = describe_image(
-                        self.vision.data_url(k), M.chat, self.llm_args)
+                    with BILL.mark(gid, "describe"):
+                        desc = describe_image(
+                            self.vision.data_url(k), M.chat, self.llm_args)
                     if desc:
                         self.persona.attach_image_desc(gid, ctx_skip, k, desc)
                         print(f"  [img] 记下描述：{desc}")
 
         try:
-            if images:
-                # OpenAI 兼容格式：content 从字符串换成块数组。system 保持
-                # 纯文本（图片放 user 里，DeepSeek 文档明确支持）。
-                user_content = ([{"type": "text", "text": user}]
-                                + [{"type": "image_url",
-                                    "image_url": {"url": u, "detail": "low"}}
-                                   for u in images])
-                messages = [{"role": "system", "content": sys_p},
-                            {"role": "user", "content": user_content}]
-            else:
-                messages = [{"role": "system", "content": sys_p},
-                            {"role": "user", "content": user}]
-            ans = M.chat(
-                messages,
-                self.llm_args,
-                temperature=float(self.cfg.get("reply.temperature", 0.7)),
-                max_tokens=int(self.cfg.get("reply.max_tokens", 800)),
-            )
+            with BILL.mark(gid, "reply"):
+                if images:
+                    # OpenAI 兼容格式：content 从字符串换成块数组。system 保持
+                    # 纯文本（图片放 user 里，DeepSeek 文档明确支持）。
+                    user_content = ([{"type": "text", "text": user}]
+                                    + [{"type": "image_url",
+                                        "image_url": {"url": u, "detail": "low"}}
+                                       for u in images])
+                    messages = [{"role": "system", "content": sys_p},
+                                {"role": "user", "content": user_content}]
+                else:
+                    messages = [{"role": "system", "content": sys_p},
+                                {"role": "user", "content": user}]
+                ans = M.chat(
+                    messages,
+                    self.llm_args,
+                    temperature=float(self.cfg.get("reply.temperature", 0.7)),
+                    max_tokens=int(self.cfg.get("reply.max_tokens", 800)),
+                )
         except Exception as e:
             print(f"  [llm] 调用失败: {type(e).__name__}: {e}")
             if images:
@@ -4054,13 +4073,14 @@ class Bot:
                 # 别让「带图的消息」变成机器人完全不理人。
                 try:
                     print("  [img] 带图失败，去掉图片重试一次")
-                    ans = M.chat(
-                        [{"role": "system", "content": sys_p},
-                         {"role": "user", "content": user}],
-                        self.llm_args,
-                        temperature=float(self.cfg.get("reply.temperature", 0.7)),
-                        max_tokens=int(self.cfg.get("reply.max_tokens", 800)),
-                    )
+                    with BILL.mark(gid, "reply"):
+                        ans = M.chat(
+                            [{"role": "system", "content": sys_p},
+                             {"role": "user", "content": user}],
+                            self.llm_args,
+                            temperature=float(self.cfg.get("reply.temperature", 0.7)),
+                            max_tokens=int(self.cfg.get("reply.max_tokens", 800)),
+                        )
                 except Exception as e2:
                     print(f"  [llm] 纯文字重试也失败：{type(e2).__name__}: {e2}")
                     ans = ""
