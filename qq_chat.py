@@ -1489,8 +1489,23 @@ class Bot:
             self._conv_open(gid, qq, nick=p["nick"], text=text, at_me=True)
         elif mode in ("follow", "join"):
             self._conv_open(gid, qq, counted=True, nick=p["nick"])
+        elif mode == "chatter":
+            # 1.19.2：插话也开窗接着聊。窗口带 kind="chatter" 标记，
+            # 失效走 chatwin 组（默认全局一半），不拖累被 @ / 冒泡的窗口。
+            # counted 不传：机器人自己接的这句不算「连回」额度。
+            self._conv_open(gid, qq, nick=p["nick"], from_chatter=True)
 
     # ── 会话窗口：一轮对话一个窗口，可以是多人的 ──────────
+    def _win_cfg(self, w: dict, key: str, default) -> float:
+        """读窗口失效参数：插话开的窗走 chatwin 组（更快散场），其余走 follow。
+
+        插话只是路过接一句，不该像被 @ 认真聊那样赖 60 分钟；但直接把
+        follow 的默认值改小会连带把被 @ / 冒泡的窗也缩短。所以给插话窗
+        打 kind="chatter" 标记，这里按标记选组，两不干扰。
+        """
+        grp = "chatwin" if str((w or {}).get("kind") or "") == "chatter" else "follow"
+        return float(self.cfg.get(f"{grp}.{key}", self.cfg.get(f"follow.{key}", default)) or 0)
+
     def _conv_get(self, gid: str, now: float | None = None,
                   speaker: str | None = None) -> dict | None:
         """取当前这一轮对话，顺手清理已经该散场的。
@@ -1534,7 +1549,7 @@ class Bot:
                 return None
             # 还没人来，别的超时规则都不适用——交回下面正常判定也不该动它。
             return w
-        idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
+        idle = self._win_cfg(w, "lead_idle_s", 60)
         lead_last = float(w.get("last_lead") or w.get("last") or 0)
         if idle > 0 and now - lead_last > idle:
             alt = self._conv_most_active(w, now, idle, exclude=str(w.get("lead") or ""))
@@ -1552,7 +1567,7 @@ class Bot:
             if now - float(w["last_lead"]) > idle:
                 self._conv_close(gid, f"换了人也没人接着说")
                 return None
-        cap = float(self.cfg.get("follow.life_max_min", 60) or 0) * 60
+        cap = self._win_cfg(w, "life_max_min", 60) * 60
         if cap > 0 and now - float(w.get("started") or now) > cap:
             self._conv_close(gid, f"这一轮已经聊了 {int(cap / 60)} 分钟")
             return None
@@ -1570,7 +1585,7 @@ class Bot:
     def _conv_open(self, gid: str, qq: str, now: float | None = None,
                    counted: bool = False, nick: str = "",
                    text: str = "", at_me: bool = False,
-                   from_idle: bool = False) -> None:
+                   from_idle: bool = False, from_chatter: bool = False) -> None:
         """开窗 / 续期 / 加人。counted=True 表示这是一次「跟聊」的回复。
 
         已经有一轮开着就并进去，不新开——不然 A 被 @ 一次开一个，B 被 @ 一次
@@ -1621,6 +1636,9 @@ class Bot:
                 w["last_lead"] = 0.0
                 w["await_first"] = True
                 w["opened_by"] = "bot"
+            if from_chatter:
+                # 插话开的窗：用 chatwin 组更短的失效参数，别像被 @ 那样赖着。
+                w["kind"] = "chatter"
             self.conv[gid] = w
             if from_idle:
                 # 机器人冒的泡，窗口里还没有人。别打印「跟 {自己号} 聊起来了」——
@@ -1637,9 +1655,13 @@ class Bot:
         is_new = self._conv_join_member(gid, qq, now, nick)
         w["last"] = now
         if counted:
+            # 真人接上话了：这段从「插话的试探」变成真的聊起来，
+            # 摘掉 chatter 标记，失效参数切回正常的 follow 组。
+            if w.pop("kind", None) == "chatter":
+                print("  [follow] 插话窗有人接话，切回正常窗口规则")
             w["replied"] = int(w.get("replied") or 0) + 1
             print(f"  [follow] 本轮已连回 {w['replied']} 条"
-                  f"（上限 {self.cfg.get('follow.max_reply', 10)}）")
+                  f"（上限 {int(self._win_cfg(w, 'max_reply', 10))}）")
         if is_new:
             self._conv_lead(gid, w, now, force=True)
         else:
@@ -1680,7 +1702,7 @@ class Bot:
         # 主人物已经沉默超时，而这位正在说话 → 主导权当场交给他。
         # 不等 _conv_get 来判：那要等下一次消息进来，中间这段「谁在说话、
         # 主人物却是个早就没声的人」会让模型判定和日志都对不上。
-        idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
+        idle = self._win_cfg(w, "lead_idle_s", 60)
         if idle > 0 and now - float(w.get("last_lead") or 0) > idle:
             print(f"  [follow] 主人物换人：{w.get('lead')} 沉默了 "
                   f"{int(now - float(w.get('last_lead') or 0))} 秒，"
@@ -1729,7 +1751,7 @@ class Bot:
             return
         if len(members) < 2:
             return
-        idle = float(self.cfg.get("follow.lead_idle_s", 60) or 0)
+        idle = self._win_cfg(w, "lead_idle_s", 60)
         active = [q for q in members
                   if idle <= 0 or now - float(
                       (w["members"].get(q) or {}).get("last") or 0) <= idle]
@@ -1822,7 +1844,7 @@ class Bot:
         """
         w = self._conv_get(gid) or {}
         replied = int(w.get("replied") or 0)
-        top = int(self.cfg.get("follow.max_reply", 10) or 0)
+        top = int(self._win_cfg(w, "max_reply", 10))
         nick = nick or qq
         over = top > 0 and replied >= top
         if not over and not self.cfg.get("follow.judge", True):
@@ -3499,7 +3521,7 @@ class Bot:
                 else:
                     self._conv_join_member(gid, qq, ts, nick_now or "")
                     replied = int(w.get("replied") or 0)
-                    abs_max = int(self.cfg.get("follow.abs_max", 30) or 0)
+                    abs_max = int(self._win_cfg(w, "abs_max", 30))
                     if abs_max > 0 and replied >= abs_max:
                         print(f"  [follow] 本轮已连回 {replied} 条，收工")
                         self._conv_close(gid, f"到绝对上限 {abs_max} 条")

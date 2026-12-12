@@ -202,6 +202,9 @@ SET_KEYS = {
     "判关联": "follow.join_min_reply", "关联门槛": "follow.join_min_reply",
     "跟聊频率": "follow.max_per_hour",
     "窗口上限": "follow.abs_max", "接话概率": "follow.chance",
+    # 插话窗（chatwin）：插话开的那一轮的短失效参数，别和 follow 的别名撞
+    "插话空档": "chatwin.lead_idle_s", "插话窗口": "chatwin.life_max_min",
+    "插话连回": "chatwin.max_reply", "插话上限": "chatwin.abs_max",
     "跟聊硬判": "follow.hard", "跟聊判断": "follow.judge",
     "主人物判断": "follow.lead_judge", "短句长度": "merge.fast_len",
     # 引用回复三档：auto / always / never
@@ -301,7 +304,7 @@ TUNABLE_GROUPS = [
     ("账单", ("billing.",), "token 记账开关、单价、高峰倍数、余额对账"),
     ("回复", ("reply.",), "检索、字数、冷却、引用、示例"),
     ("接话", ("chatter.",), "接话概率、复读、静音时段"),
-    ("窗口", ("follow.", "merge."), "聊起来之后：窗口、连回、插话、合并"),
+    ("窗口", ("follow.", "chatwin.", "merge."), "聊起来之后：窗口、连回、插话、合并；插话窗单独短参数"),
     ("白饭", ("persona.bowl", "persona.feed", "persona.night", "persona.per_reply",
               "persona.style", "persona.va", "persona.decay_hours", "persona.weak_below"),
      "饭量、投喂、昼夜、性格"),

@@ -4,7 +4,7 @@
 跑法：python tests/test_tunable.py
 
 覆盖：
-  · 分组清单完整（114 项一个不能漏，新加配置项会落「其他」）
+  · 分组清单完整（所有可改项一个不能漏，新加配置项会落「其他」）
   · 当前值真取自配置、改完跟着变
   · 调整示例合法且能直接照抄（int 项不给小数、不超范围）
   · 别名没重复、没英文残留
@@ -69,7 +69,7 @@ for name, _pf, _desc in BA.TUNABLE_GROUPS:
         if f"  {alias:<10s}" in out:
             seen.add(path)
 missing = sorted(allp - seen)
-ok(not missing, f"114 项全部出现在某个分组里", f"漏了 {missing[:10]}")
+ok(not missing, f"{len(allp)} 项全部出现在某个分组里", f"漏了 {missing[:10]}")
 
 print("\n4. 当前值真取自配置")
 cfg.put("reply.max_chars", 123)

@@ -509,4 +509,55 @@ ok("0 时冒泡后没有窗口", bot.conv.get(GID) is None)
 cfg.put("follow.idle_window_s", 1800)
 cfg.put("chatter.idle_minutes", 0)
 
+print("\n══ 19. 插话也开窗，且失效参数走 chatwin 组（1.19.2）══")
+reset()
+cfg.put("chatter.judge", False)
+t0 = time.time()
+# 直接派发一个 chatter 意图：answer 已被 mock 成必成功
+bot._dispatch({"gid": GID, "qq": U3, "nick": "人03",
+               "texts": ["这句话挺有意思"], "tss": [t0],
+               "mode": "chatter", "reply_id": ""})
+w = bot.conv.get(GID)
+ok("插话发成功后开了窗", w is not None)
+ok("窗口带 chatter 标记", w and w.get("kind") == "chatter", str(w and w.get("kind")))
+ok("插话者成了主人物", w and w.get("lead") == U3, str(w and w.get("lead")))
+ok("机器人自己接的不算连回", w and int(w.get("replied") or 0) == 0)
+
+# 短失效：chatwin.lead_idle_s 默认 30（follow 60 的一半）
+ok("29 秒时插话窗还在", bot._conv_get(GID, t0 + 29) is not None)
+w31 = bot._conv_get(GID, t0 + 31)
+ok("31 秒时插话窗关了（30s 生效）", w31 is None)
+
+# 被 @ 开的窗仍是 follow 组 60s，不受影响
+reset()
+bot._conv_open(GID, U1, now=t0, nick="人12", at_me=True)
+ok("被 @ 窗在 31 秒还在（未被缩短）", bot._conv_get(GID, t0 + 31) is not None)
+ok("被 @ 窗在 59 秒还在", bot._conv_get(GID, t0 + 59) is not None)
+ok("被 @ 窗 61 秒才关", bot._conv_get(GID, t0 + 61) is None)
+
+# 连回上限：插话窗 5 条，被 @ 窗 10 条
+reset()
+bot._conv_open(GID, U3, now=t0, nick="人03", from_chatter=True)
+ok("插话窗 max_reply 读到 5", int(bot._win_cfg(bot.conv[GID], "max_reply", 10)) == 5)
+reset()
+bot._conv_open(GID, U1, now=t0, nick="人12", at_me=True)
+ok("被 @ 窗 max_reply 读到 10", int(bot._win_cfg(bot.conv[GID], "max_reply", 10)) == 10)
+
+# 自定义 chatwin 值能覆盖
+reset()
+cfg.put("chatwin.lead_idle_s", 12)
+bot._conv_open(GID, U3, now=t0, nick="人03", from_chatter=True)
+ok("12 秒时还在（自定义值）", bot._conv_get(GID, t0 + 11) is not None)
+ok("13 秒时关了（自定义值）", bot._conv_get(GID, t0 + 13) is None)
+cfg.put("chatwin.lead_idle_s", 30)
+
+# 真人接话后：插话窗摘标记，切回正常 follow 规则
+reset()
+bot._conv_open(GID, U3, now=t0, nick="人03", from_chatter=True)
+ok("刚开是插话窗", bot.conv[GID].get("kind") == "chatter")
+bot._conv_open(GID, U1, now=t0, counted=True, nick="人12")
+ok("有人接话后标记摘掉", "kind" not in bot.conv[GID], str(bot.conv[GID].get("kind")))
+ok("接话后按 60s 算（不是 30s）", bot._conv_get(GID, t0 + 40) is not None)
+ok("接话后 61s 才关", bot._conv_get(GID, t0 + 61) is None)
+
 print("\n完成")

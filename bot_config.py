@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 26
+CONFIG_VERSION = 27
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -273,6 +273,16 @@ DEFAULTS = {
         # 并进去，省调用也少打断。
         "join_min_reply": 5,
     },
+    # 插话开的窗专用失效参数（1.19.2 起）。插话只是路过接一句，说完对方
+    # 接着聊才开窗；这种窗该比被 @ 认真聊的窗更快散场，所以默认值取
+    # follow 组的一半。改这里不影响被 @ / 冒泡的正常窗口。
+    # 注意：只有带 kind="chatter" 标记的窗读这一组，其余一律读 follow。
+    "chatwin": {
+        "lead_idle_s": 30,     # follow 60 的一半
+        "life_max_min": 30,    # follow 60 的一半
+        "max_reply": 5,        # follow 10 的一半
+        "abs_max": 15,         # follow 30 的一半
+    },
     "chatter": {
         "enabled": True,     # 要不要主动接话
         "chance": 0.08,      # 本地初筛通过后的抽中概率
@@ -506,6 +516,10 @@ NUM_RULES = {
     "follow.abs_max": (int, 1, 500, "单轮回复绝对上限"),
     "follow.max_per_hour": (int, 0, 200, "窗口回复每小时上限"),
     "follow.join_min_reply": (int, 0, 100, "连回几条之后才判 @ 关联（0=每次都判）"),
+    "chatwin.lead_idle_s": (int, 5, 3600, "插话窗主人物多久不说话就关窗"),
+    "chatwin.life_max_min": (int, 0, 1440, "插话窗最长活多少分钟（0 不限）"),
+    "chatwin.max_reply": (int, 1, 100, "插话窗单轮连续回复上限"),
+    "chatwin.abs_max": (int, 1, 500, "插话窗单轮回复绝对上限"),
     "chatter.chance": (float, 0.0, 1.0, "主动接话概率"),
     "chatter.min_len": (int, 0, 200, "接话的最短消息字数"),
     "chatter.min_gap_min": (int, 0, 1440, "两次主动间隔分钟"),
