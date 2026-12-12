@@ -400,6 +400,21 @@ ok(Q.clean_reply("（发了一张图）这猫好胖", 100) == "这猫好胖",
    "占位符混在句子里 → 剥掉保留正文",
    Q.clean_reply("（发了一张图）这猫好胖", 100))
 
+# 复读出口：纯图补位文本被当成「同一句刷了 N 次」直接 reply 出去（真实踩过）
+# 几个人各发一张图，正文都被补成同一个占位符，攒够 4 次就复读，
+# 而复读走的是 try_echo → reply，绕过 answer 的 clean_reply 出口闸。
+b12_echo_sent = []
+bot12.reply = lambda *x, **k: b12_echo_sent.append(x[1]) or "mid"
+bot12.echo.clear()
+for _ in range(6):
+    bot12.try_echo("1", "（发了一张图）", _time.time() + _)
+ok(not b12_echo_sent, "纯图占位符刷 6 次也不复读", str(b12_echo_sent))
+ok("1" not in bot12.echo, "占位符不进复读计数")
+# 真人的话照常复读：占位符不能把别人攒的计数清掉
+bot12.echo["1"] = {"text": "哈哈", "n": 3, "echoed": "", "echoed_at": 0.0}
+bot12.try_echo("1", "哈哈", _time.time() + 10)
+ok(b12_echo_sent and "哈哈" in b12_echo_sent[-1], "真人句子仍能复读", str(b12_echo_sent))
+
 print()
 if fails:
     print(f"{len(fails)} 项失败：")

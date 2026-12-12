@@ -3678,6 +3678,16 @@ class Bot:
             self._echo_break(gid)
             return False
         t = (text or "").strip()
+        # 纯图消息：收图时正文被补成 IMG_PLACEHOLDER（「（发了一张图）」），
+        # 那不是谁说的话，是流程内部补位。真实踩过：几个人各发一张图，占位符
+        # 文本一模一样，try_echo 把它们当成「同一句刷了 4 次」，直接 reply 复读
+        # 出去——群里就看到机器人发了一句「（发了一张图）」，图却一张没发。
+        # 出口闸 clean_reply 只守着 answer()，复读走的是另一条路，所以在这里
+        # 单独拦。用统一的 strip_img_placeholder 识别，和入库/上下文同一口径。
+        # 这里不调 _echo_break：图是另一种消息类型，对「真人那句话」的复读队形
+        # 应当透明——既不计数，也不清掉别人辛苦攒的计数。
+        if not strip_img_placeholder(t):
+            return False
         max_len = int(self.cfg.get("chatter.echo_max_len", 40) or 40)
         prefix = str(self.cfg.get("prefix", "#") or "#")
         if (not t or len(t) > max_len or CQ_ANY.search(t)
