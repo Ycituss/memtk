@@ -1033,31 +1033,67 @@ class Bot:
 
     # ── 版本与更新记录（私聊 #版本）──
     def version_summary(self) -> str:
-        """当前版本 + 最近几次更新简介。历史来自桥接模块写的 update_history.json。"""
-        lines = [f"大肥鱼 · 当前版本 {read_version()}"]
+        """当前版本 + 最近几次更新的新功能简介。
+
+        功能简介来自随包发布的 release_notes.json；什么时候真的部署成功/
+        失败来自桥接模块写的 update_history.json。两个按版本号对上：没有说明
+        的版本显示「（无简介）」，没有部署记录的版本只显示日期不改成败。
+        """
+        cur = read_version()
+        lines = [f"大肥鱼 · 当前版本 {cur}"]
         try:
-            hist = UBRIDGE.read_history(5)
+            notes = UBRIDGE.read_release_notes(5)
+        except Exception as e:
+            notes = []
+            print(f"[version] 读版本简介失败：{type(e).__name__}: {e}")
+        try:
+            hist = UBRIDGE.read_history(20)
         except Exception as e:
             hist = []
             print(f"[version] 读更新历史失败：{type(e).__name__}: {e}")
-        if not hist:
+
+        # 某个版本最近一次部署的成败和时间；版本说明里只标最新版本的状态。
+        latest = {}
+        for h in hist:
+            v = str(h.get("to") or "").strip()
+            if v and v not in latest:
+                latest[v] = h
+
+        if not notes and not hist:
             lines.append("最近更新：还没有记录（更新一次后就有）")
         else:
-            lines.append("最近更新（新→旧）：")
+            lines.append("最近版本（新→旧）：")
+            shown = set()
+            for n in notes:
+                v = n["v"]
+                shown.add(v)
+                h = latest.get(v)
+                seg = f"  {v}"
+                if n["date"]:
+                    seg += f" · {n['date']}"
+                if h is not None:
+                    seg += " · 更新成功" if h.get("ok") else " · 更新失败"
+                lines.append(seg)
+                title = n["title"]
+                if title:
+                    lines.append(f"    {title}")
+                brief = n["brief"] or "（无简介）"
+                # 一条 QQ 消息别太长，简介按句读截断到 60 字
+                lines.append(f"    {brief[:60]}")
+            # 有部署记录但没写简介的版本（历史版本/临时包），照样列出来
             for h in hist:
-                tag = "成功" if h.get("ok") else "失败"
+                v = str(h.get("to") or "").strip()
+                if not v or v in shown:
+                    continue
                 try:
                     stamp = time.strftime("%m-%d %H:%M", time.localtime(float(h.get("at") or 0)))
                 except Exception:
                     stamp = "?"
-                ver = str(h.get("to") or "").strip()
-                seg = f"  {stamp}  {tag}"
-                if ver:
-                    seg += f"  → {ver}"
-                brief = str(h.get("brief") or "").strip()
-                if brief:
-                    seg += f"\n      {brief[:70]}"
-                lines.append(seg)
+                lines.append(f"  {v} · {stamp} · {'更新成功' if h.get('ok') else '更新失败'}")
+                lines.append("    （无简介）")
+                shown.add(v)
+                if len(shown) >= 5:
+                    break
         lines.append("（#版本 只看记录，不会触发更新）")
         return "\n".join(lines)
 

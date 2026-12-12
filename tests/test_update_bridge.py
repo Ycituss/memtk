@@ -125,6 +125,42 @@ ok(rv and "9.9.9" in rv and got_v, "私聊 #版本 走回调")
 ok(ad2.run("2082207556", "更新记录", private=True) and len(got_v) == 2,
    "别名 #更新记录 也认")
 
+print("\n6e. 版本简介 release_notes.json：#版本 显示新功能简介")
+rn = d / "release_notes.json"
+rn.write_text('{"versions":['
+              '{"v":"1.19.0","date":"12-12","title":"全自动发版","brief":"打包即触发更新"},'
+              '{"v":"1.18.4","date":"12-11","title":"私聊更新","brief":"文件信箱+cron"},'
+              '{"v":"1.18.3","date":"12-11","title":"固定指令","brief":"自动选最新包"},'
+              '{"v":"1.18.2","date":"12-11","title":"校验文件","brief":"sha256上传"},'
+              '{"v":"1.18.1","date":"12-11","title":"自动上传","brief":"1Panel传包"},'
+              '{"v":"1.18.0","date":"12-11","title":"账单分时段","brief":"峰谷查询"}'
+              ']}', encoding="utf-8")
+notes = B.read_release_notes(3, rn)
+ok(len(notes) == 3 and notes[0]["v"] == "1.19.0", "按新→旧读、限 3 条")
+ok(notes[0]["title"] == "全自动发版" and notes[0]["brief"], "标题和简介都读到了")
+ok(B.read_release_notes(5, d / "none3.json") == [], "没有简介文件返回空（不拖垮 #版本）")
+(rn.parent / "bad_notes.json").write_text("{坏掉的json", encoding="utf-8")
+ok(B.read_release_notes(5, rn.parent / "bad_notes.json") == [], "坏文件也返回空")
+
+# 真实 version_summary：把读文件替换成临时数据，验输出里带简介+部署成败
+import qq_chat as Q
+real_notes, real_hist = B.read_release_notes, B.read_history
+B.read_release_notes = lambda limit=5, path=None: notes
+B.read_history = lambda limit=20, path=None: [
+    {"to": "1.19.0", "ok": True, "at": 1000},
+    {"to": "1.18.5", "ok": False, "at": 900},  # 有记录、无简介
+]
+try:
+    fake = type("X", (), {"cfg": cfg})()
+    out = Q.Bot.version_summary(fake)
+finally:
+    B.read_release_notes, B.read_history = real_notes, real_hist
+ok("当前版本" in out and "全自动发版" in out and "打包即触发更新" in out,
+   "#版本 输出含当前版本+新功能简介", out.splitlines()[:4])
+ok("更新成功" in out and "自动选最新包" in out, "版本说明按版本号对上部署成败")
+ok("1.18.5" in out and "（无简介）" in out and "更新失败" in out,
+   "历史里有、简介里没有的版本照样列，标失败")
+
 print("\n7. 日志裁剪的极端情况")
 ok("无日志输出" in B._summary("", True), "空日志有兜底文案")
 long = "\n".join("[ok] " + "x" * 200 for _ in range(30))

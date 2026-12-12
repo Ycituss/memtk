@@ -68,7 +68,11 @@ def collect() -> list[Path]:
 
     # 表情包的数据文件。它们是运行时要读的（meme_pack 启动时加载），
     # 不是文档，所以必须进包——漏了的话链路会静默降级成「只有 36 张」。
-    for name in ("meme_catalog.txt", "meme_story.json", "glyphs.z"):
+    # release_notes.json 给私聊 #版本 看「最近几次更新了什么新功能」，
+    # 是运行时要读的数据文件，跟表情包数据一样必须进包——漏了的话
+    # #版本 只能显示 update_history 里的「更新完成」，看不到功能简介。
+    for name in ("meme_catalog.txt", "meme_story.json", "glyphs.z",
+                 "release_notes.json"):
         p = ROOT / name
         if p.exists():
             out.append(p)

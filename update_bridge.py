@@ -186,6 +186,39 @@ def read_history(limit=5, path=None):
     return sorted(items, key=lambda x: float(x.get("at") or 0), reverse=True)[:limit]
 
 
+def release_notes_path():
+    """版本简介跟代码一起进包，放在模块同目录（容器 /app）。"""
+    return Path(__file__).resolve().parent / "release_notes.json"
+
+
+def read_release_notes(limit=5, path=None):
+    """读 release_notes.json 里的最近版本简介，文件里已按新→旧排好。
+
+    返回 [{"v", "date", "title", "brief"}, ...]。文件不存在/坏掉返回空列表，
+    让调用方退回只看 update_history，不能因为一个说明文件挂掉 #版本。
+    """
+    p = Path(path or release_notes_path())
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    items = d.get("versions") if isinstance(d, dict) else d
+    if not isinstance(items, list):
+        return []
+    out = []
+    for it in items[:limit]:
+        if not isinstance(it, dict):
+            continue
+        v = str(it.get("v") or "").strip()
+        if not v:
+            continue
+        out.append({"v": v,
+                    "date": str(it.get("date") or "").strip(),
+                    "title": str(it.get("title") or "").strip(),
+                    "brief": str(it.get("brief") or "").strip()})
+    return out
+
+
 def watch(path=None, runner=None):
     """宿主机计划任务每分钟调一次：领走 pending，执行 update.sh，写回结果。"""
     p = Path(path or bridge_path())
