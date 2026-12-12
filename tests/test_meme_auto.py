@@ -197,7 +197,7 @@ ok(not not_allowed, "超长文本不换图")
 cfg.put("meme.max_chars", 100)
 
 print("\n11. 默认值与配置版本")
-ok(B.CONFIG_VERSION == 27, "配置版本升到 27（插话窗口独立失效参数）")
+ok(B.CONFIG_VERSION == 28, "配置版本升到 28（被嫌话多后进静默）")
 ok(B.DEFAULTS["meme"]["chance"] == 0.18, "平时默认 0.18（没动）")
 ok(B.DEFAULTS["meme"]["chance_idle"] == 0.5, "冒泡默认 0.5（调高）")
 ok(B.DEFAULTS["meme"]["chance_sneak"] == 0.5, "偷吃默认 0.5（调高）")

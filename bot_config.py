@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 27
+CONFIG_VERSION = 28
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -305,6 +305,11 @@ DEFAULTS = {
         "echo_repeat": 4,       # 连着几次算「+1」，满这个数就复读
         "echo_max_len": 40,     # 超过这个字数不复读（长句复读像抽风）
         "echo_gap_min": 10,     # 同一句话复读过一次后，多少分钟内不再复读
+        # 静默（1.19.3）：被嫌话多 / 被叫安静时，那句照常回（先好好道个歉），
+        # 回完进入静默，seconds 秒内一句话都不说（被 @、跟着聊、插话、冒泡全拦）。
+        # 只拦「开口」，照常听、照常记、照常结算白饭——醒来接得上话。
+        "quiet_enabled": True,
+        "quiet_seconds": 300,   # 静默时长，默认 5 分钟；0 = 关
     },
     # 画像：谁是谁、谁跟谁熟、这个群怎么说话。
     # 全部本地统计，不开模型调用，所以默认打开也不会有额外账单。
@@ -531,6 +536,7 @@ NUM_RULES = {
     "chatter.echo_repeat": (int, 2, 20, "复读需要连着几次"),
     "chatter.echo_max_len": (int, 1, 200, "复读的最长字数"),
     "chatter.echo_gap_min": (int, 0, 1440, "同一句复读的最短间隔分钟"),
+    "chatter.quiet_seconds": (int, 0, 86400, "被嫌话多后静默多少秒（0=关）"),
     "portrait.budget": (int, 0, 600, "画像注入字数预算"),
     "portrait.term_min": (int, 1, 99, "群说法出现次数门槛"),
     "portrait.member_term_min": (int, 1, 99, "口头禅出现次数门槛"),
@@ -556,7 +562,7 @@ ENUM_RULES = {
 
 BOOL_PATHS = ("billing.enabled", "billing.balance_check",
               "record.enabled", "record.all", "chatter.enabled", "chatter.judge",
-              "chatter.echo_enabled",
+              "chatter.echo_enabled", "chatter.quiet_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "persona.bowl_affects", "persona.snack_enabled",
               "persona.snack_talk_llm",

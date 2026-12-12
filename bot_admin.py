@@ -205,6 +205,9 @@ SET_KEYS = {
     # 插话窗（chatwin）：插话开的那一轮的短失效参数，别和 follow 的别名撞
     "插话空档": "chatwin.lead_idle_s", "插话窗口": "chatwin.life_max_min",
     "插话连回": "chatwin.max_reply", "插话上限": "chatwin.abs_max",
+    # 静默：被嫌话多/叫安静后闭嘴一阵（被 @ 不受影响）
+    "静默": "chatter.quiet_enabled", "静默开关": "chatter.quiet_enabled",
+    "静默时长": "chatter.quiet_seconds", "安静时长": "chatter.quiet_seconds",
     "跟聊硬判": "follow.hard", "跟聊判断": "follow.judge",
     "主人物判断": "follow.lead_judge", "短句长度": "merge.fast_len",
     # 引用回复三档：auto / always / never
@@ -263,6 +266,8 @@ TUNABLE_DESC = {
     "chatter.enabled": "没人叫时要不要主动接话",
     "chatter.judge": "接话前要不要先问模型判断",
     "chatter.echo_enabled": "别人刷同一句话时跟着复读",
+    "chatter.quiet_enabled": "被嫌话多/叫安静后是否进入静默（被 @ 不受影响）",
+    "chatter.quiet_seconds": "被嫌话多/叫安静后静默多少秒",
     "portrait.enabled": "是否采集人物画像",
     "portrait.inject": "是否把画像注入提示词（记归记）",
     "portrait.self_enabled": "是否让模型定期总结自己的处境",
@@ -303,7 +308,7 @@ TUNABLE_DESC = {
 TUNABLE_GROUPS = [
     ("账单", ("billing.",), "token 记账开关、单价、高峰倍数、余额对账"),
     ("回复", ("reply.",), "检索、字数、冷却、引用、示例"),
-    ("接话", ("chatter.",), "接话概率、复读、静音时段"),
+    ("接话", ("chatter.",), "接话概率、复读、静音时段、被嫌话多后的静默"),
     ("窗口", ("follow.", "chatwin.", "merge."), "聊起来之后：窗口、连回、插话、合并；插话窗单独短参数"),
     ("白饭", ("persona.bowl", "persona.feed", "persona.night", "persona.per_reply",
               "persona.style", "persona.va", "persona.decay_hours", "persona.weak_below"),

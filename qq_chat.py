@@ -157,6 +157,16 @@ PERSON_Q = re.compile(
     "|我在你|你在我|咱俩|我们俩|咱两|你跟我|我和你|你和我是"
     "|什么关系|熟不熟|你是谁家|你几岁|你多大|你是干什么的|你叫什么")
 
+# 静默（1.19.3）：本地只认最明显的「嫌话多 / 叫安静」两类，和情绪识别同一路子。
+# 命中后那句照常回（追加一句提示让它好好道别），发完进静默，seconds 秒内不开口。
+QUIET_RE = re.compile(
+    r"闭嘴|安静点|安静一下|安静会儿|安静些|别说话|别吭声|别出声|别吵|别闹了|"
+    r"消停|少说(?:两|几)?句|嘴下留情|别贫|太吵|吵死了|"
+    r"话(?:有点|有)?多|话太多|太话多|废话多|嘴太碎|聒噪|话痨|说太多|贫嘴")
+QUIET_HINT = (
+    "\n（对方嫌你话多 / 叫你安静。这一句好好收尾——认个错、乖一点，"
+    "说完就别再接话了。）")
+
 # 主动接话前先问一句「该不该接」。这个调用很短（输出只有两个字），但能挡掉
 # 大量「接得莫名其妙」，比纯抽签准得多，也远便宜于每条消息都真的生成一遍。
 CHATTER_JUDGE = """群里刚才在聊：
@@ -824,6 +834,10 @@ class Bot:
         # 它在群里同时开两条线，看起来像精神分裂）。窗口什么时候结束也不看
         # 时钟，看「主要逻辑人物」多久没吭声。
         self.conv: dict[str, dict] = {}
+        # 静默期：gid → 什么时候结束（时间戳）。被嫌话多/叫安静后进入，
+        # 期间不主动开口（跟着聊、插话、冒泡、复读全拦），但被 @ 仍照常回。
+        # 只拦「说话」，消息照常记库、进 ctx、结算白饭——醒来接得上话。
+        self.quiet_until: dict[str, float] = {}
         # 群 → 这是第几轮。窗口关掉后 round 还得接着数，所以放在窗口外面。
         self._conv_round: dict[str, int] = {}
         self._reflect_count: dict[str, int] = {}   # 群号 → 距上次自我总结过了几条消息
@@ -1480,6 +1494,8 @@ class Bot:
                            mode, 0.0, p.get("wrote_mid"), ctx_skip=skip)
         if not sent:
             return
+        # 静默的触发在 answer() 的成功出口里（模型空回 / 发送失败 / dry-run
+        # 都不该触发），这里只管窗口与冷却。
         # 冷却只在「被叫」这条路上记。原来所有发言都记，于是它刚接了一句话，
         # 那人紧接着 @ 它，就被 8 秒冷却挡回去——现场看是「@ 了不理人」。
         if mode == "reply":
@@ -3545,6 +3561,37 @@ class Bot:
         # 合并期间可能又来了两句，现在判一遍、两秒后再判一遍是白花钱。
         self._pending_add(gid, qq, nick_now or qq, text, ts, mode, reply_id, wrote_mid)
 
+    # ── 静默：被嫌话多 / 叫安静后，闭嘴一阵子 ────────────
+    def wants_quiet(self, text: str) -> bool:
+        """这句话是不是在嫌话多 / 叫它安静。本地识别，零调用。"""
+        if not self.cfg.get("chatter.quiet_enabled", True):
+            return False
+        if float(self.cfg.get("chatter.quiet_seconds", 300) or 0) <= 0:
+            return False
+        t = (text or "").strip()
+        # 太长的不算：一整段话里偶尔出现「话多」多半是在聊别的事，
+        # 真正的「你闭嘴 / 话有点多」都是短句。
+        return bool(t) and len(t) <= 40 and bool(QUIET_RE.search(t))
+
+    def quiet_left(self, gid: str, now: float) -> float:
+        """这个群静默还剩多少秒。0 = 没在静默。"""
+        if not self.cfg.get("chatter.quiet_enabled", True):
+            return 0.0
+        # 时长被改成 0 也算关：已经在静默中的群立刻恢复，不用等到期。
+        if float(self.cfg.get("chatter.quiet_seconds", 300) or 0) <= 0:
+            return 0.0
+        end = float(self.quiet_until.get(str(gid)) or 0)
+        return max(0.0, end - now)
+
+    def start_quiet(self, gid: str, now: float) -> None:
+        """那句「好好道别」发出去之后调用：开始静默。"""
+        sec = float(self.cfg.get("chatter.quiet_seconds", 300) or 0)
+        if sec <= 0:
+            return
+        self.quiet_until[str(gid)] = now + sec
+        print(f"  [quiet] 说了句收尾的话，静默 {int(sec)}s 不再开口"
+              f"（被 @ 仍会回）")
+
     # ── 情绪识别（只认最明显的两类）─────────────────────
     def detect_mood(self, gid: str, text: str, now: float) -> None:
         """被夸 → 愉悦度上去，被欺负 → 愉悦度下来。
@@ -3624,6 +3671,10 @@ class Bot:
         否则它就变成那个刷屏的人。同一句隔 echo_gap_min 分钟才复读第二遍。
         """
         if not self.cfg.get("chatter.echo_enabled", True):
+            self._echo_break(gid)
+            return False
+        # 复读也是「开口」：静默期跟着队形刷一句同样算打扰。
+        if self.quiet_left(gid, now) > 0:
             self._echo_break(gid)
             return False
         t = (text or "").strip()
@@ -3997,9 +4048,19 @@ class Bot:
                  "idle": "自己冒泡", "sneak": "偷吃"}.get(mode, mode)
         print(f"\n[ask:{label}] {tag}: {(text or '')[:40]}")
 
+        # 静默期：被 @（reply）和投喂（feed）是「有人正找它 / 正喂它」，
+        # 照常回；其余都是它自己想开口（跟着聊、插话、冒泡、偷吃），闭嘴。
+        # 拦截放在这里而不是 handle：所有发言最终都过 answer，一处挡全。
+        if mode not in ("reply", "feed") and self.quiet_left(gid, time.time()) > 0:
+            print(f"  [quiet] 静默中，{label}不开口（被 @ 仍会回）")
+            return False
+
         if mode == "reply" and not text:
             return bool(self.reply(gid, "干嘛呀…", mid or None,
                                    quote=self._quote_on(mode, "干嘛呀…", gid)))
+
+        # 这句是不是「嫌话多/叫安静」——发出成功后才开始静默（见下面两个出口）。
+        go_quiet = self.wants_quiet(text) and mode not in ("feed", "idle", "sneak")
 
         memory = ""
         facts = ""
@@ -4099,6 +4160,11 @@ class Bot:
                     f"一两句、十来个字，别报碗数。")
         else:
             user = f"{tag} 问你：{text}"
+
+        # 被嫌话多/叫安静：这条要好好回一句再收工，不能硬邦邦直接消失。
+        # 只在这条真的会进静默时才加提示，免得平时也莫名其妙地道歉。
+        if go_quiet:
+            user += QUIET_HINT
 
         max_chars = int(self.cfg.get("reply.max_chars", 150))
         # 情绪影响话的长短：只把心情写进提示词，模型多半当背景音；把上限一起
@@ -4259,6 +4325,8 @@ class Bot:
             self.persona.push_ctx(gid, "我", f"（发了个表情包：{_title}）",
                                   time.time(), "bot")
             self.persona.save()
+            if go_quiet:
+                self.start_quiet(gid, time.time())
             return True
 
         rid = self.reply(gid, ans_text, mid or None,
@@ -4281,6 +4349,8 @@ class Bot:
                             time.time(), rid or f"bot-{mid}", "bot"):
             print("  [live] 这条回答也入库了")
         self.persona.save()
+        if go_quiet:
+            self.start_quiet(gid, time.time())
         return True
 
     def _quote_on(self, mode: str, text: str, gid: str) -> bool:
