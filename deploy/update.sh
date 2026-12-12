@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # memtk 更新 / 回滚 —— 在服务器上跑，只管代码，不碰数据库和配置
 #
-#   bash /opt/qqbot/update.sh                          更新到 /tmp 里最新的包（每次都一样）
-#   bash /opt/qqbot/update.sh /tmp/memtk-1.0.1.tar.gz   更新到这个版本
+#   bash /opt/qqbot/update.sh                             更新到 /tmp/memtk 里最新的包（每次都一样）
+#   bash /opt/qqbot/update.sh /tmp/memtk/memtk-1.0.1.tar.gz   更新到这个版本
 #   bash /opt/qqbot/update.sh --list                    看有哪些历史版本
 #   bash /opt/qqbot/update.sh --rollback                退回上一个版本
 #   bash /opt/qqbot/update.sh --rollback 20261125-1430  退回指定版本
 #
-# 不带包参数时，从 $PKG_DIR（默认 /tmp）里挑版本号最高的 memtk-*.tar.gz：
+# 不带包参数时，从 $PKG_DIR（默认 /tmp/memtk）里挑版本号最高的 memtk-*.tar.gz：
 #   sort -V 按版本号排，不会把 1.9 当成比 1.18 新；只认 tar.gz，.sha256 靠同名匹配。
 #   选中的包会先打印出来，想更新到指定旧版本就显式带包名。
 #
@@ -32,7 +32,7 @@ SVC="qqchat"
 CT="qq-chat"
 PORT="${QQBOT_PORT:-8080}"
 KEEP_RELEASES=5
-PKG_DIR="${QQBOT_PKG_DIR:-/tmp}"
+PKG_DIR="${QQBOT_PKG_DIR:-/tmp/memtk}"
 
 ct_label() {
     docker inspect -f "{{index .Config.Labels \"$1\"}}" "$CT" 2>/dev/null || true
@@ -383,7 +383,7 @@ do_update() {
 }
 
 latest_pkg() {
-    # 挑版本号最高的包，不按文件时间：/tmp 里旧包可能后传（补传、scp 覆盖），
+    # 挑版本号最高的包，不按文件时间：目录里旧包可能后传（补传、scp 覆盖），
     # mtime 会骗人，版本号才是「哪个更新」。sort -V 能把 1.9 排在 1.18 前面。
     # 没找到就明确报错，并告诉用户怎么显式指定，别静默拿个空路径去更新。
     local found
@@ -391,7 +391,7 @@ latest_pkg() {
             | sort -V | tail -n1)
     [ -n "$found" ] || die "没找到更新包：$PKG_DIR/memtk-*.tar.gz
   打包会自动传包和 .sha256 到 $PKG_DIR；也可以显式指定：
-    bash $0 /tmp/memtk-x.y.z.tar.gz"
+    bash $0 $PKG_DIR/memtk-x.y.z.tar.gz"
     printf '%s\n' "$found"
 }
 
