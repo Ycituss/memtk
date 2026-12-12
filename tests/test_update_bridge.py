@@ -97,6 +97,34 @@ ok(r2 and "私聊" in r2 and not got, "群里 #更新 被拒，不触发")
 r3 = ad.run("999", "#更新", private=True)
 ok(r3 is None and not got, "非管理号静默")
 
+print("\n6c. 更新历史：watch 完成自动记一条，供 #版本 查")
+h = d / "update_history.json"
+if h.exists():
+    h.unlink()
+bp2 = d / "bridge2.json"
+B.request("2082207556", bp2)                # 先建一条 pending
+B.watch(bp2, runner=lambda: (log_ok, 0))    # 再让 watcher 执行
+hist = B.read_history(5, h)
+ok(len(hist) >= 1, "更新后历史里有记录", str(hist)[:100])
+ok(hist[0].get("to") == "1.18.4" and hist[0].get("from") == "1.18.3",
+   "历史抠出了 old→new 版本", str(hist[0]))
+ok(hist[0].get("ok") is True and hist[0].get("brief"), "历史记了成败和简介")
+ok(B.parse_versions(log_ok) == ("1.18.3", "1.18.4"), "版本解析正确")
+# 写满 20 条只留最近
+for i in range(25):
+    B.append_history({"id": str(i), "at": 1000 + i, "ok": True,
+                      "summary": "[ok] 更新完成：1.0.0 → 1.0.%d" % i}, h)
+ok(len(B.read_history(50, h)) == 20, "历史只留最近 20 条")
+ok(B.read_history(3, d / "none2.json") == [], "不存在的历史文件返回空")
+
+print("\n6d. 版本查询回调（on_version）")
+got_v = []
+ad2 = Admin(cfg, str(cf), on_version=lambda: (got_v.append(1) or "当前版本 9.9.9"))
+rv = ad2.run("2082207556", "#版本", private=True)
+ok(rv and "9.9.9" in rv and got_v, "私聊 #版本 走回调")
+ok(ad2.run("2082207556", "更新记录", private=True) and len(got_v) == 2,
+   "别名 #更新记录 也认")
+
 print("\n7. 日志裁剪的极端情况")
 ok("无日志输出" in B._summary("", True), "空日志有兜底文案")
 long = "\n".join("[ok] " + "x" * 200 for _ in range(30))

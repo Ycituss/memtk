@@ -158,16 +158,17 @@ def main() -> int:
     print(f"大小   {size/1024:.1f} KB / {len(files)} 个文件")
     print(f"sha256 {digest}")
     print()
-    print("服务器上更新（手动执行，指令固定）：")
-    print("  bash /opt/qqbot/update.sh")
-    print(f"  # 自动选 /tmp 里版本号最高的包（本次 {name}）")
+    print("服务器更新：自动触发，无需手动执行")
+    print(f"  # 包已传到 /tmp/memtk，自动选版本号最高的（本次 {name}）")
     print()
 
-    # 配置填好后自动传到服务器 /tmp；包和 .sha256 一起传，服务器那边能直接
-    # sha256sum -c 校验。没填或传失败都不影响本地打包。
+    # 配置填好后自动传到服务器 /tmp/memtk；包和 .sha256 一起传，服务器那边能直接
+    # sha256sum -c 校验。上传成功后自动触发更新（写信箱请求，cron 领走执行），
+    # 不再需要 QQ 私聊 #更新。没填配置、传失败、触发失败都不影响本地打包本身。
+    import subprocess
     up = ROOT / "deploy" / "upload_1panel.py"
+    uploaded = False
     if up.exists():
-        import subprocess
         r = subprocess.run([sys.executable, str(up), str(out),
                             str(DIST / (name + ".sha256"))],
                            capture_output=True, text=True,
@@ -176,6 +177,18 @@ def main() -> int:
             print(r.stdout.rstrip())
         if r.returncode:
             print("  [pack] 上传失败，包已在本地：" + (r.stderr or "").strip()[:200])
+        else:
+            uploaded = "已上传到" in (r.stdout or "")
+    # 上传成功后自动触发（--trigger 只写信箱文件，不直接执行更新，安全可重试）
+    trig = ROOT / "deploy" / "setup_update_bridge.py"
+    if uploaded and trig.exists():
+        t = subprocess.run([sys.executable, str(trig), "--trigger"],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        if t.stdout.strip():
+            print(t.stdout.rstrip())
+        elif t.returncode:
+            print("  [pack] 自动触发失败，可私聊 #更新 补触发：" + (t.stderr or "").strip()[:160])
     print("（首次部署用 bootstrap.sh，见 deploy/DEPLOY.md）")
     return 0
 

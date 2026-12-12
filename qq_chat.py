@@ -902,7 +902,8 @@ class Bot:
                            custom_undo=self.custom_undo,
                            msg_image=self.fetch_msg_image,
                            on_bill=self.bill_summary,
-                           on_update=self.request_update)
+                           on_update=self.request_update,
+                           on_version=self.version_summary)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -1017,13 +1018,48 @@ class Bot:
             return
         qq = r.get("qq") or ""
         if not qq:
-            print("[update] 结果里没有发起号，跳过回报")
+            # 自动触发没有发起号：回落到管理号（配置里的第一个）。
+            # 只发一个，避免自动更新把所有管理号都打扰一遍。
+            admins = self.cfg.admins() or []
+            qq = str(admins[0]) if admins else ""
+        if not qq:
+            print("[update] 结果里没有收件号，配置里也没有管理号，跳过回报")
             return
         try:
             self.send_private(qq, r.get("summary") or "更新已结束")
             print(f"[update] 已把更新结果私聊给 {qq}（{r.get('id')}）")
         except Exception as e:
             print(f"[update] 回报私聊失败：{type(e).__name__}: {e}")
+
+    # ── 版本与更新记录（私聊 #版本）──
+    def version_summary(self) -> str:
+        """当前版本 + 最近几次更新简介。历史来自桥接模块写的 update_history.json。"""
+        lines = [f"大肥鱼 · 当前版本 {read_version()}"]
+        try:
+            hist = UBRIDGE.read_history(5)
+        except Exception as e:
+            hist = []
+            print(f"[version] 读更新历史失败：{type(e).__name__}: {e}")
+        if not hist:
+            lines.append("最近更新：还没有记录（更新一次后就有）")
+        else:
+            lines.append("最近更新（新→旧）：")
+            for h in hist:
+                tag = "成功" if h.get("ok") else "失败"
+                try:
+                    stamp = time.strftime("%m-%d %H:%M", time.localtime(float(h.get("at") or 0)))
+                except Exception:
+                    stamp = "?"
+                ver = str(h.get("to") or "").strip()
+                seg = f"  {stamp}  {tag}"
+                if ver:
+                    seg += f"  → {ver}"
+                brief = str(h.get("brief") or "").strip()
+                if brief:
+                    seg += f"\n      {brief[:70]}"
+                lines.append(seg)
+        lines.append("（#版本 只看记录，不会触发更新）")
+        return "\n".join(lines)
 
     # ── 运行时状态（给 #状态 用）──
     def stats(self) -> dict:

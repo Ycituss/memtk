@@ -43,6 +43,10 @@ from pathlib import Path
 DEFAULT_BRIDGE = "/data/update_bridge.json"
 if not os.path.isdir("/data") and os.path.isdir("/opt/qqbot/data"):
     DEFAULT_BRIDGE = "/opt/qqbot/data/update_bridge.json"
+# 更新历史：每次更新完成追加一条，给私聊 #版本 看「最近几次更新」。
+# 跟信箱同目录（容器 /data、宿主机 /opt/qqbot/data，是同一份 bind mount）。
+HISTORY_NAME = "update_history.json"
+HISTORY_KEEP = 10
 # 更新脚本在宿主机上的位置（不在容器里，watcher 在宿主机跑）
 UPDATE_SH = "/opt/qqbot/update.sh"
 # 请求超过这个秒数还没被 watcher 领走，就当计划任务没跑，允许重新发起
@@ -144,6 +148,44 @@ def _summary(text, ok):
     return head + "\n" + "\n".join(keep[:12])
 
 
+def parse_versions(summary):
+    """从简化日志里抠出 old → new 两个版本号，抠不到返回空串。"""
+    m = re.search(r"(\d+\.\d+\.\d+)\s*→\s*(\d+\.\d+\.\d+)", summary or "")
+    return (m.group(1), m.group(2)) if m else ("", "")
+
+
+def history_path():
+    """历史记录跟信箱同目录，叫 update_history.json。"""
+    p = bridge_path()
+    return p.parent / "update_history.json"
+
+
+def append_history(result, path=None):
+    """每次更新结束追加一条，给 #版本 查最近几次用。只留最近 20 条。"""
+    hp = Path(path or history_path())
+    s = read(hp)
+    items = s.get("items") if isinstance(s.get("items"), list) else []
+    old_v, new_v = parse_versions(result.get("summary", ""))
+    items.append({
+        "id": str(result.get("id") or ""),
+        "at": float(result.get("finished_at") or time.time()),
+        "ok": bool(result.get("ok")),
+        "from": old_v,
+        "to": new_v,
+        "qq": str(result.get("qq") or ""),
+        "brief": str(result.get("summary") or "").splitlines()[0] if result.get("summary") else "",
+    })
+    _write(hp, {"version": 1, "items": items[-20:]})
+
+
+def read_history(limit=5, path=None):
+    """最近的更新记录，新的在前。文件不存在返回空列表。"""
+    hp = Path(path or history_path())
+    s = read(hp)
+    items = s.get("items") if isinstance(s.get("items"), list) else []
+    return sorted(items, key=lambda x: float(x.get("at") or 0), reverse=True)[:limit]
+
+
 def watch(path=None, runner=None):
     """宿主机计划任务每分钟调一次：领走 pending，执行 update.sh，写回结果。"""
     p = Path(path or bridge_path())
@@ -179,6 +221,11 @@ def watch(path=None, runner=None):
     s["summary"] = _summary(out, ok)
     s["reported"] = False
     _write(p, s)
+    # 追加历史（自动更新没有发起号，也照样记一条，供 #版本 查）
+    try:
+        append_history(s, p.parent / HISTORY_NAME)
+    except Exception as e:
+        print("[bridge] 写更新历史失败（不影响更新）：%s: %s" % (type(e).__name__, e))
     return {"ok": True, "action": "ran", "message": s["summary"]}
 
 

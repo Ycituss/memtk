@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把打好的更新包通过 1Panel API 传到服务器 /tmp（只上传，不执行更新）。
+"""把打好的更新包通过 1Panel API 传到服务器 /tmp/memtk（只上传，不执行更新）。
 
 接口依据官方文档 + 后端源码核实：
   · 鉴权 header：1Panel-Token / 1Panel-Timestamp
@@ -98,7 +98,7 @@ def upload(package: Path | str, conf: dict, opener=None) -> dict:
     base = str(conf.get("base_url") or "").rstrip("/")
     prefix = str(conf.get("api_prefix") or "/api/v2").rstrip("/")
     url = base + prefix + "/files/upload"
-    dest = str(conf.get("target_dir") or "/tmp")
+    dest = str(conf.get("target_dir") or "/tmp/memtk")
     # 1Panel 后端要求 path 里带 "/"，否则直接 BadRequest
     if "/" not in dest:
         dest = "/" + dest
@@ -134,6 +134,38 @@ def upload(package: Path | str, conf: dict, opener=None) -> dict:
         return {"ok": False, "message": f"HTTP {e.code}（检查 API 接口是否启用、IP 白名单、api_prefix）"}
     except Exception as e:
         return {"ok": False, "message": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+def ensure_dir(conf: dict, opener=None) -> dict:
+    """确保目标目录存在。1Panel 上传接口不会自动建多级目录，/tmp/memtk
+    首次部署时不存在会直接失败，所以传包前先建一次（已存在会返回非 200，
+    当作成功忽略）。"""
+    dest = str(conf.get("target_dir") or "/tmp/memtk")
+    if "/" not in dest:
+        dest = "/" + dest
+    ts = str(int(time.time()))
+    headers = {
+        "1Panel-Token": sign(str(conf.get("api_key") or ""), ts, conf.get("auth", "hmac")),
+        "1Panel-Timestamp": ts,
+        "Content-Type": "application/json",
+    }
+    url = str(conf.get("base_url") or "").rstrip("/") + \
+        str(conf.get("api_prefix") or "/api/v2").rstrip("/") + "/files"
+    body = json.dumps({"path": dest, "isDir": True, "mode": 0o755}).encode()
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    ctx = None
+    if not conf.get("verify_ssl", True):
+        ctx = ssl._create_unverified_context()
+    try:
+        with (opener or urllib.request.urlopen)(req,
+                timeout=float(conf.get("timeout", 30))) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+        return {"ok": True, "message": "目录就绪：" + dest, "code": d.get("code")}
+    except Exception as e:
+        # 建目录失败不直接判定致命——目录可能已存在（面板返回业务错），
+        # 让后续上传自己报错更准确
+        return {"ok": True, "message": "建目录跳过（%s）" % type(e).__name__,
+                "code": None}
 
 
 def latest_package() -> Path | None:
@@ -191,6 +223,7 @@ def main() -> int:
     if not ready(c):
         print(f"  [1panel] 配置没填完整，跳过上传。改 {CONF}")
         return 0
+    ensure_dir(c)
     results = upload_many(pkgs, c)
     for r in results:
         print(("  [1panel] " if r["ok"] else "  [1panel] 上传失败：") + r["message"])

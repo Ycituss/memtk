@@ -113,12 +113,70 @@ ok(r4["ok"] and "/opt/qqbot/update.sh" in r4["message"], "目标目录与改名�
 ok(b'name="path"\r\n\r\n/opt/qqbot' in seen2["body"], "远端目录进了 path 字段")
 ok(b'filename="update.sh"' in seen2["body"], "远端文件名是 update.sh")
 
+print("\n3d. 默认包目录是 /tmp/memtk（不再直接堆在 /tmp）")
+src1 = (ROOT / "deploy" / "upload_1panel.py").read_text(encoding="utf-8")
+sh1 = (ROOT / "deploy" / "update.sh").read_text(encoding="utf-8")
+conf1 = json.loads((ROOT / "deploy" / "1panel.json").read_text(encoding="utf-8"))
+ok('conf.get("target_dir") or "/tmp/memtk"' in src1, "上传脚本默认目录 /tmp/memtk")
+ok('QQBOT_PKG_DIR:-/tmp/memtk' in sh1, "update.sh 选包目录 /tmp/memtk")
+ok(conf1.get("target_dir") == "/tmp/memtk", "1panel.json 目标目录已改")
+
+# 首次部署 /tmp/memtk 不存在，上传脚本要先建目录
+def mkdir_opener(req, timeout):
+    body = (req.data or b"").decode("utf-8", "replace")
+    return Resp(json.dumps({"code": 200, "message": "success"}))
+mr = U.ensure_dir(conf, mkdir_opener)
+ok(mr["ok"] and "目录就绪" in mr["message"], "建目标目录不阻断上传", str(mr))
+src3 = (ROOT / "deploy" / "upload_1panel.py").read_text(encoding="utf-8")
+ok('ensure_dir(c)' in src3, "上传前调用建目录")
+
 print("\n4. 配置没填就跳过，不影响打包")
 ok(not U.ready(None), "没配置文件跳过")
 ok(not U.ready({"enabled": True, "base_url": "https://1panel.example.com:9000",
                 "api_key": "在这里填面板生成的 API-Key"}), "占位地址/密钥跳过")
 ok(U.ready({"enabled": True, "base_url": "https://panel.real.test:9000",
             "api_key": "a-real-long-key"}), "填好的配置才上传")
+
+print("\n4b. 打包后自动触发：写 pending 请求（自动更新，无需私聊）")
+spec2 = importlib.util.spec_from_file_location("memtk_setup", ROOT / "deploy" / "setup_update_bridge.py")
+S = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(S)
+
+calls = []
+def trigger_opener(req, timeout):
+    calls.append(req.data)
+    body = (req.data or b"").decode("utf-8", "replace")
+    if "/files/content" in req.full_url:
+        return Resp(json.dumps({"code": 200, "data": {"content": "{}"}}))
+    return Resp(json.dumps({"code": 200, "message": "success"}))
+
+tconf = dict(conf)
+tr = S.trigger_update(tconf, trigger_opener)
+ok(tr["ok"] and tr["action"] == "triggered", "空信箱→自动触发成功", str(tr))
+saved = []
+for c in calls:
+    try:
+        d0 = json.loads(c.decode("utf-8", "replace"))
+    except Exception:
+        continue
+    content = d0.get("content")
+    if isinstance(content, str) and '"state"' in content:
+        saved.append(content)
+ok(len(saved) == 1 and '"state": "pending"' in saved[0], "写进去的是 pending 请求", str(saved)[:120])
+ok(saved and '"qq": ""' in saved[0], "自动触发不带发起号（回报回落管理号）")
+
+# 已有未完成请求时跳过，避免重复更新
+def busy_opener(req, timeout):
+    if "/files/content" in req.full_url:
+        return Resp(json.dumps({"code": 200, "data": {"content": '{"state":"running"}'}}))
+    return Resp(json.dumps({"code": 200}))
+tr2 = S.trigger_update(tconf, busy_opener)
+ok(tr2["ok"] and tr2["action"] == "skip", "已有 running 就跳过，不重复触发", str(tr2))
+
+# pack.py 上传成功后要调 --trigger
+src2 = (ROOT / "deploy" / "pack.py").read_text(encoding="utf-8")
+ok('"--trigger"' in src2 and "uploaded and trig.exists()" in src2,
+   "pack.py 上传成功后自动调触发脚本")
 
 print("\n5. 配置文件不进发布包")
 spec = importlib.util.spec_from_file_location("memtk_pack", ROOT / "deploy" / "pack.py")
