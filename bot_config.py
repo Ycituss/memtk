@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 29
+CONFIG_VERSION = 30
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -234,6 +234,9 @@ DEFAULTS = {
     "webhook": {
         "enabled": False,
         "tokens": {},
+        # 公网地址前缀，例如 https://hook.example.com。#webhook 生成 时拼出
+        # 完整可复制的 URL；留空则只给相对路径 /webhook/<token>（本机/内网用法）。
+        "base_url": "",
     },
     # 连发合并：群友常把一件事拆成几条短句发。收到触发后先等一会儿，
     # 期间他再发就并进同一轮，不再对半句话作答。
@@ -873,6 +876,14 @@ class Config:
                         continue
                     clean_t[gk] = sv
                 wh["tokens"] = clean_t
+            # 公网地址前缀：留空表示只给相对路径；填了必须以 http(s):// 开头。
+            # 去掉结尾斜杠，拼 /webhook/<token> 时不会出现双斜杠。
+            bu = wh.get("base_url")
+            bu = "" if bu is None else str(bu).strip().rstrip("/")
+            if bu and not re.match(r"^https?://", bu):
+                errs.append(f"webhook.base_url 要以 http:// 或 https:// 开头，现在是 {bu!r}")
+                bu = ""
+            wh["base_url"] = bu
             d["webhook"] = wh
 
         # 记忆库归属群：空 = 不声明（单群时回填自己猜，多群时必须写）。

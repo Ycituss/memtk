@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""1.20.0 webhook：外部 POST 往指定群发文字/图片，每群一个 token。
+"""1.21.0 webhook：外部 POST 往指定群发文字/图片，每群一个 token。
 
 跑法：python tests/test_webhook.py
 
 不连网、不连 NapCat：Config 用临时文件，Bot 的底层发送全换假实现，
 Handler 用假对象直接调 _webhook（不真起 HTTP 服务）。覆盖：
-  · 配置：tokens 校验（非法群号/空 token 剔除）、token 反查群号
-  · 命令：私聊生成/列表脱敏/删除/开关、群里不许生成
+  · 配置：tokens 校验（非法群号/空 token 剔除）、token 反查群号、base_url 校验
+  · 命令：私聊生成/列表脱敏/删除/开关、群里不许生成、完整 URL、地址设置
   · 端点：token 鉴权、JSON 解析、文字/图片参数校验、入队
   · 投递：文字、图片 URL/base64/data URL、下载失败跳过、开关关闭丢弃
 """
@@ -61,19 +61,50 @@ try:
 except B.ConfigError as e:
     ok(set(c2.get("webhook.tokens")) == {"12345678"}, "非法项剔除并报错", str(e))
 
+print("\n1b. 配置：base_url 校验")
+c3 = B.Config.load(os.path.join(tempfile.mkdtemp(), "c.json"))
+c3.put("webhook.base_url", "https://hook.example.com/")
+c3.validate()
+ok(c3.get("webhook.base_url") == "https://hook.example.com", "base_url 去尾斜杠",
+   str(c3.get("webhook.base_url")))
+c4 = B.Config.load(os.path.join(tempfile.mkdtemp(), "c.json"))
+c4.put("webhook.base_url", "hook.example.com")
+try:
+    c4.validate()
+except B.ConfigError:
+    pass
+ok(not c4.get("webhook.base_url"), "非法 base_url 被清空", str(c4.get("webhook.base_url")))
+
 print("\n2. 管理命令")
 ad = A.Admin(cfg, os.path.join(d, "c.json"))
 r = ad.run(ADMIN, "#webhook 列表", private=True)
 ok("751244359" in r and TOKEN not in r, "列表有群号、不泄明文 token", r)
 r = ad.run(ADMIN, "#webhook 生成 751244359", private=False, gid=GID)
 ok("只接受私聊" in r, "群里生成被拒", r)
+# 未设 base_url：生成只给相对路径
+cfg.put("webhook.base_url", "")
 r = ad.run(ADMIN, "#webhook 生成 751244359", private=True)
+ok(f"URL：/webhook/" in r, "未设地址时给相对路径", r)
 new_tok = ""
 for line in r.splitlines():
     if "token：" in line:
         new_tok = line.split("token：", 1)[1].strip()
 ok(len(new_tok) > 10 and new_tok != TOKEN, "私聊生成新 token", r)
 ok(cfg.webhook_gid(new_tok) == GID, "新 token 生效，旧的已换")
+# 设了 base_url：生成给完整 URL
+r = ad.run(ADMIN, "#设置 webhook地址 https://hook.example.com", private=True)
+ok("→ https://hook.example.com" in r, "设置公网地址命令可用", r)
+r = ad.run(ADMIN, "#webhook 生成 751244359", private=True)
+ok(f"URL：https://hook.example.com/webhook/" in r, "生成给完整 URL", r)
+full_tok = ""
+for line in r.splitlines():
+    if line.startswith("URL："):
+        full_tok = line.split("/webhook/", 1)[1].strip()
+ok(full_tok == cfg.webhook_tokens()[GID], "完整 URL 里的 token 与配置一致", r)
+r = ad.run(ADMIN, "#设置 webhook地址 hook.example.com", private=True)
+ok("要以 http" in r and cfg.get("webhook.base_url") == "https://hook.example.com",
+   "非法地址设置被拒、原值保留", r + " | " + str(cfg.get("webhook.base_url")))
+cfg.put("webhook.base_url", "https://hook.example.com")
 ok(ad.run(ADMIN, "#webhook 删除 751244359", private=True) and
    not cfg.webhook_tokens(), "删除 token")
 cfg.put("webhook.tokens", {GID: TOKEN})

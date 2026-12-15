@@ -2,6 +2,12 @@
   "_note": "私聊 #版本 读取本文件展示最近版本的新功能简介。每次发版同步更新：与 docs/memtk-功能树图.html 的迭代记录同源，版本/日期/改动对齐 VERSION 与 git log。",
   "versions": [
     {
+      "v": "1.21.0",
+      "date": "12-15",
+      "title": "webhook 生成给完整 URL",
+      "brief": "新增 #设置 webhook地址 https://域名；设过之后 #webhook 生成 直接给可复制的完整 URL（域名/webhook/token），列表也按这个地址显示用法；没设地址时仍给相对路径，本机和 docker 内网用法不受影响"
+    },
+    {
       "v": "1.20.0",
       "date": "12-15",
       "title": "群消息 webhook：外部脚本发文字和图片到群",

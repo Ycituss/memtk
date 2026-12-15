@@ -371,17 +371,74 @@ curl -X POST http://服务器:8080/webhook/<token> \
 token 无效回 401，没开开关回 503，参数错回 400。一次最多 5 张图、文字 2000 字。
 
 **端口怎么打通（重要）**：默认 compose 里 qqchat 的 8080 **只监听 docker 内网、没映射到宿主机**，
-这是刻意的（不暴露公网）。三种用法按场景选：
+这是刻意的（不暴露公网）。两种场景：
 
 - **服务器本机脚本**（最常见，如定时任务）：给 qqchat 服务加一条仅本机可见的映射
   `127.0.0.1:8080:8080`，然后 `docker compose -f /opt/qqbot/docker-compose.yml up -d`
   重建生效，脚本里访问 `http://127.0.0.1:8080/webhook/<token>`。
-- **外网调用**：不要直接把 8080 开到 `0.0.0.0`。用 Nginx/Caddy 反代并加 HTTPS，或 SSH 隧道
-  `ssh -L 8080:127.0.0.1:8080 用户@服务器`，再走本机端口。
 - **只在 docker 网络内**：另一个容器里直接访问 `http://qqchat:8080/webhook/<token>`，无需任何映射。
 
+#### 外网调用：用 Cloudflare Tunnel（实测可行，推荐）
+
+**不要用 1Panel/OpenResty 反代 8080**。实测在部分阿里云海外节点上，回源 TLS 的
+ClientHello 带 SNI（如 `hook.ycitus.top`）会被链路上游直接 RST，Cloudflare 报 525；
+换端口（8443）也一样——是按 SNI 拦的，不是按端口。ssh 隧道只适合临时调试。
+
+Cloudflare Tunnel 让服务器**主动出站**连 CF，不需要任何入站端口，彻底绕开这条链路。
+如果服务器上已经有给别的服务（如 bitwarden）用的 tunnel，**直接复用**，一条 tunnel
+可以挂多个 Public Hostname，互不干扰。
+
+1. **把 cloudflared 接进 qqbot 网络**，让它能解析到 `qqchat`：
+
+   ```bash
+   docker network connect qqbot_qqbot cloudflared
+   docker inspect cloudflared --format '{{json .NetworkSettings.Networks}}'  # 确认两个网络都在
+   ```
+
+   > cloudflared 是 distroless 精简镜像，没有 `sh`/`getent`，exec 不进去是正常的，不影响。
+   > 如果报 `container sharing network namespace`，说明它用 host 网络，跳过这步，后面 URL 填 `127.0.0.1:8080`。
+
+2. **加 Public Hostname**：Zero Trust → Networks → Tunnels → 那条 tunnel →
+   Public Hostname → Add：
+
+   | 项 | 值 |
+   |---|---|
+   | Subdomain | `hook`（随意） |
+   | Domain | 你的域名 |
+   | Service Type | **HTTP** |
+   | URL | **`qqchat:8080`**（host 网络则 `127.0.0.1:8080`） |
+
+   保存后 cloudflared 自动拉配置，不用重启。若 CF 没自动建 DNS，手动加一条
+   CNAME 指向 `<tunnel-id>.cfargotunnel.com`（橙云）。
+
+3. **必配：WAF 规则只放行 `/webhook/`**（否则等于把 NapCat 上报口暴露到公网）。
+   **8080 根路径是 NapCat 上报入口且无鉴权**，Tunnel 直接指向 8080 后，任何人
+   POST 一个假 OneBot 事件就能让机器人当真人说话、污染记忆库。域名 → 安全 →
+   WAF → 自定义规则 → 创建：
+
+   | 项 | 值 |
+   |---|---|
+   | 条件1 | 主机名 **等于** `hook.ycitus.top`（你的域名） |
+   | AND 条件2 | URI 路径 **不以...开头** `/webhook/` |
+   | 操作 | **阻止（Block）** |
+
+4. **验收**：根路径应 403，webhook 应 200：
+
+   ```bash
+   curl -sS -i https://hook.ycitus.top/                    # 403
+   curl -X POST https://hook.ycitus.top/webhook/<token> \
+     -H 'Content-Type: application/json' -d '{"text":"测试"}'   # {"ok":true,"queued":true,...}
+   ```
+
+   本机若报 `Could not resolve host` 是本地 DNS 缓存，`ipconfig /flushdns` 即可。
+
+> 这套方案下 443/8443 都对公网关掉也没关系；但如果域名下**还有别的 A 记录站点**
+> 走标准 CF 回源（橙云 A 记录指向源站），80/443 不能关，否则那些站点会挂。
+> 只把为 webhook 临时开的 8443 及 nginx 里追加的 8443 server 块清掉即可。
+
 token 是明文存在 `/opt/qqbot/data/bot_config.json` 的 `webhook.tokens` 里（文件权限 600），
-泄露了就 `#webhook 生成 群号` 重新生成一把，旧的立即失效。
+泄露了就 `#webhook 生成 群号` 重新生成一把，旧的立即失效。token 在 URL 里，CF 访问日志
+会记完整路径，测完（尤其 token 在聊天/日志里明文出现过）记得重置。
 
 ### 四条要记住的规则
 

@@ -244,6 +244,9 @@ SET_KEYS = {
     # 群消息 webhook 总开关（tokens 是 dict，用 #webhook 命令管，不在 #设置 里）
     "webhook": "webhook.enabled", "推送": "webhook.enabled",
     "钩开关": "webhook.enabled",
+    # 公网地址前缀：#webhook 生成 时拼出完整 URL
+    "webhook地址": "webhook.base_url", "钩子地址": "webhook.base_url",
+    "推送地址": "webhook.base_url", "webhookurl": "webhook.base_url",
 }
 
 # 字符串项：字段 → (中文名, 是否敏感)
@@ -255,6 +258,7 @@ STR_KEYS = {
     "record.group": ("记忆库归属群", False),
     "reply.quote": ("引用回复", False),
     "persona.style": ("性格档", False),
+    "webhook.base_url": ("webhook 公网地址", False),
 }
 
 # 「清空」的几种说法：清掉后回落到环境变量 / 内置默认
@@ -268,6 +272,7 @@ TUNABLE_DESC = {
     "billing.enabled": "是否记录每次模型调用的 token 用量",
     "billing.balance_check": "查账单时是否拉官方余额做实扣对账",
     "webhook.enabled": "是否接受外部 POST 往群里发消息（token 用 #webhook 生成）",
+    "webhook.base_url": "生成 token 时拼出的公网前缀，留空只给相对路径",
     "record.enabled": "是否把群聊写进记忆库",
     "record.all": "记全部消息还是只记 @ 我的",
     "chatter.enabled": "没人叫时要不要主动接话",
@@ -349,6 +354,7 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 #管理        列出管理号；#管理 123456 只留一个 / #管理 加 / #管理 删
 #记录 开 / 关   是否写进记忆库；#记录 全部 / 仅at 记哪些消息
 #webhook     群消息推送：列表/生成 群号/删除 群号/开/关（外部 POST 发图或文字到群）
+             #设置 webhook地址 https://域名  设置公网地址，生成时给完整 URL
 #人物        说话最多的人（私聊默认主群，可带群号）；#人物 张三 看详情
 #人物 称呼    登记过的叫法；#人物 称呼 加 老张 123456 / 删 老张
 #曾用名 张三   这人换过哪些昵称（也认 QQ 号）
@@ -1030,6 +1036,8 @@ class Admin:
                 return "#设置 key sk-xxx（只许私聊）"
             if path == "llm.base_url":
                 return "#设置 url https://..."
+            if path == "webhook.base_url":
+                return "#设置 webhook地址 https://你的域名"
             if path == "reply.quote":
                 return "#设置 引用 自动 / 总是 / 从不"
             if path == "persona.style":
@@ -1689,6 +1697,16 @@ class Admin:
         return self._set([path, val], private=True)
 
     # ── 群消息 webhook ────────────────────────────────────
+    def _webhook_url(self, token: str) -> str:
+        """拼出可直接复制的调用 URL。
+
+        配了 webhook.base_url（如 https://hook.example.com）就给完整地址；
+        没配就给相对路径 /webhook/<token>——本机脚本、docker 内网、ssh 隧道
+        这些用法不需要域名，硬塞一个反而误导。
+        """
+        base = str(self.cfg.get("webhook.base_url") or "").strip().rstrip("/")
+        return f"{base}/webhook/{token}" if base else f"/webhook/{token}"
+
     def _webhook(self, args: list[str], gid: str = "", private: bool = False) -> str:
         """#webhook —— 管理每群的发消息 token（明文只在私聊里给）。
 
@@ -1721,10 +1739,11 @@ class Admin:
                 t[target] = tok
                 self.cfg.put("webhook.tokens", t)
                 return (f"群 {target} 的 webhook token：{tok}\n"
-                        f"调用：POST /webhook/{tok}\n"
-                        f"body：{{\"text\":\"一句话\"}} 或 "
+                        f"URL：{self._webhook_url(tok)}\n"
+                        f"调用：POST 上面这个 URL，body：{{\"text\":\"一句话\"}} 或 "
                         f"{{\"image\":\"https://…\"}} / {{\"images\":[\"base64:...\"]}}\n"
-                        f"（token 只在这条里给，#webhook 列表不显示明文）")
+                        f"（token 只在这条里给，#webhook 列表不显示明文；"
+                        f"改地址发 #设置 webhook地址 https://你的域名）")
 
             return self._apply(fn)
 
@@ -1756,9 +1775,12 @@ class Admin:
             for g, t in sorted(items.items()):
                 lines.append(f"  群 {g}：{mask_key(t)}")
             lines.append("（明文只在我生成时给一次；忘了就 #webhook 重置 群号 换一把）")
-        lines.append("用法：POST /webhook/<token>，JSON body：")
+        lines.append(f"用法：POST {self._webhook_url('<token>')}，JSON body：")
         lines.append('  {"text":"文字", "image":"图片URL或base64:..."}')
         lines.append('  {"images":["url1","data:image/png;base64,..."]}  一次最多 5 张')
+        base = str(self.cfg.get("webhook.base_url") or "").strip()
+        lines.append(f"公网地址：{base or '未设置（只给相对路径）'}"
+                     "（#设置 webhook地址 https://你的域名）")
         return "\n".join(lines)
 
     def _wh_switch(self, on: bool) -> str:
@@ -2281,8 +2303,11 @@ class Admin:
             if val not in ("cute", "tsundere"):
                 return ("性格只有两档：乖巧（cute）/ 傲娇（tsundere）。\n"
                         "乖巧 = 软软的、被夸就认、被说先反省；傲娇 = 嘴硬、别扭。")
-        elif path == "llm.base_url" and not re.match(r"^https?://", val):
-            return f"接口地址要以 http:// 或 https:// 开头，你给的是「{val}」"
+        elif path in ("llm.base_url", "webhook.base_url") and val and not re.match(r"^https?://", val):
+            what = "接口地址" if path == "llm.base_url" else "webhook 公网地址"
+            return f"{what}要以 http:// 或 https:// 开头，你给的是「{val}」"
+        elif path == "webhook.base_url" and val:
+            val = val.rstrip("/")
         elif path == "llm.model" and any(c.isspace() for c in val):
             return f"模型名里不能有空格，你给的是「{val}」"
         elif path == "llm.api_key" and any(c.isspace() for c in val):
