@@ -494,6 +494,8 @@ IMG_PH_ANY = re.compile(r"[（(]\s*发\s*了\s*[一1]?\s*张图\s*[)）]")
 IMG_ALIVE_TIMEOUT = 6          # 探活超时秒数；QQ 图床偶尔慢，不能卡住工作线程
 IMG_MAX_PER_MSG = 4            # 一条消息最多读几张，防刷图
 IMG_CACHE_TTL = 300            # 探活结果缓存秒数；同一 URL 短时间内不重复 HEAD
+WEBHOOK_MAX_CHARS = 2000       # webhook 单条文字上限，防一次刷屏
+WEBHOOK_MAX_IMAGES = 5         # webhook 单条图片上限（NapCat 一条消息塞太多图容易失败）
 
 
 def image_url_alive(url: str) -> bool:
@@ -2114,6 +2116,52 @@ class Bot:
             return False
         return True
 
+    def deliver_webhook(self, ev: dict) -> bool:
+        """把 webhook 请求里的文字和图片发到指定群。
+
+        工作线程里跑（跟着 bot.q 走），所以可以放心下载图片、调 NapCat。
+        发成功返回 True。图片下载失败的单独跳过并打日志，不连累文字——
+        调用方给的图 URL 挂了是常事，文字照样要送到。
+        """
+        gid = str(ev.get("group_id") or "")
+        text = str(ev.get("text") or "").strip()
+        imgs = ev.get("images") or []
+        if not gid:
+            return False
+        if not self.cfg.get("webhook.enabled", False):
+            print("  [webhook] 开关已关，丢弃这条投递")
+            return False
+
+        segs: list = []
+        if text:
+            segs.append({"type": "text", "data": {"text": text}})
+        ok_img = 0
+        for raw in imgs:
+            src = str(raw or "").strip()
+            if not src:
+                continue
+            # data:image/png;base64,xxx 是浏览器/脚本常见写法，统一转成
+            # _download_image 认的 base64:// 前缀
+            if src.startswith("data:") and ";base64," in src:
+                src = "base64://" + src.split(";base64,", 1)[1]
+            data = self._download_image(src)
+            if not data:
+                print(f"  [webhook] 图片取不到，跳过：{src[:60]}")
+                continue
+            b64 = base64.b64encode(data).decode()
+            segs.append({"type": "image", "data": {"file": f"base64://{b64}"}})
+            ok_img += 1
+        if not segs:
+            print("  [webhook] 文字空、图片全失败，没什么可发")
+            return False
+        if self.a.dry_run:
+            print(f"  [dry-run] webhook → 群{gid}：文字{len(text)}字 + {ok_img}张图")
+            return True
+        ok = self.send_segments(gid, segs)
+        print(f"  [webhook] 发到群{gid}：{'成功' if ok else '失败'}｜"
+              f"文字{len(text)}字 + {ok_img}张图")
+        return ok
+
     def reply_veg(self, where: str, private: bool = False) -> bool:
         """「今日菜价」的完整回复：一张卡片 + 一段可复制的文字（带星空码）。
 
@@ -3233,6 +3281,11 @@ class Bot:
             self.profile.maybe_reflect(gid, M.chat, self.llm_args)
 
     def handle(self, ev: dict):
+        # webhook 投递：外部脚本 POST 进来的文字/图片，只发到群，不进记忆库、
+        # 不认命令、不触发模型、不扣白饭——它是「别人让我转达」，不是群聊。
+        if ev.get("post_type") == "webhook_deliver":
+            self.deliver_webhook(ev)
+            return
         if ev.get("post_type") != "message":
             return
 
@@ -4472,7 +4525,69 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n) if n else b""
 
+    def _json_reply(self, code: int, obj: dict) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _webhook(self, token: str) -> None:
+        """外部脚本往指定群发文字/图片。
+
+        POST /webhook/<token>，body 是 JSON：
+          {"text": "一句话", "image": "https://… 或 base64:... 或 data:image/..."}
+          {"text": "…", "images": ["url1", "base64:..."]}   # 多张图
+        text 与 image/images 至少有一个。图片交给工作线程下载/解码（HTTP 线程
+        只做解析和入队，绝不碰 sqlite、不调 NapCat），发送结果不回给调用方——
+        投递进队即回 200，真正的发送日志在 [webhook] 行里。
+        """
+        bot = Handler.bot
+        if not bot or not bot.cfg.get("webhook.enabled", False):
+            return self._json_reply(503, {"ok": False, "error": "webhook 未开启"})
+        gid = bot.cfg.webhook_gid(token)
+        if not gid:
+            return self._json_reply(401, {"ok": False, "error": "token 无效"})
+        raw = self._read_body()
+        try:
+            data = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+        except Exception as e:
+            return self._json_reply(400, {"ok": False, "error": f"JSON 解析失败：{e}"})
+        if not isinstance(data, dict):
+            return self._json_reply(400, {"ok": False, "error": "body 必须是 JSON 对象"})
+
+        text = str(data.get("text") or "").strip()
+        imgs = data.get("images")
+        if imgs is None:
+            imgs = [data["image"]] if data.get("image") else []
+        if not isinstance(imgs, list):
+            return self._json_reply(400, {"ok": False, "error": "images 必须是数组"})
+        imgs = [str(x).strip() for x in imgs if str(x or "").strip()]
+        if not text and not imgs:
+            return self._json_reply(400, {"ok": False, "error": "text 和 image/images 至少给一个"})
+        if len(text) > WEBHOOK_MAX_CHARS:
+            return self._json_reply(400, {"ok": False,
+                                          "error": f"text 最长 {WEBHOOK_MAX_CHARS} 字"})
+        if len(imgs) > WEBHOOK_MAX_IMAGES:
+            return self._json_reply(400, {"ok": False,
+                                          "error": f"一次最多 {WEBHOOK_MAX_IMAGES} 张图"})
+
+        bot.submit({"post_type": "webhook_deliver", "group_id": gid,
+                    "text": text, "images": imgs, "time": time.time()})
+        print(f"  [webhook] 已入队 → 群{gid}｜文字{len(text)}字 + {len(imgs)}张图")
+        return self._json_reply(200, {"ok": True, "queued": True, "group": gid})
+
     def do_POST(self):
+        # webhook 走独立端点：POST /webhook/<token>，返回 JSON 结果（成功/失败
+        # 都要让调用方看见），不能走下面 NapCat 那条「先回 204 再说」的路。
+        path = (self.path or "").split("?", 1)[0].rstrip("/")
+        if path.startswith("/webhook/"):
+            return self._webhook(path[len("/webhook/"):])
+
         raw = self._read_body()
         # 必须先回包：NapCat 等超时会重推同一条事件
         self.send_response(204)

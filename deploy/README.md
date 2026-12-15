@@ -339,6 +339,49 @@ print(c.execute('select count(*) from memories').fetchone()[0])
 | `#设置 模型 deepseek-flash` | 换模型名 |
 | `#设置 key 清空` | 清掉文件里的值，回落到环境变量；`url` / `模型` 同理 |
 | `#重载` | 立刻重读配置文件。平时不用发——改文件会自动生效，这个用于「想马上看到结果」 |
+| `#webhook` | 群消息推送：列各群 token / `生成 群号` / `删除 群号` / `开` / `关`。**生成只能私聊**（明文 token 不进群聊） |
+
+### 用 webhook 往群里发消息（1.20 起）
+
+脚本/定时任务可以 POST 到机器人，让它把**文字或图片**发到指定群。每个群一把
+独立 token，互相不知道对方的地址，也不用把群号暴露给调用方。
+
+1. 私聊机器人：`#webhook 生成 751244359`，它会回一把 token（只显示这一次，忘了就重生成）。
+2. 打开总开关：`#webhook 开`（默认关）。
+3. 调用（qqchat 的 HTTP 端口是 8080，跟收 NapCat 上报同一个端口）：
+
+```bash
+# 文字
+curl -X POST http://服务器:8080/webhook/<token> \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"服务器磁盘快满了"}'
+
+# 图片（公网 URL / base64:// / data:image/png;base64,... 三种都行）
+curl -X POST http://服务器:8080/webhook/<token> \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"今天的图", "image":"https://example.com/a.png"}'
+
+# 多张图 + 文字
+curl -X POST http://服务器:8080/webhook/<token> \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"看图", "images":["https://x/a.png","base64://iVBOR..."]}'
+```
+
+成功回 `{"ok":true,"queued":true,"group":"751244359"}`（表示已进发送队列，不是已发到群）；
+token 无效回 401，没开开关回 503，参数错回 400。一次最多 5 张图、文字 2000 字。
+
+**端口怎么打通（重要）**：默认 compose 里 qqchat 的 8080 **只监听 docker 内网、没映射到宿主机**，
+这是刻意的（不暴露公网）。三种用法按场景选：
+
+- **服务器本机脚本**（最常见，如定时任务）：给 qqchat 服务加一条仅本机可见的映射
+  `127.0.0.1:8080:8080`，然后 `docker compose -f /opt/qqbot/docker-compose.yml up -d`
+  重建生效，脚本里访问 `http://127.0.0.1:8080/webhook/<token>`。
+- **外网调用**：不要直接把 8080 开到 `0.0.0.0`。用 Nginx/Caddy 反代并加 HTTPS，或 SSH 隧道
+  `ssh -L 8080:127.0.0.1:8080 用户@服务器`，再走本机端口。
+- **只在 docker 网络内**：另一个容器里直接访问 `http://qqchat:8080/webhook/<token>`，无需任何映射。
+
+token 是明文存在 `/opt/qqbot/data/bot_config.json` 的 `webhook.tokens` 里（文件权限 600），
+泄露了就 `#webhook 生成 群号` 重新生成一把，旧的立即失效。
 
 ### 四条要记住的规则
 

@@ -19,6 +19,7 @@
 import copy
 import os
 import re
+import secrets
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -74,6 +75,8 @@ VERBS = {
     "发言": "speak", "说话": "speak", "活跃": "speak", "speak": "speak",
     # 自定义图：自己挂「说这个词就发这张」
     "图": "custom", "图库": "custom", "自定义图": "custom", "custom": "custom",
+    # 群消息 webhook：外部脚本往群里发文字/图片，每群一个 token
+    "webhook": "webhook", "钩子": "webhook", "回调": "webhook", "推送": "webhook",
 }
 
 SUB_ADD = {"加", "添加", "add", "+", "新增"}
@@ -238,6 +241,9 @@ SET_KEYS = {
     "key": "llm.api_key", "密钥": "llm.api_key", "apikey": "llm.api_key",
     "url": "llm.base_url", "接口": "llm.base_url", "地址": "llm.base_url",
     "模型": "llm.model", "model": "llm.model",
+    # 群消息 webhook 总开关（tokens 是 dict，用 #webhook 命令管，不在 #设置 里）
+    "webhook": "webhook.enabled", "推送": "webhook.enabled",
+    "钩开关": "webhook.enabled",
 }
 
 # 字符串项：字段 → (中文名, 是否敏感)
@@ -261,6 +267,7 @@ CLEAR_WORDS = {"空", "清空", "默认", "-", "none", "null", '""', "''"}
 TUNABLE_DESC = {
     "billing.enabled": "是否记录每次模型调用的 token 用量",
     "billing.balance_check": "查账单时是否拉官方余额做实扣对账",
+    "webhook.enabled": "是否接受外部 POST 往群里发消息（token 用 #webhook 生成）",
     "record.enabled": "是否把群聊写进记忆库",
     "record.all": "记全部消息还是只记 @ 我的",
     "chatter.enabled": "没人叫时要不要主动接话",
@@ -307,6 +314,7 @@ TUNABLE_DESC = {
 # 这里只分组，具体项目从 NUM_RULES / BOOL_PATHS / STR_KEYS 现算。
 TUNABLE_GROUPS = [
     ("账单", ("billing.",), "token 记账开关、单价、高峰倍数、余额对账"),
+    ("推送", ("webhook.",), "群消息 webhook 总开关（token 用 #webhook 管）"),
     ("回复", ("reply.",), "检索、字数、冷却、引用、示例"),
     ("接话", ("chatter.",), "接话概率、复读、静音时段、被嫌话多后的静默"),
     ("窗口", ("follow.", "chatwin.", "merge."), "聊起来之后：窗口、连回、插话、合并；插话窗单独短参数"),
@@ -340,6 +348,7 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 #群 听 加 123456   加只听群（照记不发言）；#群 听 删 123456 / #群 听 列出
 #管理        列出管理号；#管理 123456 只留一个 / #管理 加 / #管理 删
 #记录 开 / 关   是否写进记忆库；#记录 全部 / 仅at 记哪些消息
+#webhook     群消息推送：列表/生成 群号/删除 群号/开/关（外部 POST 发图或文字到群）
 #人物        说话最多的人（私聊默认主群，可带群号）；#人物 张三 看详情
 #人物 称呼    登记过的叫法；#人物 称呼 加 老张 123456 / 删 老张
 #曾用名 张三   这人换过哪些昵称（也认 QQ 号）
@@ -560,6 +569,8 @@ class Admin:
             return self._expression(args, gid, private)
         if verb == "custom":
             return self._custom(args, qq, private, reply_id or mid)
+        if verb == "webhook":
+            return self._webhook(args, gid, private)
         return None
 
     def _pf(self):
@@ -1676,6 +1687,83 @@ class Admin:
                     "#表情包 全量 / 精选  换挑图用的池子（全量靠标题，精选逐张看过）\n"
                     "#表情包 更新      从站上拉一次新图（后台跑，抓完私聊告诉你）")
         return self._set([path, val], private=True)
+
+    # ── 群消息 webhook ────────────────────────────────────
+    def _webhook(self, args: list[str], gid: str = "", private: bool = False) -> str:
+        """#webhook —— 管理每群的发消息 token（明文只在私聊里给）。
+
+        子命令：列表 / 生成 [群号] / 删除 [群号] / 开 / 关。
+        群号省略时：群里发就用当前群，私聊里用主群（_qgid 的口径）。
+        """
+        sub = (args[0].lower() if args else "列表")
+        if sub in ("生成", "新建", "重置", "new", "gen") and not private:
+            return "生成 token 只接受私聊：群里发出来所有人都能看见，等于把钥匙当众公布。\n私聊我发「#webhook 生成 群号」就行。"
+        tokens = self.cfg.webhook_tokens()
+        enabled = bool(self.cfg.get("webhook.enabled", False))
+
+        # 目标群：显式给群号优先；否则当前群；再否则主群
+        target = ""
+        if len(args) >= 2 and re.match(r"^\d{5,12}$", args[1].strip()):
+            target = args[1].strip()
+        elif gid and re.match(r"^\d{5,12}$", str(gid).strip()):
+            target = str(gid).strip()
+        else:
+            fallback = self._qgid(gid)
+            target = fallback if re.match(r"^\d{5,12}$", str(fallback).strip()) else ""
+
+        if sub in ("生成", "新建", "重置", "new", "gen"):
+            if not target:
+                return "没指定群号。私聊里写：#webhook 生成 群号（如 #webhook 生成 751244359）"
+            tok = secrets.token_urlsafe(18)
+
+            def fn():
+                t = self.cfg.webhook_tokens()      # 取副本，别改到旧引用
+                t[target] = tok
+                self.cfg.put("webhook.tokens", t)
+                return (f"群 {target} 的 webhook token：{tok}\n"
+                        f"调用：POST /webhook/{tok}\n"
+                        f"body：{{\"text\":\"一句话\"}} 或 "
+                        f"{{\"image\":\"https://…\"}} / {{\"images\":[\"base64:...\"]}}\n"
+                        f"（token 只在这条里给，#webhook 列表不显示明文）")
+
+            return self._apply(fn)
+
+        if sub in ("删", "删除", "移除", "del", "rm", "remove"):
+            if not target:
+                return "没指定群号：#webhook 删除 群号"
+            if target not in tokens:
+                return f"群 {target} 还没有 token，没什么可删的"
+
+            def fn():
+                t = self.cfg.webhook_tokens()
+                t.pop(target, None)
+                self.cfg.put("webhook.tokens", t)
+                return f"已删除群 {target} 的 webhook token"
+
+            return self._apply(fn)
+
+        if sub in ON or sub in ("开", "开启"):
+            return self._apply(lambda: self._wh_switch(True))
+        if sub in OFF or sub in ("关", "关闭"):
+            return self._apply(lambda: self._wh_switch(False))
+
+        # 默认：列表
+        items = self.cfg.webhook_tokens()
+        lines = [f"群消息 webhook：{'开' if enabled else '关'}（#webhook 开 / 关）"]
+        if not items:
+            lines.append("还没有任何群的 token。私聊发 #webhook 生成 群号 来建一个。")
+        else:
+            for g, t in sorted(items.items()):
+                lines.append(f"  群 {g}：{mask_key(t)}")
+            lines.append("（明文只在我生成时给一次；忘了就 #webhook 重置 群号 换一把）")
+        lines.append("用法：POST /webhook/<token>，JSON body：")
+        lines.append('  {"text":"文字", "image":"图片URL或base64:..."}')
+        lines.append('  {"images":["url1","data:image/png;base64,..."]}  一次最多 5 张')
+        return "\n".join(lines)
+
+    def _wh_switch(self, on: bool) -> str:
+        self.cfg.put("webhook.enabled", bool(on))
+        return f"群消息 webhook 已{'开启' if on else '关闭'}"
 
     # ── 自定义图 ─────────────────────────────────────────
     def _custom(self, args: list[str], qq: str, private: bool,

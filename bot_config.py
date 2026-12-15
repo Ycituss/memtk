@@ -35,7 +35,7 @@ import re
 import shutil
 import tempfile
 
-CONFIG_VERSION = 28
+CONFIG_VERSION = 29
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 
@@ -226,6 +226,14 @@ DEFAULTS = {
         # 他想再看一张就再点一次，没道理不给。重推由 is_dup(mid) 挡住。
         # 觉得刷屏了再打开，比如 #设置 图冷却 30。
         "cooldown_s": 0,
+    },
+    # 群消息 webhook：外部脚本 POST /webhook/<token> 往指定群发文字/图片。
+    # 默认关、tokens 空 = 谁都发不进来（偏安全的默认值，跟 admins/groups 一致）。
+    # tokens 是「群号 → token」映射：token 用 secrets 随机生成，管理号私聊
+    # #webhook 生成 群号 才有；一个群一个 token，互不干扰，也不暴露群号。
+    "webhook": {
+        "enabled": False,
+        "tokens": {},
     },
     # 连发合并：群友常把一件事拆成几条短句发。收到触发后先等一会儿，
     # 期间他再发就并进同一轮，不再对半句话作答。
@@ -560,7 +568,7 @@ ENUM_RULES = {
     "meme.pool": ("curated", "all"),
 }
 
-BOOL_PATHS = ("billing.enabled", "billing.balance_check",
+BOOL_PATHS = ("billing.enabled", "billing.balance_check", "webhook.enabled",
               "record.enabled", "record.all", "chatter.enabled", "chatter.judge",
               "chatter.echo_enabled", "chatter.quiet_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
@@ -840,6 +848,33 @@ class Config:
                 out_l.append(s)
             d["listen_only"] = out_l
 
+        # webhook 群→token 映射：键必须是合法群号，值是随机 token 字符串。
+        # 写在配置里而不是代码里，是为了热更新（改完 #重载 就生效、不用重启）。
+        # 非法的键/值直接剔掉并报错，不静默保留——一个写错的群号配了 token，
+        # 表现是「我明明生成了怎么发不进去」，查起来要命。
+        wh = d.get("webhook")
+        if not isinstance(wh, dict):
+            errs.append('webhook 必须是对象，例如 {"enabled": false, "tokens": {}}')
+        else:
+            toks = wh.get("tokens")
+            if not isinstance(toks, dict):
+                errs.append('webhook.tokens 必须是对象（群号 → token）')
+                wh["tokens"] = {}
+            else:
+                clean_t: dict[str, str] = {}
+                for k, v in toks.items():
+                    gk = str(k).strip()
+                    if not QQ_RE.match(gk):
+                        errs.append(f"webhook.tokens 的键 {k!r} 不是合法群号")
+                        continue
+                    sv = str(v or "").strip()
+                    if not sv:
+                        errs.append(f"webhook.tokens[{gk}] 不能是空 token")
+                        continue
+                    clean_t[gk] = sv
+                wh["tokens"] = clean_t
+            d["webhook"] = wh
+
         # 记忆库归属群：空 = 不声明（单群时回填自己猜，多群时必须写）。
         # 写了就必须是个像群号的号，而且要真在看这个群——写一个不在
         # groups/listen_only 里的号，画像会记到没人查的地方，等于白填。
@@ -967,6 +1002,21 @@ class Config:
         直接 append() 改的是副本，save() 会把旧数据写回文件。"""
         a = self.get("admins")
         return list(a) if isinstance(a, list) else []
+
+    def webhook_tokens(self) -> dict[str, str]:
+        """群号 → token 的副本。改完要 put("webhook.tokens", d) 再 save。"""
+        t = self.get("webhook.tokens")
+        return dict(t) if isinstance(t, dict) else {}
+
+    def webhook_gid(self, token: str) -> str:
+        """token 反查群号。找不到返回空串。空 token 直接拒绝。"""
+        s = str(token or "").strip()
+        if not s:
+            return ""
+        for gid, tok in self.webhook_tokens().items():
+            if tok == s:
+                return str(gid)
+        return ""
 
     def in_group(self, gid: str) -> bool:
         """这个群要不要应答（说话）。

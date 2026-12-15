@@ -2,6 +2,12 @@
   "_note": "私聊 #版本 读取本文件展示最近版本的新功能简介。每次发版同步更新：与 docs/memtk-功能树图.html 的迭代记录同源，版本/日期/改动对齐 VERSION 与 git log。",
   "versions": [
     {
+      "v": "1.20.0",
+      "date": "12-15",
+      "title": "群消息 webhook：外部脚本发文字和图片到群",
+      "brief": "每群一把独立 token，私聊 #webhook 生成 群号 创建；外部 POST /webhook/<token> 带 text/image/images（图片支持 URL、base64://、data URL），投递进发送队列发到指定群；默认关，token 只在生成时显示一次"
+    },
+    {
       "v": "1.19.4",
       "date": "12-13",
       "title": "修掉复读图片占位符",
