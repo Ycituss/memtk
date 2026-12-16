@@ -1747,9 +1747,12 @@ class Admin:
                         f"  {{\"content\":\"正文\",\"images\":[\"https://…\",\"base64:...\"]}}\n"
                         f"  {{\"title\":\"标题\",\"content\":\"正文\"}}  ← 标题与正文间空一行\n"
                         f"  {{\"content\":\"正文\",\"targetTime\":\"20261216090000\"}}  ← 定时到秒\n"
+                        f"  {{\"content\":\"有事 [@2799282971] 看下\",\"images\":[\"[#3114]\"]}}\n"
                         f"content(兼容旧名text)和images至少给一个、可同时给；\n"
                         f"title/targetTime 都可选：title 空则不空行，"
                         f"targetTime 格式 YYYYMMDDHHMMSS 本地时间、写错或已过就立即发。\n"
+                        f"正文里 [@qq号] 会 @ 这个人（不在群里就自动去掉、不占位）；\n"
+                        f"images 里 [#编号] 发站上表情包（如 [#3114]，可和图片混排）。\n"
                         f"正文 ≤2000 字、标题 ≤200 字、一次 ≤5 张图\n"
                         f"（token 只在这条里给，#webhook 列表不显示明文；"
                         f"改地址发 #设置 webhook地址 https://你的域名）")
@@ -1787,7 +1790,9 @@ class Admin:
         lines.append(f"用法：POST {self._webhook_url('<token>')}，JSON body：")
         lines.append('  {"content":"正文","images":["url1","data:image/png;base64,..."]}')
         lines.append('  {"title":"标题","content":"正文","targetTime":"20261216090000"}')
+        lines.append('  {"content":"[@2799282971] 看下","images":["[#3114]"]}')
         lines.append('  content(旧名text)与images至少给一个、可同发；title/targetTime 可选')
+        lines.append('  正文 [@qq号] @人（不在群里自动去掉）；images [#编号] 发表情包')
         lines.append('  正文≤2000字 标题≤200字 图≤5张；targetTime=YYYYMMDDHHMMSS 本地时间')
         base = str(self.cfg.get("webhook.base_url") or "").strip()
         lines.append(f"公网地址：{base or '未设置（只给相对路径）'}"

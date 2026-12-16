@@ -102,6 +102,7 @@ for line in r.splitlines():
     if line.startswith("URL："):
         full_tok = line.split("/webhook/", 1)[1].strip()
 ok(full_tok == cfg.webhook_tokens()[GID], "完整 URL 里的 token 与配置一致", r)
+ok("[@2799282971]" in r and "[#3114]" in r, "生成文案带 @人 与表情包用法", r)
 r = ad.run(ADMIN, "#设置 webhook地址 hook.example.com", private=True)
 ok("要以 http" in r and cfg.get("webhook.base_url") == "https://hook.example.com",
    "非法地址设置被拒、原值保留", r + " | " + str(cfg.get("webhook.base_url")))
@@ -271,6 +272,77 @@ bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
                      "text": "x", "images": []})
 ok(len(OUT) == before, "开关关闭丢弃投递")
 cfg.put("webhook.enabled", True)
+
+print("\n6. 正文 [@qq号] @ 成员（纯函数，离网）")
+QQ1, QQ2 = "2799282971", "12345678"
+seg = Q.webhook_at_segments(f"早上好 [@{QQ1}] 和 [@{QQ2}]", lambda q: True)
+ok([s["type"] for s in seg] == ["text", "at", "text", "at"],
+   "两个 @ 切段正确", str(seg))
+ok(seg[1]["data"]["qq"] == QQ1 and seg[3]["data"]["qq"] == QQ2,
+   "at 段带正确 qq", str(seg))
+ok(seg[0]["data"]["text"] == "早上好 " and seg[2]["data"]["text"] == " 和 ",
+   "方括号被吃掉、周围文字保留，无空尾段", str(seg))
+seg = Q.webhook_at_segments(f"点名 [@{QQ1}] 和 [@{QQ2}]", lambda q: q == QQ1)
+ok([s["type"] for s in seg] == ["text", "at", "text"]
+   and seg[2]["data"]["text"] == " 和 ", "不在群里：整段丢掉不占位", str(seg))
+seg = Q.webhook_at_segments(f"[@{QQ2}]", lambda q: False)
+ok(seg == [], "纯 @ 且人不在群里：整条没内容可发", str(seg))
+seg = Q.webhook_at_segments(f"只有 [@{QQ2}]", lambda q: False)
+ok(len(seg) == 1 and seg[0]["data"]["text"] == "只有 ",
+   "人不在群里：@ 消失但周围文字保留", str(seg))
+ok(Q.webhook_at_segments("没有 at 的正文", lambda q: True) ==
+   [{"type": "text", "data": {"text": "没有 at 的正文"}}], "无 @ 时行为不变")
+ok(Q.webhook_at_segments("", lambda q: True) == [], "空正文 → 空段")
+# 非法/过短的方括号数字不被当成 @（5~12 位）
+ok(Q.webhook_at_segments("版本 [12] 和 [1]", lambda q: True) ==
+   [{"type": "text", "data": {"text": "版本 [12] 和 [1]"}}], "短方括号数字不误认")
+
+print("\n7. images 里的 [#编号] 表情包")
+ok(Q.webhook_meme_stem("[#3114]") == "3114", "#编号 → stem")
+ok(Q.webhook_meme_stem("[#3]") == "3", "个位编号也认")
+ok(Q.webhook_meme_stem("https://x/a.png") == "", "URL 不当编号")
+ok(Q.webhook_meme_stem("#3114") == "", "缺 [] 不认")
+ok(Q.webhook_meme_stem("[#3114 ]") == "", "带空格不认（严格）")
+
+# 走 fetch_meme → 读缓存 → base64 段；这里替掉 fetch_meme 让它产一个临时文件
+import tempfile as _tf
+_meme_file = os.path.join(_tf.mkdtemp(), "3114.webp")
+with open(_meme_file, "wb") as f:
+    f.write(PNG)
+orig_fetch = bot.fetch_meme
+bot.fetch_meme = lambda stem: _meme_file if stem == "3114" else ""
+bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                     "text": "看这个", "images": ["[#3114]"]})
+segs = OUT[-1][1]
+ok(len(segs) == 2 and segs[0]["type"] == "text" and segs[1]["type"] == "image",
+   "图文混排：文字 + 表情包", str([s["type"] for s in segs]))
+ok(segs[1]["data"]["file"].startswith("base64://"), "表情包转 base64 段")
+
+before = len(OUT)
+bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                     "text": "", "images": ["[#9999]"]})
+ok(len(OUT) == before, "编号全取不到且无文字：整条不投递")
+bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                     "text": "", "images": ["[#9999]", "https://x/ok.png"]})
+ok(len(OUT) == before + 1 and len(OUT[-1][1]) == 1
+   and OUT[-1][1][0]["type"] == "image",
+   "坏编号跳过、好图片照发", str([s["type"] for s in OUT[-1][1]]))
+bot.fetch_meme = orig_fetch
+
+print("\n8. webhook_member_in_group：拿到有效 user_id 才算在群")
+calls = []
+orig_api = bot.api_call
+bot.api_call = lambda action, **kw: (
+    calls.append((action, kw)) or {"data": {"user_id": str(kw["user_id"])}})
+ok(bot.webhook_member_in_group(GID, QQ1) is True, "data.user_id 对上 → 在群")
+ok(calls[-1][0] == "get_group_member_info"
+   and calls[-1][1] == {"group_id": int(GID), "user_id": int(QQ1)},
+   "调用 get_group_member_info 参数正确", str(calls[-1]))
+bot.api_call = lambda action, **kw: {"retcode": 404, "status": "failed", "data": None}
+ok(bot.webhook_member_in_group(GID, QQ1) is False, "data:null → 不在群")
+bot.api_call = lambda action, **kw: None
+ok(bot.webhook_member_in_group(GID, QQ1) is False, "网络失败/异常 → 不在群")
+bot.api_call = orig_api
 
 print()
 if fails:

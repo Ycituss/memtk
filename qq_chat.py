@@ -517,6 +517,55 @@ def webhook_delay(s, now=None) -> float | None:
     return (when - (now or datetime.now())).total_seconds()
 
 
+# webhook 正文里的 [@qq号]：@ 某个人。只在投递时（工作线程）查群成员，
+# 因为要调 NapCat；解析本身做成纯函数，in_group 回调可注入，方便离网测试。
+WEBHOOK_AT_RE = re.compile(r"\[@(\d{5,12})\]")
+# images 数组里的 [#编号]：调用站上表情包，编号即 stem。
+WEBHOOK_MEME_RE = re.compile(r"^\[#(\d{1,6})\]$")
+
+
+def webhook_at_segments(text: str, in_group) -> list:
+    """把正文切成 OneBot 段：普通文字 text，[@qq] 命中在群里则 at 段。
+
+    in_group(qq) 返回 True 才发 at；False 表示这人不在群里——整段 [@qq] 连同
+    方括号一起丢掉，**不占位**（不留空串段、不留空格），避免发出一个「@ 了
+    空气」的裸文本。没写 [@] 的正文仍是单个 text 段，行为跟以前一模一样。
+
+    注意：QQ 号 5~12 位，避免把正文里正常的方括号数字误认成 @。
+    """
+    if not text:
+        return []
+    segs: list = []
+    buf: list[str] = []
+    pos = 0
+    for m in WEBHOOK_AT_RE.finditer(text):
+        if m.start() > pos:
+            buf.append(text[pos:m.start()])
+        qq = m.group(1)
+        try:
+            hit = bool(in_group(qq))
+        except Exception:
+            hit = False    # 查成员出错也当不在群里，别让一条 webhook whole 挂掉
+        if hit:
+            if buf:
+                segs.append({"type": "text", "data": {"text": "".join(buf)}})
+                buf = []
+            segs.append({"type": "at", "data": {"qq": qq}})
+        # 不在群里：既不输出 at，也不把 [@qq] 这几个字留在正文里
+        pos = m.end()
+    if pos < len(text):
+        buf.append(text[pos:])
+    if buf:
+        segs.append({"type": "text", "data": {"text": "".join(buf)}})
+    return segs
+
+
+def webhook_meme_stem(src: str) -> str:
+    """images 项若是 [#3114] 形式，返回 stem '3114'；否则返回空串。"""
+    m = WEBHOOK_MEME_RE.match(str(src or "").strip())
+    return m.group(1) if m else ""
+
+
 def image_url_alive(url: str) -> bool:
     """这个 URL 值不值得塞给模型。
 
@@ -2135,12 +2184,32 @@ class Bot:
             return False
         return True
 
+    def webhook_member_in_group(self, gid: str, qq: str) -> bool:
+        """判断 qq 在不在群里，给正文的 [@qq] 用。
+
+        不同 OneBot 实现对「查不到这个成员」的处理不一样：有的返回
+        retcode 非 0 + data:null，有的直接抛异常被 api_call 吞成 None。
+        所以只看「有没有拿到一条 user_id 对得上的 data」，不看 retcode。
+        网络失败也当不在群里——宁可不 @，也别发一个不存在的 @ 出去。
+        """
+        try:
+            resp = self.api_call("get_group_member_info",
+                                 group_id=int(gid), user_id=int(qq))
+        except (ValueError, TypeError):
+            return False
+        data = resp.get("data") if isinstance(resp, dict) else None
+        return bool(isinstance(data, dict)
+                    and str(data.get("user_id") or "") == str(qq))
+
     def deliver_webhook(self, ev: dict) -> bool:
         """把 webhook 请求里的文字和图片发到指定群。
 
-        工作线程里跑（跟着 bot.q 走），所以可以放心下载图片、调 NapCat。
-        发成功返回 True。图片下载失败的单独跳过并打日志，不连累文字——
-        调用方给的图 URL 挂了是常事，文字照样要送到。
+        工作线程里跑（跟着 bot.q 走），所以可以放心下载图片、调 NapCat、
+        查群成员。发成功返回 True。图片下载失败的单独跳过并打日志，不连累
+        文字——调用方给的图 URL 挂了是常事，文字照样要送到。
+
+        正文支持 [@qq号] @ 成员（不在群里就整段丢掉）；images 支持 [#编号]
+        调用表情包（走 MEME 缓存）。两者都跟普通图文混排在同一条消息里。
         """
         gid = str(ev.get("group_id") or "")
         text = str(ev.get("text") or "").strip()
@@ -2154,34 +2223,53 @@ class Bot:
 
         # 标题放开头，与正文之间空一行；标题空（或只有标题没正文）就不加空行
         body = (title + "\n\n" + text) if (title and text) else (title or text)
-        segs: list = []
-        if body:
-            segs.append({"type": "text", "data": {"text": body}})
+        # [@qq] 在投递时才查群成员：同一个群里 @ 多个人时逐个查，查不到的整段丢掉。
+        # 标题和正文拼一起切，@ 写在标题里也能生效。
+        segs: list = webhook_at_segments(
+            body, lambda qq: self.webhook_member_in_group(gid, qq))
         ok_img = 0
         for raw in imgs:
             src = str(raw or "").strip()
             if not src:
                 continue
-            # data:image/png;base64,xxx 是浏览器/脚本常见写法，统一转成
-            # _download_image 认的 base64:// 前缀
-            if src.startswith("data:") and ";base64," in src:
-                src = "base64://" + src.split(";base64,", 1)[1]
-            data = self._download_image(src)
-            if not data:
-                print(f"  [webhook] 图片取不到，跳过：{src[:60]}")
-                continue
+            # [#编号] → 站上表情包：走 fetch_meme（有本地缓存），读回来转 base64，
+            # 跟外部图片走同一条 image 段，混排在一起发。
+            stem = webhook_meme_stem(src)
+            if stem:
+                path = self.fetch_meme(stem)
+                data = b""
+                if path:
+                    try:
+                        with open(path, "rb") as f:
+                            data = f.read()
+                    except OSError as e:
+                        print(f"  [webhook] 表情包 #{stem} 读缓存失败：{e}")
+                if not data:
+                    print(f"  [webhook] 表情包 #{stem} 取不到，跳过")
+                    continue
+            else:
+                # data:image/png;base64,xxx 是浏览器/脚本常见写法，统一转成
+                # _download_image 认的 base64:// 前缀
+                if src.startswith("data:") and ";base64," in src:
+                    src = "base64://" + src.split(";base64,", 1)[1]
+                data = self._download_image(src)
+                if not data:
+                    print(f"  [webhook] 图片取不到，跳过：{src[:60]}")
+                    continue
             b64 = base64.b64encode(data).decode()
             segs.append({"type": "image", "data": {"file": f"base64://{b64}"}})
             ok_img += 1
         if not segs:
-            print("  [webhook] 文字空、图片全失败，没什么可发")
+            print("  [webhook] 文字空（或 @ 的人都不在群里）、图片全失败，没什么可发")
             return False
+        ok_at = sum(1 for s in segs if s["type"] == "at")
         if self.a.dry_run:
-            print(f"  [dry-run] webhook → 群{gid}：文字{len(text)}字 + {ok_img}张图")
+            print(f"  [dry-run] webhook → 群{gid}：文字{len(text)}字 + "
+                  f"{ok_at}个@ + {ok_img}张图")
             return True
         ok = self.send_segments(gid, segs)
         print(f"  [webhook] 发到群{gid}：{'成功' if ok else '失败'}｜"
-              f"文字{len(text)}字 + {ok_img}张图")
+              f"文字{len(text)}字 + {ok_at}个@ + {ok_img}张图")
         return ok
 
     def reply_veg(self, where: str, private: bool = False) -> bool:

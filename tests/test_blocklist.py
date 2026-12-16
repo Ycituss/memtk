@@ -57,8 +57,8 @@ r = upd.index("recreate >/dev/null || die")  # 主流程重建；rollback_to 里
 ok(w < r, "名单写入在主流程重建容器之前")
 
 rel = json.loads((ROOT / "release_notes.json").read_text(encoding="utf-8"))
-ok(rel["versions"][0]["v"] == "1.24.0", "release_notes 首条为 1.24.0")
-ok((ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.24.0", "VERSION 对齐")
+ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+ok(rel["versions"][0]["v"] == ver, "release_notes 首条与 VERSION 对齐", ver)
 
 print()
 if fails:
