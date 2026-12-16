@@ -57,6 +57,14 @@ for name, _pf, _desc in BA.TUNABLE_GROUPS:
     ok(out.startswith(f"可调 · {name}"), f"#可调 {name} 返回该组", out[:40])
     ok("改完立刻生效" in out, f"#可调 {name} 有收尾说明")
 
+# 口语别名必须一一对应到各自的组。曾用「两个集合交叉」写，
+# 结果白饭组排在前面把表情包/画像与表达全截胡了。
+for alias, expect in (("表情包", "表情"), ("画像与表达", "画像"),
+                      ("白饭与精力", "白饭")):
+    out = cmd(f"可调 {alias}")
+    ok(out.startswith(f"可调 · {expect}（"),
+       f"#可调 {alias} 归到「{expect}」组", out[:40])
+
 print("\n3. 一个都不能漏")
 seen = set()
 for name, _pf, _desc in BA.TUNABLE_GROUPS:

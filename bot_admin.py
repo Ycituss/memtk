@@ -1076,10 +1076,13 @@ class Admin:
             return "\n".join(lines)
 
         q = args[0].lower()
+        # 口语别名 → 正式组名，必须一一对应。别用「两个集合交叉」的写法——
+        # 那样三个别名都会被排在前面的白饭组先截胡（表情包/画像与表达都返回白饭）。
+        group_alias = {"白饭与精力": "白饭", "画像与表达": "画像", "表情包": "表情"}
+        q = group_alias.get(q, q)
         picked = []
         for name, (_pf, paths, _desc) in by_group.items():
-            if name.lower() == q or (name in ("白饭", "画像", "表情") and
-                                     q in ("白饭与精力", "画像与表达", "表情包")):
+            if name.lower() == q:
                 picked = paths
                 title = name
                 break
