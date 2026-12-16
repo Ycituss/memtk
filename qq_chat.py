@@ -331,6 +331,24 @@ SNEAK_LINES = (
 # 「我偷吃了白饭」的报告腔。
 SNEAK_ANCHORS = ("饭", "碗", "锅", "米", "嘴", "吃", "饿", "扒", "咽", "嚼", "偷")
 
+# 被人复读自己刚说的话时，轻调侃一句。跟 SNEAK_LINES 一样的写法：长短不齐、
+# 有语气、不报菜名也不提「复读机制」这类内部词。只认「我原话被照抄」这一个
+# 事实，不评价人，不带 @、不带引用——它是一句旁白，不是冲着谁说的。
+MIMIC_LINES = (
+    "学我说话？",
+    "抄我作业呢",
+    "复读机上线了？",
+    "我说的这么好记？",
+    "这句我收版权费的",
+    "别学我，原创的",
+    "跟我念是吧",
+    "你这是复制粘贴吧",
+    "诶，我说的这么好听？",
+    "模仿得还挺像",
+    "我说一遍你记一遍？",
+    "这也要复读呀",
+)
+
 # 乖巧档的偷吃台词。
 #
 # 傲娇那池子通篇是「咋了」「别翻了」「下次还吃」的嘴硬腔——性格一换，这批
@@ -880,6 +898,14 @@ class Bot:
         # 复读（+1）的状态：每群记「上一句是什么、连着第几次、上次复读的是哪句」。
         # 只放内存，重启就忘——复读是当下队形，不是需要跨天记住的事。
         self.echo: dict[str, dict] = {}
+        # 被复读（1.26）：每群记「上次因为复读我原话而回应是什么时候」，
+        # 只做冷却，不攒队形——复读我原话不需要凑次数，一次就认。
+        self.mimic_last: dict[str, float] = {}
+        # 机器人最近在群里发过的原话：gid → [(时间, 原文)]。
+        # 只记 reply() 真正发出去的文字，表情包/webhook/私聊都不算——
+        # 判断「有人复读我原话」要比对的就是这些，扫描 ctx 会被容量和
+        # 「（发了个表情包：xx）」这类内部记号污染。
+        self.my_lines: dict[str, deque] = {}
         self.dropped = 0
         self.persona: Persona | None = None
         self.profile: Portrait | None = None
@@ -917,6 +943,7 @@ class Bot:
         # 最近用过的偷吃台词（记原文，防池子被抽到重复）。池子 20 多条，
         # 留住最近 6 条就能保证短时间内不会撞车。
         self._sneak_recent: deque = deque(maxlen=6)
+        self._mimic_recent: deque = deque(maxlen=5)
         # 表情包：最近用过的编号（避免连着两张一样），以及每群的发送时间和计数
         self._meme_recent: deque = deque(maxlen=8)
         self._meme_hist: dict[str, list[float]] = {}          # 平时（回复/接话）
@@ -3224,8 +3251,23 @@ class Bot:
             print(f"  [api] {action} 调用失败: {e}")
             return None
 
+    def note_my_line(self, gid: str, text: str, now: float) -> None:
+        """记一句自己发出去的原话，只在「被复读识别」里用。
+
+        只留最近 60 条 / 20 分钟：复读判定要比的是「刚说过的」，留太久会把
+        一小时前的旧话也算成当前队形。独立缓存、不落库、重启就忘——和 echo
+        一样是当下队形，不值得跨天记。
+        """
+        t = (text or "").strip()
+        if not t:
+            return
+        dq = self.my_lines.setdefault(str(gid), deque(maxlen=60))
+        dq.append((now, t))
+        while dq and now - dq[0][0] > 1200:
+            dq.popleft()
+
     def reply(self, gid: str, text: str, msg_id: str | None = None,
-              quote: bool = True) -> str:
+              quote: bool = True, record_line: bool = True) -> str:
         """发群消息，返回 NapCat 给的 message_id（用作回写的幂等键）。
 
         返回空串 = **没发出去**。这个区分原来没有：不管成功失败都打印
@@ -3255,6 +3297,10 @@ class Bot:
             return ""
         print(f"  [reply] {text[:80]}")
         self.note_my_mid(mid)
+        # record_line=False 给「复读/调侃」这类自激路径用：它们发出去的话
+        # 不该进原话缓存，否则群里有人跟着复读调侃句，会被二次识别成复读。
+        if record_line:
+            self.note_my_line(gid, text, time.time())
         return mid
 
     def note_my_mid(self, mid: str) -> None:
@@ -3687,6 +3733,11 @@ class Bot:
         elif self.try_echo(gid, text, ts):
             # 复读是自成一路的发言：不发模型、不扣饭、不占主动额度，发完就结束
             return
+        elif self.try_mimic(gid, text, ts):
+            # 照抄我刚说的话：调侃一句 + 表情包，也是自成一路。放在 hold
+            # 之前——日志里这种复读常被「有人在连发」吞掉，等于毫无反应；
+            # 但它不动窗口/计数/饭，只是插一句旁白，不算打断正在聊的人。
+            return
         elif self._pending_has(gid, exclude=qq) and not self._conv_member(gid, qq, ts):
             # 有人正在连发。这会儿插一句就是打断——「等他说完」这件事，
             # 不只对被 @ 的那条生效，对自己想接话的每条都生效。
@@ -3890,13 +3941,91 @@ class Bot:
 
         # 不带引用回复：复读是跟着队形说，不是针对第四个人说话，挂上引用
         # 反而变成「我在回他」，队形感就没了。
-        self.reply(gid, t)
+        # record_line=False：跟着队形复读的那句是「群里流行的话」，不是我的
+        # 原创；记进原话缓存的话，echo 冷却期内别人继续刷同一句会被 try_mimic
+        # 误判成「复读我」，蹦出一句「学我说话」——那不是被复读，是队形。
+        self.reply(gid, t, record_line=False)
         st.update({"n": 0, "echoed": t, "echoed_at": now})
         # 复读也是「我说过的话」，要进短期窗口，否则「刚才在聊什么」会缺这一句。
         # 但不入库：四句一模一样的文本写进记忆库，只会给以后的检索多几条占位碎片。
         self.persona.push_ctx(gid, "我", t, time.time(), "bot")
         self.persona.save()
         print(f"  [echo] 「{t[:20]}」第 {need} 次，跟着复读一句（不扣饭、不占额度）")
+        return True
+
+    def pick_mimic_line(self) -> str:
+        """抽一句没在最近用过的调侃，避免连着复读都回同一句。"""
+        pool = [x for x in MIMIC_LINES if x not in self._mimic_recent]
+        if not pool:
+            self._mimic_recent.clear()
+            pool = list(MIMIC_LINES)
+        line = random.choice(pool)
+        self._mimic_recent.append(line)
+        return line
+
+    def try_mimic(self, gid: str, text: str, now: float) -> bool:
+        """有人照抄机器人自己刚说过的话时，轻调侃一句 + 发一张表情包。
+
+        和 try_echo 的区别：try_echo 数的是「群里同一句话被刷了几次」，
+        这里是「这句话是不是我刚发的原话」——哪怕只被复读一次也认。
+        真实场景：机器人回了一大段，有人原样贴回来（多是调侃或玩梗），
+        原来这条会被 follow 判「不回」或被 hold 掉，等于机器人毫无反应。
+
+        不打乱当前对话节奏是硬约束，所以：
+          · 不 @、不引用（quote=False），旁白式的一句，不指向复读者；
+          · 不动 follow 窗口、pending、echo 计数——当前跟谁聊还跟谁聊；
+          · 不进短期窗口、不入库、不扣饭、不占主动额度；
+          · 自己发出去的调侃/表情包不进原话缓存（record_line=False），
+            否则有人跟着复读调侃句会被二次识别，无限套娃。
+
+        认「原话」的条件：正文去占位符后与机器人 20 分钟内发过的某条文字
+        完全一致（去掉首尾空白），纯图占位符、带 CQ 码、命令一律不算。
+        每群有冷却，同一波复读只回应一次。返回是否已回应。
+        """
+        if not self.cfg.get("chatter.mimic_enabled", True):
+            return False
+        # 静默期闭嘴：被嫌话多之后跟着复读调侃同样算打扰。
+        if self.quiet_left(gid, now) > 0:
+            return False
+        t = (text or "").strip()
+        if len(t) < int(self.cfg.get("chatter.mimic_min_len", 4) or 0):
+            return False
+        if not strip_img_placeholder(t) or CQ_ANY.search(t):
+            return False
+        prefix = str(self.cfg.get("prefix", "#") or "#")
+        if prefix and t.startswith(prefix):
+            return False
+
+        cool = float(self.cfg.get("chatter.mimic_cooldown_s", 60) or 0)
+        last = float(self.mimic_last.get(str(gid)) or 0)
+        if cool > 0 and now - last < cool:
+            return False
+
+        # 在机器人原话缓存里找完全一致的。窗口默认 20 分钟，和 note_my_line
+        # 的保留期一致；缓存已满时 deque 会自己挤掉最旧的。
+        window = float(self.cfg.get("chatter.mimic_window_s", 1200) or 0)
+        hit = ""
+        for ts, line in reversed(list(self.my_lines.get(str(gid), ()))):
+            if window > 0 and now - ts > window:
+                break
+            if line == t:
+                hit = line
+                break
+        if not hit:
+            return False
+
+        # 两条一起发：先调侃短句，再一张表情包。都不引用、都不记原话。
+        line = self.pick_mimic_line()
+        one = self.reply(gid, line, quote=False, record_line=False)
+        two = ""
+        stem = self.pick_meme("misc")
+        if stem:
+            two = self.send_meme(gid, stem)
+        if not one and not two:
+            return False
+        self.mimic_last[str(gid)] = now
+        print(f"  [mimic] 有人复读我的原话「{hit[:20]}」→ 调侃+表情包"
+              f"（不@、不切对话对象、不扣饭）")
         return True
 
     # ── 主动接话 ─────────────────────────────────────────

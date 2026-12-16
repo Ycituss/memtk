@@ -316,6 +316,13 @@ DEFAULTS = {
         "echo_repeat": 4,       # 连着几次算「+1」，满这个数就复读
         "echo_max_len": 40,     # 超过这个字数不复读（长句复读像抽风）
         "echo_gap_min": 10,     # 同一句话复读过一次后，多少分钟内不再复读
+        # 被复读（1.26）：有人照抄机器人自己刚发的原话时，调侃一句+发张表情包。
+        # 和 echo 是两回事：echo 数「群里同一句刷几次」，mimic 认「这句是我说的」。
+        # 只发一句旁白，不动 follow 窗口/计数/饭，不打乱当前跟谁聊。
+        "mimic_enabled": True,
+        "mimic_min_len": 4,     # 短于这个字数的原话不算（「哦」「好」太容易撞）
+        "mimic_cooldown_s": 60, # 同一群两次被复读回应的最小间隔秒
+        "mimic_window_s": 1200, # 多久以内的话算「刚说过」（与原话缓存一致）
         # 静默（1.19.3）：被嫌话多 / 被叫安静时，那句照常回（先好好道个歉），
         # 回完进入静默，seconds 秒内一句话都不说（被 @、跟着聊、插话、冒泡全拦）。
         # 只拦「开口」，照常听、照常记、照常结算白饭——醒来接得上话。
@@ -547,6 +554,9 @@ NUM_RULES = {
     "chatter.echo_repeat": (int, 2, 20, "复读需要连着几次"),
     "chatter.echo_max_len": (int, 1, 200, "复读的最长字数"),
     "chatter.echo_gap_min": (int, 0, 1440, "同一句复读的最短间隔分钟"),
+    "chatter.mimic_min_len": (int, 1, 200, "被复读原话的最短字数"),
+    "chatter.mimic_cooldown_s": (int, 0, 3600, "被复读后多久不再回应（秒）"),
+    "chatter.mimic_window_s": (int, 10, 3600, "多久内的话算刚说过（秒）"),
     "chatter.quiet_seconds": (int, 0, 86400, "被嫌话多后静默多少秒（0=关）"),
     "portrait.budget": (int, 0, 600, "画像注入字数预算"),
     "portrait.term_min": (int, 1, 99, "群说法出现次数门槛"),
@@ -573,7 +583,7 @@ ENUM_RULES = {
 
 BOOL_PATHS = ("billing.enabled", "billing.balance_check", "webhook.enabled",
               "record.enabled", "record.all", "chatter.enabled", "chatter.judge",
-              "chatter.echo_enabled", "chatter.quiet_enabled",
+              "chatter.echo_enabled", "chatter.mimic_enabled", "chatter.quiet_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "persona.bowl_affects", "persona.snack_enabled",
               "persona.snack_talk_llm",

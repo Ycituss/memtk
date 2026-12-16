@@ -127,6 +127,10 @@ SET_KEYS = {
     "复读": "chatter.echo_repeat", "加一": "chatter.echo_repeat",
     "复读开关": "chatter.echo_enabled", "跟队形": "chatter.echo_enabled",
     "复读间隔": "chatter.echo_gap_min", "复读长度": "chatter.echo_max_len",
+    # 被复读（1.26）：有人照抄我刚说的话。一个词一个配置点。
+    "被复读": "chatter.mimic_enabled", "被复读开关": "chatter.mimic_enabled",
+    "被复读间隔": "chatter.mimic_cooldown_s", "被复读窗口": "chatter.mimic_window_s",
+    "被复读长度": "chatter.mimic_min_len",
     "最短": "chatter.min_len", "长度门槛": "chatter.min_len",
     # 「引用回复我」算不算在叫我。默认算；关了以后引用回复只在日志里留一行
     "引用算@": "reply.quote_as_at", "引用算at": "reply.quote_as_at",
@@ -278,6 +282,10 @@ TUNABLE_DESC = {
     "chatter.enabled": "没人叫时要不要主动接话",
     "chatter.judge": "接话前要不要先问模型判断",
     "chatter.echo_enabled": "别人刷同一句话时跟着复读",
+    "chatter.mimic_enabled": "有人照抄我刚说的话时，调侃一句+发张表情包",
+    "chatter.mimic_min_len": "被复读的原话至少几个字才算",
+    "chatter.mimic_cooldown_s": "被复读后隔多少秒才肯再回应",
+    "chatter.mimic_window_s": "多久以内我说的话被照抄才算被复读",
     "chatter.quiet_enabled": "被嫌话多/叫安静后是否进入静默（被 @ 不受影响）",
     "chatter.quiet_seconds": "被嫌话多/叫安静后静默多少秒",
     "portrait.enabled": "是否采集人物画像",
