@@ -344,6 +344,19 @@ do_update() {
 
     say "同步代码 $old_ver → $new_ver"
     sync_stage_in "$stage"
+
+    # 表情包全量屏蔽名单随包下发，写进数据卷的 memes/blocked.txt。机器人启动时
+    # 一次性读它进内存，所以必须在重建容器之前落好盘。名单放在数据卷而不是代码
+    # 目录：rsync --delete 会把代码目录里多出来的文件当垃圾清掉。
+    # 数据目录以容器实际挂载为准（见顶部 _mount_data），跟配置/数据库同一份。
+    if [ -f "$stage/meme_blocklist.txt" ]; then
+        _meme_data="${_mount_data:-$DATA}"
+        mkdir -p "$_meme_data/memes"
+        cp "$stage/meme_blocklist.txt" "$_meme_data/memes/blocked.txt.part"
+        mv -f "$_meme_data/memes/blocked.txt.part" "$_meme_data/memes/blocked.txt"
+        ok "屏蔽名单已写入 $_meme_data/memes/blocked.txt（$(wc -l < "$_meme_data/memes/blocked.txt" | tr -d ' ') 项）"
+    fi
+
     rm -rf "$stage"
     touch "$APP/.updated"   # 给「到底什么时候换的」留个时间戳，不参与运行
 
