@@ -353,7 +353,7 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 #群 听 加 123456   加只听群（照记不发言）；#群 听 删 123456 / #群 听 列出
 #管理        列出管理号；#管理 123456 只留一个 / #管理 加 / #管理 删
 #记录 开 / 关   是否写进记忆库；#记录 全部 / 仅at 记哪些消息
-#webhook     群消息推送：列表/生成 群号/删除 群号/开/关（外部 POST 发文字+图片到群，同一条）
+#webhook     群消息推送：列表/生成 群号/删除 群号/开/关（外部 POST 发文字+图片，可加标题/定时）
              #设置 webhook地址 https://域名  设置公网地址，生成时给完整 URL
 #人物        说话最多的人（私聊默认主群，可带群号）；#人物 张三 看详情
 #人物 称呼    登记过的叫法；#人物 称呼 加 老张 123456 / 删 老张
@@ -1740,11 +1740,14 @@ class Admin:
                 self.cfg.put("webhook.tokens", t)
                 return (f"群 {target} 的 webhook token：{tok}\n"
                         f"URL：{self._webhook_url(tok)}\n"
-                        f"调用：POST 上面这个 URL，JSON body。"
-                        f"文字和图片可以同时给，会在同一条消息里发出：\n"
-                        f"  {{\"text\":\"一句话\",\"images\":[\"https://…\",\"base64:...\"]}}\n"
-                        f"  只发文字 {{\"text\":\"一句话\"}}、单图 {{\"image\":\"https://…\"}} 也行\n"
-                        f"  文字最多 2000 字，一次最多 5 张图\n"
+                        f"调用：POST 上面这个 URL，JSON body：\n"
+                        f"  {{\"content\":\"正文\",\"images\":[\"https://…\",\"base64:...\"]}}\n"
+                        f"  {{\"title\":\"标题\",\"content\":\"正文\"}}  ← 标题与正文间空一行\n"
+                        f"  {{\"content\":\"正文\",\"targetTime\":\"20261216090000\"}}  ← 定时到秒\n"
+                        f"content(兼容旧名text)和images至少给一个、可同时给；\n"
+                        f"title/targetTime 都可选：title 空则不空行，"
+                        f"targetTime 格式 YYYYMMDDHHMMSS 本地时间、写错或已过就立即发。\n"
+                        f"正文 ≤2000 字、标题 ≤200 字、一次 ≤5 张图\n"
                         f"（token 只在这条里给，#webhook 列表不显示明文；"
                         f"改地址发 #设置 webhook地址 https://你的域名）")
 
@@ -1778,10 +1781,11 @@ class Admin:
             for g, t in sorted(items.items()):
                 lines.append(f"  群 {g}：{mask_key(t)}")
             lines.append("（明文只在我生成时给一次；忘了就 #webhook 重置 群号 换一把）")
-        lines.append(f"用法：POST {self._webhook_url('<token>')}，JSON body。"
-                     "文字和图片可以一起给，同一条消息发出：")
-        lines.append('  {"text":"文字","images":["url1","data:image/png;base64,..."]}')
-        lines.append('  文字或图片单独给也行；图片最多 5 张、文字最多 2000 字')
+        lines.append(f"用法：POST {self._webhook_url('<token>')}，JSON body：")
+        lines.append('  {"content":"正文","images":["url1","data:image/png;base64,..."]}')
+        lines.append('  {"title":"标题","content":"正文","targetTime":"20261216090000"}')
+        lines.append('  content(旧名text)与images至少给一个、可同发；title/targetTime 可选')
+        lines.append('  正文≤2000字 标题≤200字 图≤5张；targetTime=YYYYMMDDHHMMSS 本地时间')
         base = str(self.cfg.get("webhook.base_url") or "").strip()
         lines.append(f"公网地址：{base or '未设置（只给相对路径）'}"
                      "（#设置 webhook地址 https://你的域名）")

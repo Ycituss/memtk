@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""1.21.0 webhook：外部 POST 往指定群发文字/图片，每群一个 token。
+"""1.23.0 webhook：外部 POST 往指定群发文字/图片，每群一个 token，可标题可定时。
 
 跑法：python tests/test_webhook.py
 
@@ -7,10 +7,11 @@
 Handler 用假对象直接调 _webhook（不真起 HTTP 服务）。覆盖：
   · 配置：tokens 校验（非法群号/空 token 剔除）、token 反查群号、base_url 校验
   · 命令：私聊生成/列表脱敏/删除/开关、群里不许生成、完整 URL、地址设置
-  · 端点：token 鉴权、JSON 解析、文字/图片参数校验、入队
-  · 投递：文字、图片 URL/base64/data URL、下载失败跳过、开关关闭丢弃
+  · 端点：鉴权、JSON 解析、content/images 校验、targetTime 解析与定时入队
+  · 投递：文字/标题空行、图片 URL/base64/data URL、下载失败跳过、开关丢弃
 """
 import base64
+from datetime import datetime, timedelta
 import os
 import sys
 import tempfile
@@ -177,6 +178,50 @@ codes = [v for k, v in fake.sent if k == "code"]
 ok(codes and codes[0] == 503 and not SENT, "开关关 → 503", str(codes))
 cfg.put("webhook.enabled", True)
 
+print("\n4b. 新参数：content / title / targetTime")
+# content 正文 + 兼容旧名 text
+SENT.clear(); fake.sent.clear()
+fake._buf = '{"content":"新正文"}'.encode()
+hook(TOKEN)
+ok(len(SENT) == 1 and SENT[-1]["text"] == "新正文", "content 作正文入队", str(SENT))
+SENT.clear(); fake.sent.clear()
+fake._buf = '{"title":"标题","content":"正文"}'.encode()
+hook(TOKEN)
+ok(SENT[-1].get("title") == "标题" and SENT[-1]["text"] == "正文", "title 入队", str(SENT))
+# content/images 至少一个（用 content 判定）
+SENT.clear(); fake.sent.clear()
+fake._buf = b'{"content":"","images":[]}'
+hook(TOKEN)
+codes = [v for k, v in fake.sent if k == "code"]
+ok(codes and codes[0] >= 400 and not SENT, "content/images 都空 → 4xx", str(codes))
+
+# targetTime 解析（纯函数，now 可注入）
+now = datetime(2026, 12, 16, 9, 0, 0)
+ok(Q.webhook_delay("20261216090500", now=now) == 300, "合法 targetTime → 300 秒")
+ok(Q.webhook_delay("20261216085500", now=now) == -300, "已过时间点 → 负数(当立即发)")
+for bad in ("", "2026121609000", "202612160900000", "abcdefghijklmn", "20261316090000"):
+    ok(Q.webhook_delay(bad, now=now) is None, f"非法 targetTime 当没传：{bad}")
+
+# 定时入队：未来时间点走 submit_later，不入即时队列
+LATER: list = []
+orig_later = bot.submit_later
+bot.submit_later = lambda ev, delay: LATER.append((ev, delay))
+SENT.clear(); fake.sent.clear()
+future = (datetime.now() + timedelta(seconds=600)).strftime("%Y%m%d%H%M%S")
+fake._buf = ('{"content":"定时正文","targetTime":"' + future + '"}').encode()
+hook(TOKEN)
+ok(not SENT and len(LATER) == 1, "未来 targetTime → 走定时、不即时入队", str((SENT, LATER)))
+ok(500 <= LATER[0][1] <= 601, "定时延迟约 600 秒", str(LATER[0][1]))
+ok(LATER[0][0]["text"] == "定时正文", "定时事件带正文", str(LATER[0][0]))
+# 格式错 / 已过 → 立即入队
+for bad in ("2026121609", "20200101000000"):
+    SENT.clear(); fake.sent.clear(); LATER.clear()
+    fake._buf = ('{"content":"立即","targetTime":"' + bad + '"}').encode()
+    hook(TOKEN)
+    ok(len(SENT) == 1 and not LATER, f"targetTime 无效/已过 → 立即发：{bad}",
+       str((SENT, LATER)))
+bot.submit_later = orig_later
+
 print("\n5. 投递：文字 / 图片 / 失败跳过")
 OUT: list = []
 bot.send_segments = lambda gid_, segs: (OUT.append((gid_, segs)) or True)
@@ -186,6 +231,18 @@ bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
                      "text": "你好呀", "images": []})
 ok(OUT and OUT[-1][0] == GID and OUT[-1][1][0]["data"]["text"] == "你好呀",
    "文字发到指定群", str(OUT[-1:] if OUT else []))
+
+# title 空行规则
+bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                     "title": "标题", "text": "正文", "images": []})
+ok(OUT[-1][1][0]["data"]["text"] == "标题\n\n正文", "标题+正文 → 中间空一行",
+   str(OUT[-1][1]))
+bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                     "title": "", "text": "正文", "images": []})
+ok(OUT[-1][1][0]["data"]["text"] == "正文", "标题为空 → 不空行", str(OUT[-1][1]))
+bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                     "title": "只有标题", "text": "", "images": []})
+ok(OUT[-1][1][0]["data"]["text"] == "只有标题", "只有标题无正文 → 不空行", str(OUT[-1][1]))
 
 bot.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
                      "text": "", "images": ["https://x/a.png"]})

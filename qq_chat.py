@@ -496,6 +496,25 @@ IMG_MAX_PER_MSG = 4            # 一条消息最多读几张，防刷图
 IMG_CACHE_TTL = 300            # 探活结果缓存秒数；同一 URL 短时间内不重复 HEAD
 WEBHOOK_MAX_CHARS = 2000       # webhook 单条文字上限，防一次刷屏
 WEBHOOK_MAX_IMAGES = 5         # webhook 单条图片上限（NapCat 一条消息塞太多图容易失败）
+WEBHOOK_MAX_TITLE = 200        # webhook 标题上限，跟正文分开算
+WEBHOOK_TIME_FMT = "%Y%m%d%H%M%S"   # targetTime 格式：到秒，如 20261216092600
+
+
+def webhook_delay(s, now=None) -> float | None:
+    """解析 webhook 的 targetTime，返回距现在多少秒； None 表示当没传。
+
+    只认严格 14 位数字 + 能按 %Y%m%d%H%M%S 解析（闰秒/非法月日都会被 strptime
+    拒掉）。格式错了当没传——直接发送，而不是报错把整条消息丢了。
+    now 可注入，方便测试（真实调用用 datetime.now() 本地时间）。
+    """
+    v = str(s or "").strip()
+    if not re.fullmatch(r"\d{14}", v):
+        return None
+    try:
+        when = datetime.strptime(v, WEBHOOK_TIME_FMT)
+    except ValueError:
+        return None
+    return (when - (now or datetime.now())).total_seconds()
 
 
 def image_url_alive(url: str) -> bool:
@@ -2125,6 +2144,7 @@ class Bot:
         """
         gid = str(ev.get("group_id") or "")
         text = str(ev.get("text") or "").strip()
+        title = str(ev.get("title") or "").strip()
         imgs = ev.get("images") or []
         if not gid:
             return False
@@ -2132,9 +2152,11 @@ class Bot:
             print("  [webhook] 开关已关，丢弃这条投递")
             return False
 
+        # 标题放开头，与正文之间空一行；标题空（或只有标题没正文）就不加空行
+        body = (title + "\n\n" + text) if (title and text) else (title or text)
         segs: list = []
-        if text:
-            segs.append({"type": "text", "data": {"text": text}})
+        if body:
+            segs.append({"type": "text", "data": {"text": body}})
         ok_img = 0
         for raw in imgs:
             src = str(raw or "").strip()
@@ -3084,6 +3106,17 @@ class Bot:
             self.dropped += 1
             if self.dropped % 20 == 1:
                 print(f"[warn] 队列已满，累计丢弃 {self.dropped} 条（模型太慢或事件洪峰）")
+
+    def submit_later(self, ev: dict, delay: float) -> None:
+        """定时把事件塞回队列。
+
+        用 threading.Timer 在独立线程里等，绝不在 worker 里 sleep——那会把整个
+        机器人卡死（worker 单线程，sleep 期间群里谁说话都不回）。到点后只做一次
+        submit，真正的发送仍走 worker → deliver_webhook，跟即时投递完全同一条路。
+        """
+        t = threading.Timer(max(0.0, delay), self.submit, args=(ev,))
+        t.daemon = True
+        t.start()
 
     # ── NapCat API ──
     def api_call(self, action: str, **params):
@@ -4537,14 +4570,18 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _webhook(self, token: str) -> None:
-        """外部脚本往指定群发文字/图片。
+        """外部脚本往指定群发文字/图片，可标题、可定时。
 
         POST /webhook/<token>，body 是 JSON：
-          {"text": "一句话", "image": "https://… 或 base64:... 或 data:image/..."}
-          {"text": "…", "images": ["url1", "base64:..."]}   # 多张图
-        text 与 image/images 至少有一个。图片交给工作线程下载/解码（HTTP 线程
-        只做解析和入队，绝不碰 sqlite、不调 NapCat），发送结果不回给调用方——
-        投递进队即回 200，真正的发送日志在 [webhook] 行里。
+          {"content":"正文", "images":["url1","base64:..."]}   # content/images 至少给一个
+          {"title":"标题", "content":"正文"}                   # 标题与正文间空一行
+          {"content":"9点发", "targetTime":"20261216090000"}   # 定时到秒
+        · content（兼容旧名 text）与 images 至少一个，可同时给（同一条图文消息）。
+        · title 可选，放开头，与正文空一行；不传/为空则不空行。
+        · targetTime 格式 YYYYMMDDHHMMSS，本地时间；格式错当没传立即发；
+          时间点已过也立即发。定时用独立 Timer 到点再入队，不阻塞 worker。
+        HTTP 线程只鉴权+解析+入队，绝不碰 sqlite、不调 NapCat；回 200 表示已受理，
+        真正发送日志在 [webhook] 行里。
         """
         bot = Handler.bot
         if not bot or not bot.cfg.get("webhook.enabled", False):
@@ -4560,7 +4597,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             return self._json_reply(400, {"ok": False, "error": "body 必须是 JSON 对象"})
 
-        text = str(data.get("text") or "").strip()
+        # content 是正文，兼容旧字段 text
+        text = str(data.get("content") if data.get("content") is not None
+                   else data.get("text") or "").strip()
+        title = str(data.get("title") or "").strip()
         imgs = data.get("images")
         if imgs is None:
             imgs = [data["image"]] if data.get("image") else []
@@ -4568,17 +4608,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._json_reply(400, {"ok": False, "error": "images 必须是数组"})
         imgs = [str(x).strip() for x in imgs if str(x or "").strip()]
         if not text and not imgs:
-            return self._json_reply(400, {"ok": False, "error": "text 和 image/images 至少给一个"})
+            return self._json_reply(400, {"ok": False, "error": "content 和 images 至少给一个"})
         if len(text) > WEBHOOK_MAX_CHARS:
             return self._json_reply(400, {"ok": False,
-                                          "error": f"text 最长 {WEBHOOK_MAX_CHARS} 字"})
+                                          "error": f"content 最长 {WEBHOOK_MAX_CHARS} 字"})
+        if len(title) > WEBHOOK_MAX_TITLE:
+            return self._json_reply(400, {"ok": False,
+                                          "error": f"title 最长 {WEBHOOK_MAX_TITLE} 字"})
         if len(imgs) > WEBHOOK_MAX_IMAGES:
             return self._json_reply(400, {"ok": False,
                                           "error": f"一次最多 {WEBHOOK_MAX_IMAGES} 张图"})
 
-        bot.submit({"post_type": "webhook_deliver", "group_id": gid,
-                    "text": text, "images": imgs, "time": time.time()})
-        print(f"  [webhook] 已入队 → 群{gid}｜文字{len(text)}字 + {len(imgs)}张图")
+        delay = webhook_delay(data.get("targetTime"))
+        ev = {"post_type": "webhook_deliver", "group_id": gid,
+              "title": title, "text": text, "images": imgs, "time": time.time()}
+        if delay is not None and delay > 0:
+            bot.submit_later(ev, delay)
+            print(f"  [webhook] 定时入队 → 群{gid}｜{delay:.0f}秒后｜"
+                  f"标题{len(title)}字 正文{len(text)}字 + {len(imgs)}张图")
+            return self._json_reply(200, {"ok": True, "queued": True, "group": gid,
+                                          "scheduled_in": int(delay)})
+        bot.submit(ev)
+        print(f"  [webhook] 已入队 → 群{gid}｜"
+              f"标题{len(title)}字 正文{len(text)}字 + {len(imgs)}张图")
         return self._json_reply(200, {"ok": True, "queued": True, "group": gid})
 
     def do_POST(self):

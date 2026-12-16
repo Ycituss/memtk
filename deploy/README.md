@@ -344,32 +344,44 @@ print(c.execute('select count(*) from memories').fetchone()[0])
 ### 用 webhook 往群里发消息（1.20 起）
 
 脚本/定时任务可以 POST 到机器人，让它把**文字和图片**发到指定群，两者可同时给，
-会在同一条消息里发出。每个群一把独立 token，互相不知道对方的地址，
-也不用把群号暴露给调用方。
+会在同一条消息里发出；还能带标题、指定发送时间点。每个群一把独立 token，
+互相不知道对方的地址，也不用把群号暴露给调用方。
 
 1. 私聊机器人：`#webhook 生成 751244359`，它会回一把 token（只显示这一次，忘了就重生成）。
 2. 打开总开关：`#webhook 开`（默认关）。
 3. 调用（qqchat 的 HTTP 端口是 8080，跟收 NapCat 上报同一个端口）：
 
 ```bash
-# 文字
+# 文字（content 是正文；旧字段 text 仍兼容）
 curl -X POST http://服务器:8080/webhook/<token> \
   -H 'Content-Type: application/json' \
-  -d '{"text":"服务器磁盘快满了"}'
+  -d '{"content":"服务器磁盘快满了"}'
 
-# 图片（公网 URL / base64:// / data:image/png;base64,... 三种都行）
+# 标题 + 正文（标题放开头，与正文之间空一行；title 为空就不空行）
 curl -X POST http://服务器:8080/webhook/<token> \
   -H 'Content-Type: application/json' \
-  -d '{"text":"今天的图", "image":"https://example.com/a.png"}'
+  -d '{"title":"今日菜价","content":"先看这一栏"}'
 
-# 多张图 + 文字
+# 图片（公网 URL / base64:// / data:image/png;base64,... 三种都行）+ 正文
 curl -X POST http://服务器:8080/webhook/<token> \
   -H 'Content-Type: application/json' \
-  -d '{"text":"看图", "images":["https://x/a.png","base64://iVBOR..."]}'
+  -d '{"content":"今天的图", "images":["https://x/a.png","base64://iVBOR..."]}'
+
+# 定时发送（targetTime 到秒，本地时间；不传=立即发）
+curl -X POST http://服务器:8080/webhook/<token> \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"早上好","targetTime":"20261216090000"}'
 ```
 
-成功回 `{"ok":true,"queued":true,"group":"751244359"}`（表示已进发送队列，不是已发到群）；
-token 无效回 401，没开开关回 503，参数错回 400。一次最多 5 张图、文字 2000 字。
+**参数**：`content`（正文，兼容旧名 `text`）与 `images` 至少给一个、也可同时给；
+`title` 可选（≤200 字，放开头与正文空一行，不传或为空不空行）；
+`targetTime` 可选，格式 `YYYYMMDDHHMMSS`（如 `20261216090000` = 2026-12-16 09:00:00，
+按**服务器本地时间**），到点才发送：格式写错当没传、时间点已过也立即发。
+定时用内存里的独立计时器，**机器人重启会丢掉尚未触发的定时**（长提前量慎用）。
+
+成功回 `{"ok":true,"queued":true,"group":"751244359"}`（表示已受理进队列，不是已发到群；
+定时成功还多一个 `scheduled_in` 秒数）；token 无效回 401，没开开关回 503，参数错回 400。
+正文 ≤2000 字、标题 ≤200 字、一次最多 5 张图。
 
 **端口怎么打通（重要）**：默认 compose 里 qqchat 的 8080 **只监听 docker 内网、没映射到宿主机**，
 这是刻意的（不暴露公网）。两种场景：
