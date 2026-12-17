@@ -147,6 +147,10 @@ SET_KEYS = {
     "开口间隔": "persona.snack_talk_gap_min",
     # 白饭组剩下的英文项：这些原来只能写全路径，#可调 里显示成英文没法用
     "饭量起点": "persona.bowl_start", "投喂间隔": "persona.feed_gap_s",
+    # 连续投喂应对（1.27）。一个词一个配置点，别和「投喂间隔」混。
+    "投喂应对": "persona.feed_scene_enabled", "连喂开关": "persona.feed_scene_enabled",
+    "吃撑阈值": "persona.feed_full_ratio", "连喂次数": "persona.feed_again_n",
+    "连喂窗口": "persona.feed_again_window_s", "投喂去重": "persona.feed_dedup",
     "随口投喂": "persona.feed_text", "每句扣饭": "persona.per_reply",
     "夜里起": "persona.night_from", "夜里止": "persona.night_to",
     "偷吃最少": "persona.snack_amount_min", "偷吃最多": "persona.snack_amount_max",
@@ -292,6 +296,8 @@ TUNABLE_DESC = {
     "portrait.inject": "是否把画像注入提示词（记归记）",
     "portrait.self_enabled": "是否让模型定期总结自己的处境",
     "persona.bowl_affects": "白饭多少要不要影响语气",
+    "persona.feed_scene_enabled": "连续投喂/碗满/喂太急时改用短话回应（不扣饭）",
+    "persona.feed_dedup": "单次投喂回复和上次太像时换一句",
     "persona.snack_enabled": "饿着没人喂时是否自己加饭",
     "persona.snack_talk_llm": "偷吃台词让模型现编还是从本地池抽",
     "energy.enabled": "精力系统是否生效",

@@ -53,6 +53,7 @@ import os
 import queue
 import random
 import base64
+import difflib
 from contextlib import contextmanager
 import re
 import signal
@@ -381,6 +382,60 @@ CUTE_SNACK_LINES = (
 # 两池子按性格档二选一。测试要能一眼看出「现在用的是哪一套」，所以留个
 # 只读入口，而不是在抽取函数里再判断一次。
 SNACK_POOLS = {"cute": CUTE_SNACK_LINES, "tsundere": SNEAK_LINES}
+
+# 连续投喂的应对（1.27）。原来不管被喂第几次、碗满没满、喂太急没急，
+# 全都走模型吐「谢谢投喂…肚子圆滚滚…尾巴晃」，同一个人连刷就是复读机。
+# 三档情境各自一句短话直发（零模型、不扣饭），随机抽、避免连着重复：
+#   hurry 喂太急：feed_gap 内又喂，本来就没加碗，回一句挡回去；
+#   full  碗快满：饭快到上限，回「吃不下」而不是继续谢；
+#   again 同一人被连喂够次数：回一句带点亲昵的「又是你」。
+FEED_HURRY_LINES = (
+    "哎哎，刚吃过呢，别急着塞",
+    "慢点慢点，嘴里的还没咽下去",
+    "这才刚喂过呀，我肚子里还有的",
+    "稍等稍等，上一口还没消化",
+    "别急别急，我是真吃不下这么快",
+    "喂这么勤，当我是米袋啦",
+    "刚那一口还热着呢，缓缓",
+    "停停，我这小胃要罢工了",
+)
+
+FEED_FULL_LINES = (
+    "不行啦，肚子圆成球了，真塞不进了",
+    "再喂就要变成球滚走了",
+    "吃撑了吃撑了，缓一缓成吗",
+    "这碗我是真端不动了，嘿嘿",
+    "满了满了，再吃要撑破肚皮啦",
+    "今天这一顿够我躺半天了",
+    "肚子已经在抗议了，饶了我吧",
+    "碗都堆到下巴了，先收一收",
+)
+
+FEED_AGAIN_LINES = (
+    "又是你呀，今天第几回啦",
+    "怎么老是你喂我，怪不好意思的",
+    "你这是打算把我喂胖吧",
+    "又来，我这尾巴都摇不过来了",
+    "认得你，投喂专业户又上线了",
+    "你喂上瘾了，我都数不清几碗了",
+    "还是你，我都吃饱了你还在喂",
+    "你这投喂 KPI 也太卷了",
+)
+
+FEED_SCENE_POOLS = {"hurry": FEED_HURRY_LINES, "full": FEED_FULL_LINES,
+                    "again": FEED_AGAIN_LINES}
+
+# 单次投喂给模型的随机参考句，跟偷吃那池子同一套思路：写死两句模型十次
+# 有八次照抄，给几句让它「换个说法」才不会连着喂连着同一句。
+FEED_THANKS_REFS = (
+    "谢谢投喂！这碗我收下啦",
+    "嘿，又有白饭进账，美滋滋",
+    "被喂饱了，尾巴忍不住晃",
+    "好耶，是白饭！我开动了",
+    "有人惦记着饭碗，幸福",
+    "吃饱饱，开心得转圈圈",
+    "这一口下去，力气又回来了",
+)
 
 # 一句话「说完了」的收尾字符。连发合并靠它判断「这条一眼就是整句」——
 # 有收尾标点且不算太短的，不用等静默窗口，直接回。
@@ -944,6 +999,12 @@ class Bot:
         # 留住最近 6 条就能保证短时间内不会撞车。
         self._sneak_recent: deque = deque(maxlen=6)
         self._mimic_recent: deque = deque(maxlen=5)
+        # 投喂分档应对（1.27）：每个 gid 记「各档最近用过哪句」防连着重复，
+        # 以及「最近几句投喂回复」给单次投喂去重用。都是当下状态，重启即忘。
+        self._feed_pool_recent: dict[str, deque] = {}
+        self._feed_thanks_recent: dict[str, deque] = {}
+        # 同一人在窗口内投喂成功几次 → 判「又喂」档。 gid → {qq: deque(时间戳)}
+        self._feed_by: dict[str, dict[str, deque]] = {}
         # 表情包：最近用过的编号（避免连着两张一样），以及每群的发送时间和计数
         self._meme_recent: deque = deque(maxlen=8)
         self._meme_hist: dict[str, list[float]] = {}          # 平时（回复/接话）
@@ -3684,7 +3745,10 @@ class Bot:
         # 不并的话，他补的第二句没 @，就会被当成「新话题」丢掉，
         # 前面等的那两秒等于白等。
         pkey = (str(gid), str(qq))
-        if pkey in self.pending and text and not fed:
+        # 投喂意图（含太急被挡的）不进合并槽：它要么即时道谢、要么即时
+        # 回一句「别急」，都不是「等人把话说完」的那类补充。原来太急的
+        # #投喂 fed=0 被并进去，最后当普通聊天回、还倒扣一碗。
+        if pkey in self.pending and text and not fed and not getattr(self, "_feed_hurry", False):
             prev = self.pending[pkey]
             if at_me:
                 self._echo_break(gid)
@@ -3727,7 +3791,21 @@ class Bot:
         elif fed:
             # 投喂即时回，不进合并槽：谢谢是即时的，等两秒反而显得迟钝。
             self._echo_break(gid)
+            # 1.27：连喂 / 碗满时不用模型反复道谢，分档直发一句短话。
+            # 命中就结束；普通单次投喂照旧走 answer(feed)。
+            scene = self.feed_scene(gid, qq, ts)
+            if scene:
+                if self.feed_scene_reply(gid, scene, ts):
+                    self.last_reply[(gid, qq)] = time.time()
+                return
             if self.answer(gid, qq, nick_now, text, mid, "feed", fed, wrote_mid):
+                self.last_reply[(gid, qq)] = time.time()
+            return
+        elif getattr(self, "_feed_hurry", False):
+            # 喂太急（gap 内，本轮没加碗）：原来 fed=0 会掉进下面的 follow
+            # 被合并，最后模型还当投喂谢一句、倒扣一碗（日志真实踩过）。
+            # 现在单独挡下来，回一句「别急」，同样不扣饭不进模型。
+            if self.feed_scene_reply(gid, "hurry", ts):
                 self.last_reply[(gid, qq)] = time.time()
             return
         elif self.try_echo(gid, text, ts):
@@ -3845,8 +3923,13 @@ class Bot:
         """识别投喂，返回实际加了几碗（0 = 这次没喂）。
 
         两种力度：#投喂 是命令形态，加得多；聊天里顺口提到加得少。
-        同一个人 60 秒内只能喂一次（persona.feed 里挡），否则连发十句就刷满了。
+        同一个人 feed_gap_s 秒内只能喂一次，否则连发十句就刷满了。
+
+        1.27 起顺带记两件给 handle 用的当下状态（单线程串行，无并发问题）：
+          · self._feed_hurry：这次是投喂意图但被间隔挡了（没加碗）；
+          · self._feed_by：同人窗口内成功投喂的时间戳，给「又喂」档用。
         """
+        self._feed_hurry = False
         t = (text or "").strip()
         if not t:
             return 0.0
@@ -3860,10 +3943,108 @@ class Bot:
             return 0.0
         bowl, ok = self.persona.feed(gid, amount, qq=qq, now=now)
         if not ok:
-            print(f"  [feed] {nick or qq} 投喂太急（60 秒内已喂过），忽略")
+            # 文案里别写死 60：feed_gap_s 是可以 #设置 投喂间隔 改的，
+            # 用户设成 10 秒后日志还在喊「60 秒内」会让人以为设置没生效
+            # （真实踩过）。显示真实间隔，排查才有意义。
+            gap = float(self.cfg.get("persona.feed_gap_s", 60) or 0)
+            self._feed_hurry = True
+            print(f"  [feed] {nick or qq} 投喂太急（{gap:g} 秒内已喂过），忽略")
             return 0.0
         print(f"  [feed] {nick or qq} 投喂 +{amount:g} 碗 → {bowl:g}/{self.cfg.get('persona.bowl_max', 40)}")
+        # 记这个人在窗口内投喂成功几次，给「又是你」档用。只留窗口内的，
+        # 防长期运行攒成大对象。
+        win = float(self.cfg.get("persona.feed_again_window_s", 600) or 0)
+        if win > 0 and qq:
+            dq = self._feed_by.setdefault(str(gid), {}).setdefault(str(qq), deque())
+            dq.append(now)
+            while dq and now - dq[0] > win:
+                dq.popleft()
         return amount
+
+    def feed_scene(self, gid: str, qq: str, now: float) -> str:
+        """这次投喂属于哪一档：hurry（喂太急）/ full（碗快满）/ again（连喂多次）。
+
+        前提：detect_feed 本次真的认出是投喂（_feed_hurry 或 _feed_by 有动静），
+        由 handle 在调用 detect_feed 之后进来问。返回空串 = 普通单次投喂，
+        照旧走模型道谢。三档从急到缓判，命中一个就停：
+          · hurry：被间隔挡了、根本没加碗——回一句挡回去，别当投喂谢；
+          · full：碗到上限附近（feed_full_ratio×上限），回「吃不下」；
+          · again：同一人在窗口内喂够 N 次，回「又是你」。
+        开关 persona.feed_scene_enabled，默认开。
+        """
+        if not self.cfg.get("persona.feed_scene_enabled", True):
+            return ""
+        if getattr(self, "_feed_hurry", False):
+            return "hurry"
+        cap = float(self.cfg.get("persona.bowl_max", 40) or 0)
+        bowl = self.persona.bowl_state(gid, now)[0]
+        ratio = float(self.cfg.get("persona.feed_full_ratio", 0.9) or 0)
+        if cap > 0 and ratio > 0 and bowl >= cap * ratio:
+            return "full"
+        win = float(self.cfg.get("persona.feed_again_window_s", 600) or 0)
+        need = max(2, int(self.cfg.get("persona.feed_again_n", 3) or 0))
+        dq = (self._feed_by.get(str(gid)) or {}).get(str(qq)) or ()
+        if win > 0 and sum(1 for t in dq if now - t <= win) >= need:
+            return "again"
+        return ""
+
+    def pick_feed_line(self, gid: str, scene: str) -> str:
+        """从该档话术池抽一句没在最近用过的，避免连着两次投喂说同一句。"""
+        pool = FEED_SCENE_POOLS.get(scene) or ()
+        if not pool:
+            return ""
+        key = f"{gid}:{scene}"
+        recent = self._feed_pool_recent.get(key)
+        if recent is None:
+            recent = deque(maxlen=4)
+            self._feed_pool_recent[key] = recent
+        cand = [x for x in pool if x not in recent]
+        if not cand:
+            recent.clear()
+            cand = list(pool)
+        line = random.choice(cand)
+        recent.append(line)
+        return line
+
+    def feed_scene_reply(self, gid: str, scene: str, now: float) -> bool:
+        """分档短话直发：不引用、不进 ctx、不入库、不扣饭、不占主动额度。
+
+        和 try_mimic 一样是「旁白」性质的一句话——它只是对这次投喂的即时反应，
+        不该混进模型上下文诱导下一轮照抄，也不该触发被复读识别。
+        """
+        line = self.pick_feed_line(gid, scene)
+        if not line:
+            return False
+        rid = self.reply(gid, line, quote=False, record_line=False)
+        if not rid:
+            return False
+        print(f"  [feed:{scene}] {line}（直发，零模型不扣饭）")
+        return True
+
+    def feed_thanks_refs(self, gid: str, n: int = 3) -> str:
+        """给单次投喂的 prompt 塞几句随机参考，模型才不会每次都同一句。"""
+        recent = self._feed_thanks_recent.get(str(gid)) or ()
+        pool = [x for x in FEED_THANKS_REFS if x not in recent] or list(FEED_THANKS_REFS)
+        if len(pool) <= n:
+            picked = pool
+        else:
+            picked = random.sample(pool, n)
+        return "、".join(f"「{x}」" for x in picked)
+
+    def feed_reply_note(self, gid: str, text: str) -> None:
+        """记一句发出去的投喂回复，给下次去重用。"""
+        dq = self._feed_thanks_recent.setdefault(str(gid), deque(maxlen=8))
+        dq.append(text)
+
+    def feed_reply_too_similar(self, gid: str, text: str) -> bool:
+        """这句投喂回复是不是和最近的几乎一样（去重用）。"""
+        t = (text or "").strip()
+        for prev in self._feed_thanks_recent.get(str(gid), ()):
+            if t == prev:
+                return True
+            if difflib.SequenceMatcher(None, t, prev).ratio() >= 0.82:
+                return True
+        return False
 
     # ── 复读（+1）────────────────────────────────────────
     def _echo_break(self, gid: str) -> None:
@@ -4443,6 +4624,13 @@ class Bot:
 
         if mode == "feed":
             user = f"{tag} 投喂了你 {fed:g} 碗白饭。你现在：{status}。"
+            # 1.27：原来只有这句事实，同一个人连喂十几次 prompt 几乎一样，
+            # 模型就反复吐「谢谢投喂…肚子圆滚滚…尾巴晃」。给几句随机参考、
+            # 明确要求换说法；发出去那句还会进 recent，下次太像就换池子句。
+            if self.cfg.get("persona.feed_dedup", True):
+                user += (f"\n像被喂饱那样谢一句就行，换种说法别照抄，"
+                         f"参考语气（**别照抄**）：{self.feed_thanks_refs(gid)}。"
+                         f"一两句、口语、别报碗数。")
         elif mode == "chatter":
             user = (f"上面是群里刚在聊的。{tag} 刚说：{text}\n"
                     f"你被这句话吸引，自己冒出来接一句。")
@@ -4625,6 +4813,17 @@ class Bot:
                                        quote=self._quote_on(mode, txt, gid)))
             print("  [llm] 返回空文本，这次不发")
             return False
+        # 1.27 投喂去重：模型偶尔还是照抄上次那句（prompt 里已经要求换说法，
+        # 这里是兜底）。太像就换一句池子里的参考话，保证连着喂不会复读同一句。
+        if (mode == "feed" and self.cfg.get("persona.feed_dedup", True)
+                and self.feed_reply_too_similar(gid, ans_text)):
+            refs = [x for x in FEED_THANKS_REFS
+                    if not self.feed_reply_too_similar(gid, x)]
+            if refs:
+                ans_text = random.choice(refs)
+                print(f"  [feed:dedup] 和上次太像，换成：{ans_text}")
+        if mode == "feed":
+            self.feed_reply_note(gid, ans_text)
         # 偶尔用一张表情包代替这句话。放在发文字之前判断：图发出去了就不该
         # 再补一条同义的文字，那样等于一句话说两遍。
         stem = self.maybe_meme(gid, mode, ans_text)

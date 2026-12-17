@@ -130,6 +130,16 @@ DEFAULTS = {
         "feed_command": 10,  # #投喂 加几碗
         "feed_text": 3,      # 聊天里顺口提到投喂，加几碗
         "feed_gap_s": 60,    # 同一人投喂的最小间隔秒，防连点刷饭
+        # 连续投喂应对（1.27）：原来不管第几次、满没满，全走模型吐「谢谢投喂
+        # 肚子圆滚滚」，同一个人连刷就是复读机。现在三档情境直发一句短话，
+        # 零模型不扣饭；普通单次投喂仍走模型，但加随机参考+输出去重。
+        # 这些只是代码默认值——服务器 /data/bot_config.json 里设过的值
+        # （比如 feed_gap_s=10）运行时优先，打包不会覆盖服务器的配置。
+        "feed_scene_enabled": True,   # 分档应对总开关
+        "feed_full_ratio": 0.9,       # 碗到上限的 90% 算「快满」，回吃不下
+        "feed_again_n": 3,            # 同一人窗口内喂够几次算「又喂」
+        "feed_again_window_s": 600,   # 连喂计数窗口（秒）
+        "feed_dedup": True,           # 单次投喂回复和最近太像就换一句
         # 情绪坐标（valence/arousal）回归静息点的半衰期。45 分钟意味着
         # 「被夸一下」大概一节课就淡掉，不会一整天都雀跃。0 = 不回归。
         "va_half_life_min": 45,
@@ -509,6 +519,10 @@ NUM_RULES = {
     "persona.feed_command": (int, 0, 99, "命令投喂加饭"),
     "persona.feed_text": (int, 0, 99, "随口投喂加饭"),
     "persona.feed_gap_s": (int, 0, 3600, "同一人投喂间隔秒"),
+    "persona.feed_full_ratio": (float, 0.1, 1.0, "碗到几成算吃撑"),
+    "persona.feed_again_n": (int, 2, 20, "连喂几次算又喂"),
+    "persona.feed_again_window_s": (int, 60, 7200, "连喂计数窗口秒"),
+
     "energy.start": (float, 0.0, 1.0, "初始精力"),
     "energy.per_msg": (float, 0.0, 1.0, "每条消息恢复的精力"),
     "energy.per_reply": (float, 0.0, 2.0, "每句话消耗的精力"),
@@ -586,6 +600,7 @@ BOOL_PATHS = ("billing.enabled", "billing.balance_check", "webhook.enabled",
               "chatter.echo_enabled", "chatter.mimic_enabled", "chatter.quiet_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",
               "persona.bowl_affects", "persona.snack_enabled",
+              "persona.feed_scene_enabled", "persona.feed_dedup",
               "persona.snack_talk_llm",
               "energy.enabled", "merge.enabled", "meme.enabled", "meme.story_online",
               "vision.enabled", "vision.describe",
