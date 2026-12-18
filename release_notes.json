@@ -2,6 +2,12 @@
   "_note": "私聊 #版本 读取本文件展示最近版本的新功能简介。每次发版同步更新：与 docs/memtk-功能树图.html 的迭代记录同源，版本/日期/改动对齐 VERSION 与 git log。",
   "versions": [
     {
+      "v": "1.28.0",
+      "date": "12-18",
+      "title": "webhook 发送格式有独立指令了",
+      "brief": "新增 #webhook 格式（别名 说明/用法/format/help）：专门讲清发送格式——图片 base64 只认 data:image/png;base64,...（或 jpeg 等 data:image/...;base64,），裸 base64: 前缀不支持；含图片 URL、[#编号]表情包、[@qq号]@人、title/targetTime 定时、字数图片上限和可复制例子。修掉原来 #webhook 生成提示里写的裸 base64:...（照着填会被静默丢弃），生成提示改为引导看格式指令。"
+    },
+    {
       "v": "1.27.0",
       "date": "12-17",
       "title": "连续投喂不再复读，分档回应",

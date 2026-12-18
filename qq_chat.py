@@ -4989,7 +4989,10 @@ class Handler(BaseHTTPRequestHandler):
         """外部脚本往指定群发文字/图片，可标题、可定时。
 
         POST /webhook/<token>，body 是 JSON：
-          {"content":"正文", "images":["url1","base64:..."]}   # content/images 至少给一个
+          {"content":"正文", "images":["https://x/a.png","data:image/png;base64,...","[#3114]"]}
+                                                              # content/images 至少给一个；
+                                                              # base64 图片只认 data:...;base64,，
+                                                              # 裸 base64: 前缀不认
           {"title":"标题", "content":"正文"}                   # 标题与正文间空一行
           {"content":"9点发", "targetTime":"20261216090000"}   # 定时到秒
         · content（兼容旧名 text）与 images 至少一个，可同时给（同一条图文消息）。

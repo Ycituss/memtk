@@ -102,7 +102,8 @@ for line in r.splitlines():
     if line.startswith("URL："):
         full_tok = line.split("/webhook/", 1)[1].strip()
 ok(full_tok == cfg.webhook_tokens()[GID], "完整 URL 里的 token 与配置一致", r)
-ok("[@2799282971]" in r and "[#3114]" in r, "生成文案带 @人 与表情包用法", r)
+ok("#webhook 格式" in r, "生成提示引导去看格式指令", r)
+ok("base64:..." not in r, "生成提示不再写裸 base64:...（误导写法已修）", r)
 r = ad.run(ADMIN, "#设置 webhook地址 hook.example.com", private=True)
 ok("要以 http" in r and cfg.get("webhook.base_url") == "https://hook.example.com",
    "非法地址设置被拒、原值保留", r + " | " + str(cfg.get("webhook.base_url")))
@@ -343,6 +344,27 @@ ok(bot.webhook_member_in_group(GID, QQ1) is False, "data:null → 不在群")
 bot.api_call = lambda action, **kw: None
 ok(bot.webhook_member_in_group(GID, QQ1) is False, "网络失败/异常 → 不在群")
 bot.api_call = orig_api
+
+print("\n9. #webhook 格式 —— 独立发送格式指令")
+# 群里、私聊都能看（不含明文 token）
+fmt_g = ad.run(ADMIN, "#webhook 格式", gid=GID, private=False)
+fmt_p = ad.run(ADMIN, "#webhook 格式", private=True)
+ok(fmt_g and fmt_p and fmt_g == fmt_p, "格式指令群里私聊都返回、内容一致")
+ok("POST" in fmt_p and "JSON" in fmt_p, "讲清 POST + JSON")
+ok("data:image/png;base64" in fmt_p, "图片 base64 明确写 data:image/png;base64,...")
+ok("裸 \"base64:...\" 不认" in fmt_p, "点明裸 base64:... 不支持")
+ok("data:image/jpeg;base64" in fmt_p, "说明 jpg 等其他类型写法")
+ok("https://example.com/a.png" in fmt_p, "给出图片 URL 写法")
+ok("[#3114]" in fmt_p and "[@123456]" in fmt_p, "给出表情包与 @人写法")
+ok("targetTime" in fmt_p and "YYYYMMDDHHMMSS" in fmt_p, "定时字段与格式说明")
+ok("content" in fmt_p and "images" in fmt_p and "title" in fmt_p, "三个 body 字段齐全")
+ok("≤2000 字" in fmt_p and "≤5 张图" in fmt_p, "字数/图片上限说明")
+ok('"content":"主线更新了 [@123456] 快看"' in fmt_p, "给出可复制的图文例子")
+# 别名都能命中
+for kw in ("说明", "用法", "format", "help", "?"):
+    ok(ad.run(ADMIN, f"#webhook {kw}", private=True) == fmt_p, f"别名 #{kw} 命中格式说明")
+# 格式指令本身不含 token 明文
+ok(TOKEN not in fmt_p, "格式说明不泄 token 明文")
 
 print()
 if fails:

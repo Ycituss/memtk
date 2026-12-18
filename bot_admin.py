@@ -367,7 +367,8 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 #群 听 加 123456   加只听群（照记不发言）；#群 听 删 123456 / #群 听 列出
 #管理        列出管理号；#管理 123456 只留一个 / #管理 加 / #管理 删
 #记录 开 / 关   是否写进记忆库；#记录 全部 / 仅at 记哪些消息
-#webhook     群消息推送：列表/生成 群号/删除 群号/开/关（外部 POST 发文字+图片，可加标题/定时）
+#webhook     群消息推送：格式（发什么 JSON）/列表/生成 群号/删除 群号/开/关
+             #webhook 格式   看完整发送格式要求（图片 base64 只认 data:image/png;base64,...）
              #设置 webhook地址 https://域名  设置公网地址，生成时给完整 URL
 #人物        说话最多的人（私聊默认主群，可带群号）；#人物 张三 看详情
 #人物 称呼    登记过的叫法；#人物 称呼 加 老张 123456 / 删 老张
@@ -1724,13 +1725,49 @@ class Admin:
         base = str(self.cfg.get("webhook.base_url") or "").strip().rstrip("/")
         return f"{base}/webhook/{token}" if base else f"/webhook/{token}"
 
+    def _webhook_format_text(self) -> str:
+        """webhook 发送格式说明（不含 token 明文，群里私聊都能给）。
+
+        独立成方法是为了让「#webhook 格式」和生成成功后的提示用同一份口径：
+        曾经生成提示里写「base64:...」，但投递端只认 data:image/...;base64,，
+        照着提示填的图片会被静默丢弃，排查半天。格式只讲代码真正支持的那一种。
+        """
+        return "\n".join([
+            "webhook 发送格式：POST 下面的地址，body 是 JSON。",
+            f"地址：{self._webhook_url('<token>')}",
+            "  （token 私聊 #webhook 生成 群号 拿；#webhook 列表 看脱敏列表）",
+            "",
+            "body 字段：",
+            "  content    正文（兼容旧名 text）；与 images 至少一个，可同时给",
+            "  title      标题可选，≤200 字，有正文时标题与正文之间空一行",
+            "  images     图片数组可选，一次 ≤5 张，每项三种写法：",
+            "    · 图片地址  \"https://example.com/a.png\"",
+            "    · base64 图片（唯一认的写法）：\"data:image/png;base64,iVBOR...\"",
+            "      —— 必须是 data:image/...;base64, 开头；裸 \"base64:...\" 不认。",
+            "      jpg 写 \"data:image/jpeg;base64,...\"，其余图片类型同理。",
+            "    · 站内表情包 \"[#3114]\"（编号即表情包编号，可和图片混排）",
+            "  targetTime 可选，定时到秒 YYYYMMDDHHMMSS 本地时间；写错或已过=立即发",
+            "",
+            "正文里 [@qq号] 会 @ 那个人（不在群里就整段去掉、不占位）。",
+            "正文 ≤2000 字、标题 ≤200 字、一次 ≤5 张图。",
+            "",
+            "例子：",
+            '  {"content":"主线更新了 [@123456] 快看",',
+            '   "images":["data:image/png;base64,iVBOR...","[#3114]"]}',
+            '  {"title":"日报","content":"今天的瓜",',
+            '   "targetTime":"20261219090000"}',
+        ])
+
     def _webhook(self, args: list[str], gid: str = "", private: bool = False) -> str:
         """#webhook —— 管理每群的发消息 token（明文只在私聊里给）。
 
-        子命令：列表 / 生成 [群号] / 删除 [群号] / 开 / 关。
+        子命令：格式 / 列表 / 生成 [群号] / 删除 [群号] / 开 / 关。
         群号省略时：群里发就用当前群，私聊里用主群（_qgid 的口径）。
         """
         sub = (args[0].lower() if args else "列表")
+        # 格式说明不含 token 明文，群里私聊都能看，放在私聊校验之前。
+        if sub in ("格式", "说明", "用法", "format", "help", "?"):
+            return self._webhook_format_text()
         if sub in ("生成", "新建", "重置", "new", "gen") and not private:
             return "生成 token 只接受私聊：群里发出来所有人都能看见，等于把钥匙当众公布。\n私聊我发「#webhook 生成 群号」就行。"
         tokens = self.cfg.webhook_tokens()
@@ -1757,17 +1794,10 @@ class Admin:
                 self.cfg.put("webhook.tokens", t)
                 return (f"群 {target} 的 webhook token：{tok}\n"
                         f"URL：{self._webhook_url(tok)}\n"
-                        f"调用：POST 上面这个 URL，JSON body：\n"
-                        f"  {{\"content\":\"正文\",\"images\":[\"https://…\",\"base64:...\"]}}\n"
-                        f"  {{\"title\":\"标题\",\"content\":\"正文\"}}  ← 标题与正文间空一行\n"
-                        f"  {{\"content\":\"正文\",\"targetTime\":\"20261216090000\"}}  ← 定时到秒\n"
-                        f"  {{\"content\":\"有事 [@2799282971] 看下\",\"images\":[\"[#3114]\"]}}\n"
-                        f"content(兼容旧名text)和images至少给一个、可同时给；\n"
-                        f"title/targetTime 都可选：title 空则不空行，"
-                        f"targetTime 格式 YYYYMMDDHHMMSS 本地时间、写错或已过就立即发。\n"
-                        f"正文里 [@qq号] 会 @ 这个人（不在群里就自动去掉、不占位）；\n"
-                        f"images 里 [#编号] 发站上表情包（如 [#3114]，可和图片混排）。\n"
-                        f"正文 ≤2000 字、标题 ≤200 字、一次 ≤5 张图\n"
+                        f"POST 上面这个 URL，JSON body。发送格式（字段/图片/@人/定时/例子）"
+                        f"发「#webhook 格式」看完整说明。\n"
+                        f"最短一例：{{\"content\":\"正文\"}}；带图用 "
+                        f"{{\"content\":\"正文\",\"images\":[\"data:image/png;base64,...\"]}}\n"
                         f"（token 只在这条里给，#webhook 列表不显示明文；"
                         f"改地址发 #设置 webhook地址 https://你的域名）")
 
@@ -1801,13 +1831,8 @@ class Admin:
             for g, t in sorted(items.items()):
                 lines.append(f"  群 {g}：{mask_key(t)}")
             lines.append("（明文只在我生成时给一次；忘了就 #webhook 重置 群号 换一把）")
-        lines.append(f"用法：POST {self._webhook_url('<token>')}，JSON body：")
-        lines.append('  {"content":"正文","images":["url1","data:image/png;base64,..."]}')
-        lines.append('  {"title":"标题","content":"正文","targetTime":"20261216090000"}')
-        lines.append('  {"content":"[@2799282971] 看下","images":["[#3114]"]}')
-        lines.append('  content(旧名text)与images至少给一个、可同发；title/targetTime 可选')
-        lines.append('  正文 [@qq号] @人（不在群里自动去掉）；images [#编号] 发表情包')
-        lines.append('  正文≤2000字 标题≤200字 图≤5张；targetTime=YYYYMMDDHHMMSS 本地时间')
+        lines.append(f"用法：POST {self._webhook_url('<token>')}，JSON body：{{\"content\":\"正文\"}}")
+        lines.append('  完整发送格式（图片 base64 / @人 / 表情包 / 定时 / 例子）发「#webhook 格式」')
         base = str(self.cfg.get("webhook.base_url") or "").strip()
         lines.append(f"公网地址：{base or '未设置（只给相对路径）'}"
                      "（#设置 webhook地址 https://你的域名）")
