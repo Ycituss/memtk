@@ -212,6 +212,22 @@ def main() -> int:
                       + (s.stderr or "").strip()[:160])
         except Exception as e:
             print(f"  [pack] GitHub 同步跳过：{type(e).__name__}: {str(e)[:120]}")
+
+    # 发版同步功能树图到个人站仓库（www.ycitus.cn/other/memtk/）。
+    # 同样失败只告警，不影响打包与服务器更新。
+    pages = ROOT / "deploy" / "pages_sync.py"
+    if pages.exists():
+        try:
+            p = subprocess.run([sys.executable, str(pages), "--version", ver],
+                               capture_output=True, text=True, timeout=600,
+                               encoding="utf-8", errors="replace")
+            if p.stdout.strip():
+                print(p.stdout.rstrip())
+            if p.returncode:
+                print("  [pack] 个人站树图同步未完成（不影响本次发版）："
+                      + (p.stderr or "").strip()[:160])
+        except Exception as e:
+            print(f"  [pack] 个人站树图同步跳过：{type(e).__name__}: {str(e)[:120]}")
     return 0
 
 
