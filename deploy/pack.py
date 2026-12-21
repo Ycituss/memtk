@@ -196,6 +196,22 @@ def main() -> int:
         elif t.returncode:
             print("  [pack] 自动触发失败，可私聊 #更新 补触发：" + (t.stderr or "").strip()[:160])
     print("（首次部署用 bootstrap.sh，见 deploy/DEPLOY.md）")
+
+    # 发版同步到公开仓库：提交本地改动并推送。凭据读本机、不进仓库；
+    # 失败只告警，绝不影响已经完成的打包与服务器更新主流程。
+    sync = ROOT / "deploy" / "github_sync.py"
+    if sync.exists():
+        try:
+            s = subprocess.run([sys.executable, str(sync), "--version", ver],
+                               capture_output=True, text=True, timeout=600,
+                               encoding="utf-8", errors="replace")
+            if s.stdout.strip():
+                print(s.stdout.rstrip())
+            if s.returncode:
+                print("  [pack] GitHub 同步未完成（不影响本次发版）："
+                      + (s.stderr or "").strip()[:160])
+        except Exception as e:
+            print(f"  [pack] GitHub 同步跳过：{type(e).__name__}: {str(e)[:120]}")
     return 0
 
 

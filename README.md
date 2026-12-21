@@ -224,7 +224,7 @@ python deploy/pack.py --note "这次改了什么"
 
 更新桥接靠 `/data/update_bridge.json` 文件信箱：机器人容器碰不到宿主机，宿主机 cron 跑 `update_bridge.py watch`，状态机 `pending → running → done/fail → reported`。
 
-**每次发版会同步推送到本仓库**（`main` 分支）。同步脚本读取本地凭据（不进仓库），失败只告警、不影响打包与服务器更新。
+**每次发版会同步推送到本仓库**（`main` 分支）：`pack.py` 打包上传成功后自动调用 `deploy/github_sync.py`，把本地改动提交并推送。凭据从本机凭据文件读取（不进仓库、不打印、不写进 git 配置），一次推不动时逐 commit 重试。同步失败只告警、不影响打包与服务器更新；也可单独跑 `python deploy/github_sync.py` 补推。
 
 > 部署细节、Cloudflare Tunnel 配置、Windows 换行坑、桥接脚本的 Python 3.6 兼容约束，都在 `deploy/` 文档里。
 
