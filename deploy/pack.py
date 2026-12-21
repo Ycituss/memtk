@@ -197,6 +197,20 @@ def main() -> int:
             print("  [pack] 自动触发失败，可私聊 #更新 补触发：" + (t.stderr or "").strip()[:160])
     print("（首次部署用 bootstrap.sh，见 deploy/DEPLOY.md）")
 
+    # 先把 README 树图段的版本号改到本次版本（纯本地文件改动），
+    # 这样下面的 github_sync 提交时就能把它一起带上，不会出现 README 慢一拍。
+    pages = ROOT / "deploy" / "pages_sync.py"
+    if pages.exists():
+        try:
+            r = subprocess.run([sys.executable, str(pages), "--version", ver,
+                                "--readme-only"],
+                               capture_output=True, text=True, timeout=60,
+                               encoding="utf-8", errors="replace")
+            if r.stdout.strip():
+                print(r.stdout.rstrip())
+        except Exception as e:
+            print(f"  [pack] README 版本更新跳过：{type(e).__name__}: {str(e)[:120]}")
+
     # 发版同步到公开仓库：提交本地改动并推送。凭据读本机、不进仓库；
     # 失败只告警，绝不影响已经完成的打包与服务器更新主流程。
     sync = ROOT / "deploy" / "github_sync.py"
@@ -214,8 +228,8 @@ def main() -> int:
             print(f"  [pack] GitHub 同步跳过：{type(e).__name__}: {str(e)[:120]}")
 
     # 发版同步功能树图到个人站仓库（www.ycitus.cn/other/memtk/）。
-    # 同样失败只告警，不影响打包与服务器更新。
-    pages = ROOT / "deploy" / "pages_sync.py"
+    # README 版本行已在最前面 --readme-only 更新并随 github_sync 提交，
+    # 这里只管树图文件。同样失败只告警，不影响打包与服务器更新。
     if pages.exists():
         try:
             p = subprocess.run([sys.executable, str(pages), "--version", ver],

@@ -141,12 +141,23 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="同步功能树图到个人站仓库")
     ap.add_argument("--version", help="版本号（写进 README 标记块）")
     ap.add_argument("--dry-run", action="store_true", help="只检查、不提交不推送")
+    ap.add_argument("--readme-only", action="store_true",
+                    help="只更新 memtk README 的版本行，不碰树图不推送（供 github_sync 之前调用）")
     a = ap.parse_args()
+
+    ver = a.version or (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
+    if a.readme_only:
+        try:
+            changed = update_readme_version(ver)
+            print(f"  [pages] README 版本行：{'已更新' if changed else '已是最新'}（v{ver}）")
+        except Exception as e:
+            print(f"  [pages] README 版本更新异常：{type(e).__name__}: {str(e)[:120]}")
+        return 0
 
     if not PAGES.exists():
         print(f"  [pages] 找不到 Pages 仓库：{PAGES}，跳过")
         return 0
-    ver = a.version or (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
     try:
         tree_changed = sync_tree()
