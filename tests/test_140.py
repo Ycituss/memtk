@@ -20,7 +20,7 @@ import bot_config as B
 import qq_chat as Q
 from persona import Persona
 
-GID = "751244359"
+GID = "966348161"
 SELF = "999999999"
 U1 = "111111112"
 U2 = "222222223"
@@ -281,7 +281,7 @@ from datetime import datetime as _dt
 from persona import TZ as _TZ
 
 P = bot.persona
-G2 = "751244359"
+G2 = "966348161"
 
 
 def _at(y, m, d, h, mi=0):

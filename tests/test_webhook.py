@@ -25,7 +25,7 @@ import bot_admin as A
 import bot_config as B
 import qq_chat as Q
 
-GID = "751244359"
+GID = "966348161"
 SELF = "999999999"
 ADMIN = "100000001"
 TOKEN = "testtoken123"
@@ -79,12 +79,12 @@ ok(not c4.get("webhook.base_url"), "非法 base_url 被清空", str(c4.get("webh
 print("\n2. 管理命令")
 ad = A.Admin(cfg, os.path.join(d, "c.json"))
 r = ad.run(ADMIN, "#webhook 列表", private=True)
-ok("751244359" in r and TOKEN not in r, "列表有群号、不泄明文 token", r)
-r = ad.run(ADMIN, "#webhook 生成 751244359", private=False, gid=GID)
+ok("966348161" in r and TOKEN not in r, "列表有群号、不泄明文 token", r)
+r = ad.run(ADMIN, "#webhook 生成 966348161", private=False, gid=GID)
 ok("只接受私聊" in r, "群里生成被拒", r)
 # 未设 base_url：生成只给相对路径
 cfg.put("webhook.base_url", "")
-r = ad.run(ADMIN, "#webhook 生成 751244359", private=True)
+r = ad.run(ADMIN, "#webhook 生成 966348161", private=True)
 ok(f"URL：/webhook/" in r, "未设地址时给相对路径", r)
 new_tok = ""
 for line in r.splitlines():
@@ -95,7 +95,7 @@ ok(cfg.webhook_gid(new_tok) == GID, "新 token 生效，旧的已换")
 # 设了 base_url：生成给完整 URL
 r = ad.run(ADMIN, "#设置 webhook地址 https://hook.example.com", private=True)
 ok("→ https://hook.example.com" in r, "设置公网地址命令可用", r)
-r = ad.run(ADMIN, "#webhook 生成 751244359", private=True)
+r = ad.run(ADMIN, "#webhook 生成 966348161", private=True)
 ok(f"URL：https://hook.example.com/webhook/" in r, "生成给完整 URL", r)
 full_tok = ""
 for line in r.splitlines():
@@ -108,7 +108,7 @@ r = ad.run(ADMIN, "#设置 webhook地址 hook.example.com", private=True)
 ok("要以 http" in r and cfg.get("webhook.base_url") == "https://hook.example.com",
    "非法地址设置被拒、原值保留", r + " | " + str(cfg.get("webhook.base_url")))
 cfg.put("webhook.base_url", "https://hook.example.com")
-ok(ad.run(ADMIN, "#webhook 删除 751244359", private=True) and
+ok(ad.run(ADMIN, "#webhook 删除 966348161", private=True) and
    not cfg.webhook_tokens(), "删除 token")
 cfg.put("webhook.tokens", {GID: TOKEN})
 ok("已开启" in ad.run(ADMIN, "#webhook 开", private=True), "开")

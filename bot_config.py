@@ -841,7 +841,7 @@ class Config:
 
         gs = d.get("groups")
         if not isinstance(gs, list):
-            errs.append('groups 必须是数组，例如 ["751244359"]')
+            errs.append('groups 必须是数组，例如 ["966348161"]')
         else:
             seen: set[str] = set()
             out: list[str] = []
@@ -860,7 +860,7 @@ class Config:
         # 实际行为看代码顺序，属于最难解释的那种状态。
         lo = d.get("listen_only")
         if not isinstance(lo, list):
-            errs.append('listen_only 必须是数组，例如 ["751244359"]')
+            errs.append('listen_only 必须是数组，例如 ["966348161"]')
         else:
             seen_l: set[str] = set()
             out_l: list[str] = []

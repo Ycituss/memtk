@@ -24,7 +24,7 @@ import bot_config as B
 import qq_chat as Q
 import meme_pack as M
 
-GID = "751244359"
+GID = "966348161"
 ADMIN = "100000001"
 
 fails = []

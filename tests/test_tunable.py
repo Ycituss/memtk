@@ -35,7 +35,7 @@ def ok(cond, name, extra=""):
 d = tempfile.mkdtemp()
 cfg = B.Config.load(os.path.join(d, "c.json"))
 cfg.put("admins", ["100000001"])
-cfg.put("groups", ["751244359"])
+cfg.put("groups", ["966348161"])
 a = BA.Admin(cfg, cfg.path, dry_run=True)
 
 

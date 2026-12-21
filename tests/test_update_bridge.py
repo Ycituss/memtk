@@ -85,7 +85,7 @@ print("\n6b. #更新 指令分派（仅私聊、管理号、走回调）")
 from bot_admin import Admin
 from bot_config import Config
 cf = d / "cfg.json"
-cf.write_text('{"admins":["2082207556"],"groups":["751244359"]}', encoding="utf-8")
+cf.write_text('{"admins":["2082207556"],"groups":["966348161"]}', encoding="utf-8")
 cfg = Config.load(str(cf))
 got = []
 ad = Admin(cfg, str(cf), on_update=lambda qq: (got.append(qq) or "已记下"))

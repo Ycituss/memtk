@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # memtk 首次部署 —— 建目录、放代码、写编排、拉镜像、起容器
 #
-#   bash bootstrap.sh memtk-1.0.0.tar.gz --admin 778592609 --group 751244359
+#   bash bootstrap.sh memtk-1.0.0.tar.gz --admin 778592609 --group 966348161
 #
 # 可选参数：
 #   --admin  <QQ号>       管理号，逗号分隔可填多个；不给就留占位值，之后在 QQ 里改

@@ -25,7 +25,7 @@ import bot_config as B
 import bot_admin as A
 import qq_chat as Q
 
-GID = "751244359"
+GID = "966348161"
 U1 = "1592375385"
 
 fails = []

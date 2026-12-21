@@ -21,7 +21,7 @@
   set MEMKIT_API_KEY=sk-xxx
   set MEMKIT_BASE_URL=https://api.deepseek.com/v1
   set MEMKIT_MODEL=deepseek-flash      （deepseek-chat 已于 2026-07-24 下线）
-  python qq_chat.py --group 751244359 --token <NapCat 的 token>
+  python qq_chat.py --group 966348161 --token <NapCat 的 token>
 
 ── 先验链路（不调模型、不发消息）───────────────────────────
   python qq_chat.py --dry-run --simulate "上次谁说拉线断丝怎么解决的"

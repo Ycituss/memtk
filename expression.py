@@ -517,7 +517,7 @@ def main(argv=None):
         return 0
 
     # learn：scope 决定「从哪批语料学」，gid 决定「学到的东西记在谁名下」。
-    # 两者本来就不同（scope 是 group:bt，gid 是 751244359），混用就会
+    # 两者本来就不同（scope 是 group:bt，gid 是 966348161），混用就会
     # 要么查不到样本、要么学到运行时不会去查的群号上。
     store = M.Store(db)
     if a.scope:

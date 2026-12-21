@@ -26,7 +26,7 @@ import bot_config as B
 import qq_chat as Q
 from persona import Persona, TZ
 
-GID = "751244359"
+GID = "966348161"
 SELF = "999999999"
 
 d = tempfile.mkdtemp()

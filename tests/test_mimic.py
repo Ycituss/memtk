@@ -25,7 +25,7 @@ import bot_config as B
 import bot_admin as A
 import qq_chat as Q
 
-GID = "751244359"
+GID = "966348161"
 SELF = "999999999"
 U1 = "111111112"
 ORIG = "诶诶，怎么真的哭了呀……主线虐是虐，但是哭出来就不好啦，摸摸头。"

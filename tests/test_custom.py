@@ -28,7 +28,7 @@ import customcmd as C
 import qq_chat as Q
 from bot_admin import Admin, VERBS
 
-GID = "751244359"
+GID = "966348161"
 SELF = "999999999"
 ADMIN = "100000001"
 OTHER = "111111112"

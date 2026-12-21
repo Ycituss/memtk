@@ -23,7 +23,7 @@ import bot_config as B
 import qq_chat as Q
 from persona import Persona
 
-GID = "751244359"
+GID = "966348161"
 SELF = "999999999"
 U1 = "111111112"          # 开窗那位
 U2 = "222222223"          # 插话的

@@ -1508,7 +1508,7 @@ class Admin:
 
         if sub in SUB_ADD:
             if not gid:
-                eg = "#群 听 加 751244359" if silent else "#群 加 751244359"
+                eg = "#群 听 加 966348161" if silent else "#群 加 966348161"
                 return f"格式：{eg}"
             if gid in cur():
                 return f"{gid} 已经在{label}里了。"
@@ -1536,7 +1536,7 @@ class Admin:
 
         if sub in SUB_DEL:
             if not gid:
-                eg = "#群 听 删 751244359" if silent else "#群 删 751244359"
+                eg = "#群 听 删 966348161" if silent else "#群 删 966348161"
                 return f"格式：{eg}"
             if gid not in cur():
                 return f"{gid} 本来就不在{label}里。"
@@ -1559,7 +1559,7 @@ class Admin:
     def _pick_num(args: list[str]) -> str:
         """从剩余参数里抽一个 5-12 位数字（群号 / QQ 号共用）。
 
-        允许直接粘「群号751244359」这种带字的，省得手动删。
+        允许直接粘「群号966348161」这种带字的，省得手动删。
         """
         m = re.search(r"\d{5,12}", " ".join(args))
         return m.group(0) if m else ""
@@ -1785,7 +1785,7 @@ class Admin:
 
         if sub in ("生成", "新建", "重置", "new", "gen"):
             if not target:
-                return "没指定群号。私聊里写：#webhook 生成 群号（如 #webhook 生成 751244359）"
+                return "没指定群号。私聊里写：#webhook 生成 群号（如 #webhook 生成 966348161）"
             tok = secrets.token_urlsafe(18)
 
             def fn():

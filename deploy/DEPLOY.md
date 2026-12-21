@@ -133,7 +133,7 @@ ssh root@<服务器>
 # 先只解出 bootstrap.sh 再执行它（脚本本身也就能被后续版本替换）
 mkdir -p /tmp/memtk && tar xzf /tmp/memtk-1.0.0.tar.gz -C /tmp/memtk deploy/bootstrap.sh
 bash /tmp/memtk/deploy/bootstrap.sh /tmp/memtk-1.0.0.tar.gz \
-     --admin 778592609 --group 751244359
+     --admin 778592609 --group 966348161
 ```
 
 `--admin` 填你自己的 QQ 号（**不能填机器人号 2082207556**，那个号发的消息在入口就被
@@ -219,7 +219,7 @@ docker logs --tail 20 qq-chat
 [ver] memtk 1.0.0
 [tz] 记录时区 UTC+8｜本地时间 2026-11-25 12:00:00
 [ready] 记忆库 /data/qq_memory.db｜成员 482 个｜scope=group:bt
-[config] 群 751244359｜管理号 778592609｜记录 开（全部）
+[config] 群 966348161｜管理号 778592609｜记录 开（全部）
 [llm] 接口 https://api.deepseek.com/v1（配置文件）｜模型 deepseek-flash（配置文件）｜key sk-…abcd（配置文件）
 [live] 机器人身份 2082207556 → uid xxx（昵称）
 [listen] http://0.0.0.0:8080
@@ -535,8 +535,8 @@ docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_
 人起的名字（默认 `group:bt`，见 `qq_chat.py` 的 `--scope`），里面没有「这是
 哪个群」的信息。回填只能靠下面四步决定 gid，从可信到不可信：
 
-1. `--gid 751244359` 显式指定
-2. 配置 `record.group`（群里发 `#设置 归属群 751244359`）——**推荐，填一次以后都对**
+1. `--gid 966348161` 显式指定
+2. 配置 `record.group`（群里发 `#设置 归属群 966348161`）——**推荐，填一次以后都对**
 3. `groups` + `listen_only` 合起来只有一个群时，用它
 4. 都不成立 → 用 scope 末段，并打印警告
 
@@ -561,7 +561,7 @@ for r in c.execute("SELECT gid,COUNT(*),SUM(msg_n) FROM members_profile GROUP BY
 PY
 
 # 改名（自动处理目标 gid 已有的实时数据）
-docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --regid bt:751244359'
+docker exec -it qq-chat sh -c 'cd /app && python backfill.py --config /data/bot_config.json --regid bt:966348161'
 ```
 
 多个群共用一个 scope 时，回填分不出哪条消息属于哪个群，只能记到
@@ -599,7 +599,7 @@ docker exec -it qq-chat sh -c 'cd /app && python expression.py learn \
 
 **`--scope` 和 `--gid` 是两件事，别混。** `--scope` 是记忆库里的命名空间
 （`group:bt`），决定「从哪批语料里学」；`--gid` 是真实群号
-（`751244359`），决定「学到的东西记在谁名下」。
+（`966348161`），决定「学到的东西记在谁名下」。
 
 不带参数时就是最常用的那种：从库里所有群聊采样，记到 `record.group`
 指定的群号上——也就是运行时会去查的那个。1.2.5 及更早把 gid 直接当
@@ -608,7 +608,7 @@ scope 用（拿群号去查 `scope='group:bt'`），结果一条样本都采不�
 
 ```bash
 # 想指定：这批语料记到主群名下
-python expression.py learn --config /data/bot_config.json --scope group:bt --gid 751244359
+python expression.py learn --config /data/bot_config.json --scope group:bt --gid 966348161
 
 # 看学了什么 / 只留分数最高的 40 条
 python expression.py list  --config /data/bot_config.json
@@ -1097,7 +1097,7 @@ chmod 600 /opt/qqbot/data/bot_config.json
 ```json
 {
   "admins": ["你自己的QQ号"],        // 不能填机器人号 2082207556
-  "groups": ["751244359"],           // 会说话：回复 + 记录
+  "groups": ["966348161"],           // 会说话：回复 + 记录
   "listen_only": [],                 // 只听群：只记录，绝不发言
   "llm": {
     "base_url": "https://api.deepseek.com/v1",
@@ -1246,7 +1246,7 @@ services:
               "--db", "/data/qq_memory.db",
               "--scope", "group:bt",
               "--config", "/data/bot_config.json",
-              "--group", "751244359",
+              "--group", "966348161",
               "--host", "0.0.0.0",
               "--napcat-api", "http://napcat:3000"]
     healthcheck:
@@ -1285,7 +1285,7 @@ networks:
    `http://qqchat:8080` 会解析失败，而 `http://napcat:3000` 也连不上。
 2. **qqchat 的启动命令**要整行填（面板里「命令」一栏，空格分隔）：
    ```
-   python qq_chat.py --db /data/qq_memory.db --scope group:bt --config /data/bot_config.json --group 751244359 --host 0.0.0.0 --napcat-api http://napcat:3000
+   python qq_chat.py --db /data/qq_memory.db --scope group:bt --config /data/bot_config.json --group 966348161 --host 0.0.0.0 --napcat-api http://napcat:3000
    ```
 
 逐个建时各字段对应：

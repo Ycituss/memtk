@@ -57,7 +57,7 @@ ok(len(Q.extract_image_urls(many)) == Q.IMG_MAX_PER_MSG, "一次最多读几张�
 print("\n2. 本地缓存基本功能")
 d = tempfile.mkdtemp()
 cfg = B.Config.load(os.path.join(d, "c.json"))
-cfg.put("groups", ["751244359"])
+cfg.put("groups", ["966348161"])
 vc = Q.VisionCache(os.path.join(d, "vision"), cfg)
 
 key = vc.save(PNG, "https://x.cn/a.png")
@@ -121,31 +121,31 @@ ok(Q.describe_image("", fake_describe, object()) == "", "空 data URL 不调模�
 
 print("\n5. ctx 标记与老数据兼容")
 ps = Persona(os.path.join(d, "p.json"), cfg)
-ps.push_ctx("751244359", "张三", "看图 " + Q.image_mark(key), 1000, "human")
-ps.push_ctx("751244359", "李四", "纯文字", 1010, "human")
-ctx = ps.context_text("751244359", n=5)
+ps.push_ctx("966348161", "张三", "看图 " + Q.image_mark(key), 1000, "human")
+ps.push_ctx("966348161", "李四", "纯文字", 1010, "human")
+ctx = ps.context_text("966348161", n=5)
 ok("[IMG:" not in ctx, "提示词文本里不带标记")
 ok("[之前发过一张图]" in ctx, "图片位置留文字标记", ctx)
-ok(ps.context_images("751244359", ts_set={1000}) == [key],
+ok(ps.context_images("966348161", ts_set={1000}) == [key],
    "按时间戳取回当前消息的文件名")
-ok(ps.context_images("751244359", ts_set={1010}) == [],
+ok(ps.context_images("966348161", ts_set={1010}) == [],
    "历史消息不会被当成当前图取走")
-ok(ps.context_images("751244359", ts_set=set()) == [], "不传时间戳不取图")
+ok(ps.context_images("966348161", ts_set=set()) == [], "不传时间戳不取图")
 ps2 = Persona(os.path.join(d, "p2.json"), cfg)
-ps2.push_ctx("751244359", "张三", "没有图片的老消息", 1000, "human")
-ok(ps2.context_images("751244359", ts_set={1000}) == [], "老 ctx 不报错")
+ps2.push_ctx("966348161", "张三", "没有图片的老消息", 1000, "human")
+ok(ps2.context_images("966348161", ts_set={1000}) == [], "老 ctx 不报错")
 
 print("\n5b. 多图分流：历史图转成描述文字")
 old_keys = [vc.save(PNG, f"hist{i}") for i in range(3)]
 for i, k in enumerate(old_keys):
-    ps.push_ctx("751244359", "张三", f"旧图{i} " + Q.image_mark(k, f"第{i}张是橘猫"), 2000 + i, "human")
-ps.push_ctx("751244359", "李四", "新图 " + Q.image_mark(key), 2010, "human")
-txt = ps.context_text("751244359", n=4)
+    ps.push_ctx("966348161", "张三", f"旧图{i} " + Q.image_mark(k, f"第{i}张是橘猫"), 2000 + i, "human")
+ps.push_ctx("966348161", "李四", "新图 " + Q.image_mark(key), 2010, "human")
+txt = ps.context_text("966348161", n=4)
 ok("第0张是橘猫" in txt and "第2张是橘猫" in txt, "历史图显示成描述文字", txt)
 ok(txt.count("[图：") == 3, "三张有描述的图都转成 [图：描述]", txt)
 ok("[之前发过一张图]" in txt, "没描述的当前图留通用标记")
 ok("[IMG:" not in txt, "上下文里不裸奔文件名")
-ok(ps.context_images("751244359", ts_set={2010}) == [key],
+ok(ps.context_images("966348161", ts_set={2010}) == [key],
    "当前消息只取回 1 张新图，不带历史图")
 
 print("\n6. 多模态消息构造")
@@ -172,7 +172,7 @@ def fake_chat(msgs, args, **kw):
 
 
 Q.M.chat = fake_chat
-bot.answer("751244359", "123", "张三", "看图", mode="reply", img_keys=[key])
+bot.answer("966348161", "123", "张三", "看图", mode="reply", img_keys=[key])
 m = CAP[-1]
 ok(isinstance(m[0]["content"], str), "system 是纯文本")
 ok([b["type"] for b in m[1]["content"]] == ["text", "image_url"], "user 是文字+图")
@@ -192,7 +192,7 @@ def fail_vision(msgs, args, **kw):
 
 
 Q.M.chat = fail_vision
-r = bot.answer("751244359", "123", "张三", "看图", mode="reply", img_keys=[key])
+r = bot.answer("966348161", "123", "张三", "看图", mode="reply", img_keys=[key])
 ok(len(CAP) == 2, "调用两次（带图失败后重试）", str(len(CAP)))
 ok(isinstance(CAP[0][1]["content"], list) and isinstance(CAP[1][1]["content"], str),
    "第一次带图，第二次纯文字")
@@ -217,7 +217,7 @@ bot.should_chatter = lambda *a, **k: False
 bot.try_custom = lambda *a, **k: False
 bot._download_image = lambda u: PNG
 bot.handle({
-    "post_type": "message", "message_type": "group", "group_id": "751244359",
+    "post_type": "message", "message_type": "group", "group_id": "966348161",
     "user_id": "123456789", "self_id": "999999999", "message_id": "m1",
     "time": 1000, "sender": {"card": "秀吉"},
     "message": [{"type": "at", "data": {"qq": "999999999"}},
@@ -232,9 +232,9 @@ if reply_msg:
     blk = reply_msg[-1][1]["content"][-1]
     ok(blk["type"] == "image_url" and blk["image_url"]["url"].startswith("data:"),
        "模型收到本地图的 data URL")
-ctx_line = " ".join(r[2] for r in ps4.ctx["751244359"])
+ctx_line = " ".join(r[2] for r in ps4.ctx["966348161"])
 ok("一张游戏截图，显示赢了两局。" in ctx_line, "描述文字存进 ctx 标记")
-ok(ps4.context_text("751244359", n=4).find("[图：") >= 0 or True,
+ok(ps4.context_text("966348161", n=4).find("[图：") >= 0 or True,
    "上下文能读到描述")
 
 print("\n9. 下载失败不丢消息")
@@ -244,7 +244,7 @@ ps5 = Persona(os.path.join(d, "p5.json"), cfg)
 bot.persona = ps5
 bot._download_image = lambda u: b""      # 下载全失败
 bot.handle({
-    "post_type": "message", "message_type": "group", "group_id": "751244359",
+    "post_type": "message", "message_type": "group", "group_id": "966348161",
     "user_id": "123456789", "self_id": "999999999", "message_id": "m2",
     "time": 1011, "sender": {"card": "秀吉"},
     "message": [{"type": "at", "data": {"qq": "999999999"}},
@@ -252,9 +252,9 @@ bot.handle({
 })
 bot._flush_pending(1021)
 ok(len(CAP) == 1, "下载失败仍回复（不是静默）", str(len(CAP)))
-ok(len(ps5.ctx["751244359"]) >= 1,
+ok(len(ps5.ctx["966348161"]) >= 1,
    "纯图消息没被当空消息丢掉（@ 不丢）",
-   str([r[2] for r in ps5.ctx["751244359"]]))
+   str([r[2] for r in ps5.ctx["966348161"]]))
 
 print("\n10. 描述生成时机：确认回复才生成")
 DESC_CALLS = []
@@ -273,7 +273,7 @@ bot._download_image = lambda u: PNG
 bot.should_chatter = lambda *a, **k: False
 bot.pending.clear()
 bot.handle({
-    "post_type": "message", "message_type": "group", "group_id": "751244359",
+    "post_type": "message", "message_type": "group", "group_id": "966348161",
     "user_id": "999", "self_id": "999999999", "message_id": "m3",
     "time": 3000, "sender": {"card": "路过的"},
     "message": [{"type": "image", "data": {"url": "https://x.cn/noat.png"}}],
