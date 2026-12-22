@@ -66,6 +66,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from uuid import uuid4
 
 import meme_pack as MEME
 import customcmd
@@ -571,6 +572,81 @@ WEBHOOK_MAX_CHARS = 2000       # webhook 单条文字上限，防一次刷屏
 WEBHOOK_MAX_IMAGES = 5         # webhook 单条图片上限（NapCat 一条消息塞太多图容易失败）
 WEBHOOK_MAX_TITLE = 200        # webhook 标题上限，跟正文分开算
 WEBHOOK_TIME_FMT = "%Y%m%d%H%M%S"   # targetTime 格式：到秒，如 20261216092600
+# 掉线缓存 / 请求日志：都放配置目录（容器里是 /data 挂载卷，重启不丢）。
+WEBHOOK_OUTBOX = "webhook_outbox.json"
+WEBHOOK_LOG = "webhook.log"
+
+
+def webhook_log_path(cfg_path: str) -> str:
+    """webhook 请求日志文件路径，跟配置放一起（备份/迁移只搬一个 /data）。"""
+    return os.path.join(os.path.dirname(os.path.abspath(cfg_path)) or ".", WEBHOOK_LOG)
+
+
+def webhook_outbox_path(cfg_path: str) -> str:
+    """掉线缓存文件路径。"""
+    return os.path.join(os.path.dirname(os.path.abspath(cfg_path)) or ".", WEBHOOK_OUTBOX)
+
+
+def webhook_log_line(path: str, line: str, max_kb: int = 2048) -> None:
+    """往 webhook 日志追加一行；超过上限就轮转成 .1（只留一代）。
+
+    日志是「谁在什么时候发了什么」的取证材料，最怕两件事：进程被这条拖垮、
+    以及无限涨把数据卷塞满。所以：写入失败一律吞掉（日志不能反过来弄死投递），
+    单文件到阈值就 os.replace 轮转，新文件从零开始。
+    """
+    try:
+        d = os.path.dirname(os.path.abspath(path)) or "."
+        os.makedirs(d, exist_ok=True)
+        try:
+            if os.path.getsize(path) >= max(16, int(max_kb)) * 1024:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line.rstrip("\n") + "\n")
+    except Exception:
+        pass
+
+
+def webhook_client_ip(headers, client_address=None) -> str:
+    """取请求方 IP：反代（Cloudflare Tunnel）后面 client_address 是 127.0.0.1，
+    真实来源在 X-Forwarded-For / CF-Connecting-IP / X-Real-IP 里。
+
+    这几个头都是客户端可伪造的，但这里只做「记下来给人看」，不用于鉴权，
+    所以取第一个（最原始的来源）即可，伪造也只影响日志不影响安全。
+    """
+    for key in ("X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP"):
+        v = str(headers.get(key) or "").strip() if headers else ""
+        if v:
+            return v.split(",", 1)[0].strip()
+    try:
+        return str(client_address[0]) if client_address else ""
+    except Exception:
+        return ""
+
+
+def webhook_line(title: str, text: str, images: list, gid: str, ip: str,
+                 status: str, extra: str = "") -> str:
+    """拼一条可读日志行。图片只记来源摘要，绝不写 base64 全文（会撑爆日志，
+    而且 token + 图片正文都是敏感内容）。"""
+    def brief(src) -> str:
+        s = str(src or "")
+        if s.startswith("data:") and ";base64," in s:
+            return f"data({s.split(';', 1)[0][5:]}, {len(s)}字符)"
+        if s.startswith("base64://"):
+            return f"base64({len(s)}字符)"
+        if webhook_meme_stem(s):
+            return f"表情包#{webhook_meme_stem(s)}"
+        return s[:120]
+
+    imgs = ",".join(brief(x) for x in (images or []))
+    bits = [time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            f"IP={ip or '-'}", f"群={gid or '-'}", f"状态={status}",
+            f"标题={title[:80]}" if title else "",
+            f"正文={text[:300]}" if text else "",
+            f"图片[{len(images or [])}]={imgs}" if imgs else "",
+            extra]
+    return " | ".join(x for x in bits if x)
 
 
 def webhook_delay(s, now=None) -> float | None:
@@ -637,6 +713,42 @@ def webhook_meme_stem(src: str) -> str:
     """images 项若是 [#3114] 形式，返回 stem '3114'；否则返回空串。"""
     m = WEBHOOK_MEME_RE.match(str(src or "").strip())
     return m.group(1) if m else ""
+
+
+def webhook_load_outbox(path: str) -> list:
+    """读掉线缓存。坏文件/缺文件都当空队列——它的职责是「别丢消息」，
+    不能反过来因为自己坏了把机器人启动拖垮。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        items = data.get("items") if isinstance(data, dict) else None
+        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
+def webhook_save_outbox(path: str, items: list) -> bool:
+    """原子写缓存（同目录临时文件 + os.replace），写失败返回 False。"""
+    try:
+        d = os.path.dirname(os.path.abspath(path)) or "."
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".webhook_outbox.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "items": items}, f, ensure_ascii=False, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return True
+    except Exception as e:
+        print(f"  [webhook] 缓存写盘失败（消息可能丢）: {type(e).__name__}: {e}")
+        return False
 
 
 def image_url_alive(url: str) -> bool:
@@ -1023,6 +1135,13 @@ class Bot:
         self._load_blocked()
         # 线上更新：正在跑吗、这次从站上补进来几张
         self._meme_refreshing = False
+        # webhook 掉线缓存：发不出去的消息落盘排队，NapCat 恢复后按先后补发。
+        # 只在 worker 线程碰（跟 sqlite 一个规矩），HTTP 线程只入队事件。
+        self._wh_outbox_path = webhook_outbox_path(cfg.path)
+        self._wh_log_path = webhook_log_path(cfg.path)
+        self._wh_outbox: list[dict] = []
+        self._wh_replay_at = 0.0        # 下次允许补发一条的时刻（节流）
+        self._load_webhook_outbox()
         # 今日菜价：拉回来的作物表与时间。RSS 是「越线提醒」流水，变化不快，
         # 10 分钟缓存足够，也免得群里连点几次就把站上打一顿。
         self._veg_raw: str = ""
@@ -1075,7 +1194,9 @@ class Bot:
                            msg_image=self.fetch_msg_image,
                            on_bill=self.bill_summary,
                            on_update=self.request_update,
-                           on_version=self.version_summary)
+                           on_version=self.version_summary,
+                           on_webhook_queue=self.webhook_outbox_status,
+                           on_webhook_clear=self.webhook_outbox_clear)
         self.llm_args = types.SimpleNamespace(
             base_url=None, api_key=None, model=None, embed_model=None)
         self.llm_conf = {}          # refresh_llm() 的解析结果，含每项来源
@@ -1411,6 +1532,7 @@ class Bot:
                          ("热更新", self.maybe_reload),
                          ("记忆整理", self.maybe_consolidate),
                          ("补发连发", self._flush_pending),
+                         ("webhook补发", self.flush_webhook_outbox),
                          ("白饭自愈", self.maybe_snack)):
             try:
                 fn()
@@ -2289,7 +2411,122 @@ class Bot:
         return bool(isinstance(data, dict)
                     and str(data.get("user_id") or "") == str(qq))
 
-    def deliver_webhook(self, ev: dict) -> bool:
+    # ── webhook 掉线缓存 / 请求日志 ──────────────────────────
+    def _load_webhook_outbox(self) -> None:
+        """启动时读回缓存。只做清理（过期/超量），不在这里发——发要在 worker。"""
+        self._wh_outbox = webhook_load_outbox(self._wh_outbox_path)
+        self._prune_webhook_outbox()
+
+    def _prune_webhook_outbox(self) -> None:
+        """按 TTL / 条数上限裁掉最老的。热更新后每次入队也会调，参数即时生效。"""
+        ttl = float(self.cfg.get("webhook.queue_ttl_s", 86400.0))
+        cap = int(self.cfg.get("webhook.queue_max", 200))
+        now = time.time()
+        kept = [x for x in self._wh_outbox
+                if now - float(x.get("created") or 0) <= ttl]
+        if len(kept) > cap:
+            kept = kept[-cap:]
+        self._wh_outbox = kept
+
+    def _wh_log(self, line: str) -> None:
+        if not self.cfg.get("webhook.log_enabled", True):
+            return
+        webhook_log_line(self._wh_log_path, line,
+                         int(self.cfg.get("webhook.log_max_kb", 2048)))
+
+    def webhook_queue(self, ev: dict, reason: str = "") -> None:
+        """投递失败的消息入队（只记原始请求，不记已经下载好的图片字节）。
+
+        图片存的是原始 URL / base64 / [#编号] 摘要——补发时走同一条
+        deliver_webhook 重新解析，@ 的人也重新查群成员（掉线期间可能退群了）。
+        队列满/过期在 _prune 里裁，裁剪后立刻写盘，避免「内存有、重启没」。
+        """
+        if not self.cfg.get("webhook.queue_enabled", True):
+            return
+        item = {
+            "id": time.strftime("%Y%m%d%H%M%S", time.localtime()) + "-" + uuid4().hex[:6],
+            "created": time.time(),
+            "tries": 0,
+            "group_id": str(ev.get("group_id") or ""),
+            "title": str(ev.get("title") or ""),
+            "text": str(ev.get("text") or ""),
+            "images": list(ev.get("images") or []),
+            "ip": str(ev.get("_ip") or ""),
+            "reason": str(reason or ""),
+        }
+        self._wh_outbox.append(item)
+        self._prune_webhook_outbox()
+        webhook_save_outbox(self._wh_outbox_path, self._wh_outbox)
+        self._wh_log(webhook_line(
+            item["title"], item["text"], item["images"], item["group_id"],
+            item["ip"], "缓存待发", f"原因={item['reason']}｜id={item['id']}"))
+
+    def flush_webhook_outbox(self) -> None:
+        """补发：NapCat 恢复后，按先后一条一条把缓存发出去。
+
+        pre_steps 每轮都调（约 2 秒一次），但间隔由 replay_gap_s 控制，默认
+        每轮最多补一条、两条之间至少隔 2 秒——上线瞬间几十条一起涌进群里
+        就是刷屏。发出去的才出队；发不出去的 tries+1 留着下轮再试，超过
+        上限就丢弃（一条永远发不出去的消息不该永久占着队列）。
+
+        补发改走 deliver_webhook(replay=True)：那里面成功/失败都会记日志，
+        且失败时会**再次**入队——所以用 replay 标志区分：补发失败时只更新
+        原条目的 tries，不新建一个副本，否则队列会越补越多。
+        """
+        if not self._wh_outbox:
+            return
+        if not self.cfg.get("webhook.queue_enabled", True):
+            return
+        now = time.time()
+        if now < self._wh_replay_at:
+            return
+        gap = float(self.cfg.get("webhook.replay_gap_s", 2.0))
+        max_tries = int(self.cfg.get("webhook.replay_max_tries", 100))
+        self._wh_replay_at = now + max(0.0, gap)
+
+        item = self._wh_outbox[0]
+        ev = {"post_type": "webhook_deliver", "group_id": item["group_id"],
+              "title": item.get("title") or "", "text": item.get("text") or "",
+              "images": list(item.get("images") or []), "_ip": item.get("ip") or "",
+              "_wh_id": item.get("id") or ""}
+        ok = False
+        try:
+            ok = self.deliver_webhook(ev, replay=True)
+        except Exception as e:
+            print(f"  [webhook] 补发异常（保留待下一轮）: {type(e).__name__}: {e}")
+        if ok:
+            self._wh_outbox.pop(0)
+            self._wh_log(webhook_line(
+                ev["title"], ev["text"], ev["images"], ev["group_id"],
+                ev["_ip"], "补发成功", f"id={ev['_wh_id']}"))
+        else:
+            item["tries"] = int(item.get("tries") or 0) + 1
+            item["last_error"] = "补发失败"
+        if item.get("tries", 0) >= max_tries:
+            self._wh_outbox.pop(0)
+            self._wh_log(webhook_line(
+                ev["title"], ev["text"], ev["images"], ev["group_id"],
+                ev["_ip"], "放弃补发", f"重试{item['tries']}次仍失败｜id={ev['_wh_id']}"))
+        webhook_save_outbox(self._wh_outbox_path, self._wh_outbox)
+
+    def webhook_outbox_status(self) -> dict:
+        """给 #webhook 待发 用：条数、最早的什么时候、各条重试次数。"""
+        items = list(self._wh_outbox)
+        return {
+            "count": len(items),
+            "oldest": min((float(x.get("created") or 0) for x in items), default=0),
+            "max_tries": max((int(x.get("tries") or 0) for x in items), default=0),
+            "enabled": bool(self.cfg.get("webhook.queue_enabled", True)),
+        }
+
+    def webhook_outbox_clear(self) -> int:
+        """清空缓存（#webhook 清缓存），返回清掉几条。"""
+        n = len(self._wh_outbox)
+        self._wh_outbox = []
+        webhook_save_outbox(self._wh_outbox_path, self._wh_outbox)
+        return n
+
+    def deliver_webhook(self, ev: dict, replay: bool = False) -> bool:
         """把 webhook 请求里的文字和图片发到指定群。
 
         工作线程里跑（跟着 bot.q 走），所以可以放心下载图片、调 NapCat、
@@ -2357,7 +2594,18 @@ class Bot:
             return True
         ok = self.send_segments(gid, segs)
         print(f"  [webhook] 发到群{gid}：{'成功' if ok else '失败'}｜"
-              f"文字{len(text)}字 + {ok_at}个@ + {ok_img}张图")
+              f"文字{len(text)}字 + {ok_at}个@ + {ok_img}张图｜"
+              f"{'补发' if replay else '即时'}")
+        if not replay:
+            # 只有「真发出去但 NapCat 没回 message_id」才入队——这才是掉线/风控
+            # 那种「消息没进群」的失败。segs 空是内容问题（图全挂/@ 的人不在群），
+            # 缓存了也是同样结果，不入队；开关关是配置问题，也不入队。
+            if ok:
+                self._wh_log(webhook_line(
+                    title, text, imgs, gid, str(ev.get("_ip") or ""), "投递成功",
+                    f"文字{len(text)}字 + {ok_at}个@ + {ok_img}张图"))
+            else:
+                self.webhook_queue(ev, "投递失败")
         return ok
 
     def reply_veg(self, where: str, private: bool = False) -> bool:
@@ -5003,17 +5251,38 @@ class Handler(BaseHTTPRequestHandler):
         真正发送日志在 [webhook] 行里。
         """
         bot = Handler.bot
+        ip = webhook_client_ip(getattr(self, "headers", None),
+                               getattr(self, "client_address", None))
+
+        def log_req(status: str, title: str = "", text: str = "",
+                    imgs=None, gid_: str = "", extra: str = "") -> None:
+            """每条 POST 都留痕，谁发的、什么时候、发了什么。
+
+            日志失败绝不能影响受理：包一层 try，且 _wh_log 自己也是吞异常的。
+            """
+            if bot is None:
+                return
+            try:
+                bot._wh_log(webhook_line(title, text, imgs or [], gid_ or "",
+                                         ip, status, extra))
+            except Exception:
+                pass
+
         if not bot or not bot.cfg.get("webhook.enabled", False):
+            log_req("拒绝：未开启")
             return self._json_reply(503, {"ok": False, "error": "webhook 未开启"})
         gid = bot.cfg.webhook_gid(token)
         if not gid:
+            log_req("拒绝：token无效")
             return self._json_reply(401, {"ok": False, "error": "token 无效"})
         raw = self._read_body()
         try:
             data = json.loads(raw.decode("utf-8", "replace")) if raw else {}
         except Exception as e:
+            log_req("拒绝：JSON解析失败", gid_=gid, extra=str(e)[:80])
             return self._json_reply(400, {"ok": False, "error": f"JSON 解析失败：{e}"})
         if not isinstance(data, dict):
+            log_req("拒绝：body非对象", gid_=gid)
             return self._json_reply(400, {"ok": False, "error": "body 必须是 JSON 对象"})
 
         # content 是正文，兼容旧字段 text
@@ -5024,30 +5293,39 @@ class Handler(BaseHTTPRequestHandler):
         if imgs is None:
             imgs = [data["image"]] if data.get("image") else []
         if not isinstance(imgs, list):
+            log_req("拒绝：images非数组", title, text, gid_=gid)
             return self._json_reply(400, {"ok": False, "error": "images 必须是数组"})
         imgs = [str(x).strip() for x in imgs if str(x or "").strip()]
         if not text and not imgs:
+            log_req("拒绝：内容为空", title, text, imgs, gid)
             return self._json_reply(400, {"ok": False, "error": "content 和 images 至少给一个"})
         if len(text) > WEBHOOK_MAX_CHARS:
+            log_req("拒绝：正文超长", title, text, imgs, gid)
             return self._json_reply(400, {"ok": False,
                                           "error": f"content 最长 {WEBHOOK_MAX_CHARS} 字"})
         if len(title) > WEBHOOK_MAX_TITLE:
+            log_req("拒绝：标题超长", title, text, imgs, gid)
             return self._json_reply(400, {"ok": False,
                                           "error": f"title 最长 {WEBHOOK_MAX_TITLE} 字"})
         if len(imgs) > WEBHOOK_MAX_IMAGES:
+            log_req("拒绝：图片超量", title, text, imgs, gid)
             return self._json_reply(400, {"ok": False,
                                           "error": f"一次最多 {WEBHOOK_MAX_IMAGES} 张图"})
 
         delay = webhook_delay(data.get("targetTime"))
         ev = {"post_type": "webhook_deliver", "group_id": gid,
-              "title": title, "text": text, "images": imgs, "time": time.time()}
+              "title": title, "text": text, "images": imgs,
+              "time": time.time(), "_ip": ip}
         if delay is not None and delay > 0:
             bot.submit_later(ev, delay)
+            log_req("已受理：定时入队", title, text, imgs, gid,
+                    f"{delay:.0f}秒后")
             print(f"  [webhook] 定时入队 → 群{gid}｜{delay:.0f}秒后｜"
                   f"标题{len(title)}字 正文{len(text)}字 + {len(imgs)}张图")
             return self._json_reply(200, {"ok": True, "queued": True, "group": gid,
                                           "scheduled_in": int(delay)})
         bot.submit(ev)
+        log_req("已受理：即时入队", title, text, imgs, gid)
         print(f"  [webhook] 已入队 → 群{gid}｜"
               f"标题{len(title)}字 正文{len(text)}字 + {len(imgs)}张图")
         return self._json_reply(200, {"ok": True, "queued": True, "group": gid})

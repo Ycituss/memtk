@@ -366,6 +366,104 @@ for kw in ("说明", "用法", "format", "help", "?"):
 # 格式指令本身不含 token 明文
 ok(TOKEN not in fmt_p, "格式说明不泄 token 明文")
 
+print("\n10. 掉线缓存：失败入队 / 恢复补发 / 顺序 / 上限")
+# 用独立的 Bot，outbox 指向临时目录，发送可控
+d2 = tempfile.mkdtemp()
+cfg2 = B.Config.load(os.path.join(d2, "c.json"))
+cfg2.put("admins", [ADMIN])
+cfg2.put("webhook.enabled", True)
+cfg2.put("webhook.queue_enabled", True)
+cfg2.put("webhook.replay_gap_s", 0)
+cfg2.put("webhook.tokens", {GID: TOKEN})
+a2 = types.SimpleNamespace(self_id=SELF, napcat_api="http://x", scope="test",
+                           db=":memory:", dry_run=False)
+b2 = Q.Bot(a2, cfg2)
+ok(b2._wh_outbox_path.startswith(d2) and b2._wh_log_path.startswith(d2),
+   "缓存/日志路径落在配置目录（/data），重启不丢")
+SENT2: list = []
+b2.send_segments = lambda gid_, segs: (SENT2.append((gid_, segs)) or True)
+b2._download_image = lambda u: PNG
+# 三条：前两条投递失败（掉线），第三条成功
+b2.send_segments = lambda gid_, segs: False
+b2.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                    "text": "掉线第一条", "images": [], "_ip": "1.2.3.4"})
+b2.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                    "text": "掉线第二条", "images": [], "_ip": "1.2.3.4"})
+ok(len(b2._wh_outbox) == 2, "投递失败 → 入缓存两条", str(len(b2._wh_outbox)))
+ok(b2._wh_outbox[0]["text"] == "掉线第一条" and
+   b2._wh_outbox[1]["text"] == "掉线第二条", "缓存按先后排队")
+ok(b2._wh_outbox[0]["ip"] == "1.2.3.4", "缓存记下来源 IP")
+# 落盘：新 Bot 读同一路径能读回
+b2b = Q.Bot(a2, cfg2)
+ok(len(b2b._wh_outbox) == 2 and b2b._wh_outbox[0]["text"] == "掉线第一条",
+   "重启后从磁盘读回缓存", str(len(b2b._wh_outbox)))
+# 恢复在线：逐条补发（每次 flush 只发一条）
+b2.send_segments = lambda gid_, segs: (SENT2.append((gid_, segs)) or True)
+b2.flush_webhook_outbox()
+ok(len(b2._wh_outbox) == 1 and len(SENT2) == 1, "恢复后补发一条、出队一条",
+   str((len(b2._wh_outbox), len(SENT2))))
+ok(SENT2[0][1][0]["data"]["text"] == "掉线第一条", "补发的是最早那条（FIFO）")
+b2.flush_webhook_outbox()
+ok(not b2._wh_outbox and len(SENT2) == 2, "第二条补发后缓存清空")
+ok(SENT2[1][1][0]["data"]["text"] == "掉线第二条", "第二条内容正确")
+# 补发失败不再生出新副本：tries 增加、条数不变
+b2.send_segments = lambda gid_, segs: False
+b2.deliver_webhook({"post_type": "webhook_deliver", "group_id": GID,
+                    "text": "又掉线", "images": []})
+ok(len(b2._wh_outbox) == 1, "再次失败入队一条")
+b2.flush_webhook_outbox()
+ok(len(b2._wh_outbox) == 1 and b2._wh_outbox[0]["tries"] == 1,
+   "补发失败只加 tries，不生副本", str(b2._wh_outbox))
+# 条数上限
+cfg2.put("webhook.queue_max", 2)
+for i in range(5):
+    b2.webhook_queue({"group_id": GID, "text": f"堆{i}", "images": []})
+ok(len(b2._wh_outbox) == 2, "超过 queue_max 丢最老的", str(len(b2._wh_outbox)))
+ok(b2._wh_outbox[0]["text"] == "堆3" and b2._wh_outbox[1]["text"] == "堆4",
+   "保留最新两条")
+# 开关关闭不入队
+cfg2.put("webhook.queue_enabled", False)
+b2.webhook_queue({"group_id": GID, "text": "不该缓存", "images": []})
+ok(len(b2._wh_outbox) == 2, "queue_enabled=false 不入队")
+cfg2.put("webhook.queue_enabled", True)
+
+print("\n11. 请求日志：IP / 时间 / 内容 / 摘要不外泄 base64")
+lg = tempfile.mkdtemp()
+lp = os.path.join(lg, "webhook.log")
+line = Q.webhook_line("标题", "正文内容", ["https://x/a.png", "data:image/png;base64," + "A" * 500],
+                      GID, "5.6.7.8", "已受理：即时入队")
+Q.webhook_log_line(lp, line)
+with open(lp, encoding="utf-8") as f:
+    logged = f.read()
+ok("IP=5.6.7.8" in logged and f"群={GID}" in logged, "日志记下来源 IP 和群号")
+ok("标题=标题" in logged and "正文=正文内容" in logged, "日志记下标题和正文")
+ok("2026-" in logged or "2025-" in logged, "日志记下时间")
+ok("A" * 500 not in logged and "data(image/png" in logged,
+   "base64 只记摘要、不写全文（防撑爆日志）")
+# XFF 反代取真实 IP
+hdr = types.SimpleNamespace(get=lambda k: "9.9.9.9, 10.0.0.1" if k == "X-Forwarded-For" else "")
+ok(Q.webhook_client_ip(hdr, ("127.0.0.1", 123)) == "9.9.9.9",
+   "X-Forwarded-For 优先（反代后拿真实 IP）")
+ok(Q.webhook_client_ip(types.SimpleNamespace(get=lambda k: ""), ("127.0.0.1", 123)) == "127.0.0.1",
+   "没有 XFF 时回落 client_address")
+# 轮转
+big = lp
+Q.webhook_log_line(big, "x" * 10, max_kb=16)
+ok(os.path.exists(big), "日志文件持续追加")
+Q.webhook_log_line(big, "y" * (16 * 1024 + 100), max_kb=16)
+Q.webhook_log_line(big, "z" * 10, max_kb=16)
+ok(os.path.exists(big + ".1"), "超上限轮转成 .1")
+
+print("\n12. 管理命令：#webhook 待发 / 清缓存")
+ad2 = A.Admin(cfg2, os.path.join(d2, "c.json"),
+              on_webhook_queue=b2.webhook_outbox_status,
+              on_webhook_clear=b2.webhook_outbox_clear)
+r = ad2.run(ADMIN, "#webhook 待发", private=True)
+ok("掉线缓存" in r and "待发" in r, "待发命令报条数", r)
+r = ad2.run(ADMIN, "#webhook 清缓存", private=True)
+ok("已清空" in r and not b2._wh_outbox, "清缓存命令清空队列", r)
+ok("没有待发" in ad2.run(ADMIN, "#webhook 待发", private=True), "清空后再查为空")
+
 print()
 if fails:
     print(f"失败 {len(fails)} 项：{fails}")

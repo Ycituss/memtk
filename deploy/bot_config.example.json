@@ -104,7 +104,14 @@
   "webhook": {
     "enabled": false,
     "tokens": {},
-    "base_url": ""
+    "base_url": "",
+    "queue_enabled": true,
+    "queue_max": 200,
+    "replay_gap_s": 2.0,
+    "replay_max_tries": 100,
+    "queue_ttl_s": 86400.0,
+    "log_enabled": true,
+    "log_max_kb": 2048
   },
   "merge": {
     "enabled": true,

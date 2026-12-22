@@ -247,6 +247,18 @@ DEFAULTS = {
         # 公网地址前缀，例如 https://hook.example.com。#webhook 生成 时拼出
         # 完整可复制的 URL；留空则只给相对路径 /webhook/<token>（本机/内网用法）。
         "base_url": "",
+        # 掉线缓存：发不出去的 webhook 落盘排队，NapCat 恢复后按先后补发。
+        # 开关默认开；queue_max 是队列条数上限，超了丢最老的（防无限堆积）。
+        "queue_enabled": True,
+        "queue_max": 200,
+        # 补发节流：每轮间隔至少这么多秒才补一条，避免上线瞬间刷屏。
+        "replay_gap_s": 2.0,
+        # 单条最多重试多少次/存活多少秒仍发不出去就丢弃（避免永久占队列）。
+        "replay_max_tries": 100,
+        "queue_ttl_s": 86400.0,
+        # 请求日志：每条 POST 记来源 IP/时间/内容到 /data/webhook.log。
+        "log_enabled": True,
+        "log_max_kb": 2048,
     },
     # 连发合并：群友常把一件事拆成几条短句发。收到触发后先等一会儿，
     # 期间他再发就并进同一轮，不再对半句话作答。
@@ -487,6 +499,11 @@ def _upgrade_defaults(data: dict, raw: dict) -> None:
 # 数值项白名单：(类型, 下限, 上限, 中文名)。校验和 #设置 命令共用这一份，
 # 免得两处范围不一致——那种 bug 表现是「命令说改了但启动就报错」。
 NUM_RULES = {
+    "webhook.queue_max": (int, 1, 5000, "webhook 掉线缓存上限（条）"),
+    "webhook.replay_gap_s": (float, 0.0, 60.0, "webhook 补发间隔（秒）"),
+    "webhook.replay_max_tries": (int, 1, 1000, "webhook 单条最多重试次数"),
+    "webhook.queue_ttl_s": (float, 60.0, 2592000.0, "webhook 缓存保留时长（秒）"),
+    "webhook.log_max_kb": (int, 16, 10240, "webhook 日志单文件上限（KB）"),
     "billing.price_in": (float, 0.0, 1000.0, "输入单价（元/百万token）"),
     "billing.price_out": (float, 0.0, 1000.0, "输出单价（元/百万token）"),
     "billing.price_cached": (float, 0.0, 1000.0, "缓存命中单价（元/百万token）"),
@@ -596,6 +613,7 @@ ENUM_RULES = {
 }
 
 BOOL_PATHS = ("billing.enabled", "billing.balance_check", "webhook.enabled",
+              "webhook.queue_enabled", "webhook.log_enabled",
               "record.enabled", "record.all", "chatter.enabled", "chatter.judge",
               "chatter.echo_enabled", "chatter.mimic_enabled", "chatter.quiet_enabled",
               "portrait.enabled", "portrait.inject", "portrait.self_enabled",

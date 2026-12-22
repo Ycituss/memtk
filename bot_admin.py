@@ -255,6 +255,11 @@ SET_KEYS = {
     # 公网地址前缀：#webhook 生成 时拼出完整 URL
     "webhook地址": "webhook.base_url", "钩子地址": "webhook.base_url",
     "推送地址": "webhook.base_url", "webhookurl": "webhook.base_url",
+    # 掉线缓存 / 请求日志（发不出去先排队、恢复后补发；每条 POST 留痕）
+    "缓存开关": "webhook.queue_enabled", "待发缓存": "webhook.queue_enabled",
+    "缓存上限": "webhook.queue_max", "补发间隔": "webhook.replay_gap_s",
+    "补发重试": "webhook.replay_max_tries", "缓存时长": "webhook.queue_ttl_s",
+    "日志开关": "webhook.log_enabled", "日志上限": "webhook.log_max_kb",
 }
 
 # 字符串项：字段 → (中文名, 是否敏感)
@@ -281,6 +286,8 @@ TUNABLE_DESC = {
     "billing.balance_check": "查账单时是否拉官方余额做实扣对账",
     "webhook.enabled": "是否接受外部 POST 往群里发消息（token 用 #webhook 生成）",
     "webhook.base_url": "生成 token 时拼出的公网前缀，留空只给相对路径",
+    "webhook.queue_enabled": "掉线发不出去时是否缓存、恢复后逐条补发",
+    "webhook.log_enabled": "是否把每条 webhook 的来源 IP/时间/内容记进日志",
     "record.enabled": "是否把群聊写进记忆库",
     "record.all": "记全部消息还是只记 @ 我的",
     "chatter.enabled": "没人叫时要不要主动接话",
@@ -369,6 +376,7 @@ HELP = """命令速查 · 只有管理号能用，且只在私聊生效（群里
 #记录 开 / 关   是否写进记忆库；#记录 全部 / 仅at 记哪些消息
 #webhook     群消息推送：格式（发什么 JSON）/列表/生成 群号/删除 群号/开/关
              #webhook 格式   看完整发送格式要求（图片 base64 只认 data:image/png;base64,...）
+             #webhook 待发   看掉线缓存了几条（恢复后自动逐条补发）；#webhook 清缓存 清空
              #设置 webhook地址 https://域名  设置公网地址，生成时给完整 URL
 #人物        说话最多的人（私聊默认主群，可带群号）；#人物 张三 看详情
 #人物 称呼    登记过的叫法；#人物 称呼 加 老张 123456 / 删 老张
@@ -415,7 +423,7 @@ class Admin:
                  meme_refresh=None, speak_stats=None, custom_info=None,
                  custom_add=None, custom_del=None, custom_keys=None,
                  msg_image=None, custom_undo=None, on_bill=None, on_update=None,
-                 on_version=None):
+                 on_version=None, on_webhook_queue=None, on_webhook_clear=None):
         self.cfg = cfg
         self.path = path
         self.stats = stats              # () -> dict，取运行时规模
@@ -466,6 +474,10 @@ class Admin:
         # 真正执行在宿主机的计划任务里，回调只负责往 /data 写信箱文件。
         self.on_update = on_update
         self.on_version = on_version
+        # () -> dict：#webhook 待发 查掉线缓存状态（条数/最老时间/开关）。
+        # () -> int：#webhook 清缓存 清空缓存，返回清掉几条。Admin 不碰文件。
+        self.on_webhook_queue = on_webhook_queue
+        self.on_webhook_clear = on_webhook_clear
         self.custom_keys = custom_keys
         # 这条命令要读「引用那条消息里的图」，只能从 NapCat 的 get_msg 拿
         # （事件里的 message 段只有那张图的临时 URL，几小时就 403）。
@@ -1750,6 +1762,8 @@ class Admin:
             "",
             "正文里 [@qq号] 会 @ 那个人（不在群里就整段去掉、不占位）。",
             "正文 ≤2000 字、标题 ≤200 字、一次 ≤5 张图。",
+            "机器人掉线时发不出去的消息会缓存，恢复后按先后逐条补发；",
+            "每条请求记来源 IP/时间/内容到日志。#webhook 待发 看缓存、清缓存 清空。",
             "",
             "例子：",
             '  {"content":"主线更新了 [@123456] 快看",',
@@ -1765,6 +1779,28 @@ class Admin:
         群号省略时：群里发就用当前群，私聊里用主群（_qgid 的口径）。
         """
         sub = (args[0].lower() if args else "列表")
+        # 掉线缓存：发不出去的 webhook 排队，恢复后补发。查看/清空都只给
+        # 管理号（run 入口已校验），群里发也不泄露内容——只报条数。
+        if sub in ("待发", "队列", "缓存", "pending", "queue"):
+            if not self.on_webhook_queue:
+                return "缓存通道还没接上，等重启。"
+            st = self.on_webhook_queue()
+            n = int(st.get("count") or 0)
+            if not n:
+                return "掉线缓存是空的，没有待发的 webhook。"
+            oldest = float(st.get("oldest") or 0)
+            import datetime as _dt
+            age = (_dt.datetime.now().timestamp() - oldest) if oldest else 0
+            lines = [f"掉线缓存 {n} 条待发（开关 {'开' if st.get('enabled') else '关'}）：",
+                     f"  最早一条已等 {int(age)} 秒，最多重试过 {st.get('max_tries', 0)} 次",
+                     "  机器人重新上线后会按先后逐条补发。"]
+            lines.append("  清空：#webhook 清缓存")
+            return "\n".join(lines)
+        if sub in ("清缓存", "清空", "清队列", "clear"):
+            if not self.on_webhook_clear:
+                return "缓存通道还没接上，等重启。"
+            n = self.on_webhook_clear()
+            return f"已清空 {n} 条待发的 webhook 缓存。"
         # 格式说明不含 token 明文，群里私聊都能看，放在私聊校验之前。
         if sub in ("格式", "说明", "用法", "format", "help", "?"):
             return self._webhook_format_text()

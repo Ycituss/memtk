@@ -199,7 +199,7 @@ curl -X POST https://你的域名/webhook/<token> \
 
 <!-- memtk-tree:start -->
 - **在线看**：<https://www.ycitus.cn/other/memtk/>（每次发版自动同步更新）
-- **当前版本**：1.30.0
+- **当前版本**：1.31.0
 <!-- memtk-tree:end -->
 
 本地源文件在仓库外的 `docs/memtk-功能树图.html`；发版时由 `deploy/pages_sync.py` 同步到个人站仓库的 `other/memtk/index.html` 并推送。树图的「迭代记录」与 `release_notes.json` 同源，版本号随发版一起更新。
